@@ -26,6 +26,7 @@ extern "C" {
 #endif
 
 typedef struct duct_seal_engine duct_seal_engine_t;
+struct duct_proto;
 
 /** @brief Where a codec stands on leading its datagrams with a join lead. */
 typedef enum duct_lead_state : uint8_t {
@@ -79,9 +80,10 @@ typedef struct duct_wire_codec {
                              *  byte count each time @c inner->on_parse
                              *  extracts a frame. */
 
-             ct_len;       /**< Total decrypted bytes currently in
+             ct_len,       /**< Total decrypted bytes currently in
                              *  @c ct_buf. @c [ct_parse_off,ct_len) is
                              *  still unparsed. */
+             task_off;
 
     duct_seal_engine_t *engine; /**< Seal-engine instance. */
 
@@ -165,6 +167,8 @@ typedef struct duct_wire_codec {
      *  own region and needs no release. Callable at any time.
      */
     void (*release)(struct duct_wire_codec *self);
+    /* Proto hold keeping owned_wire / engine vtbl alive until codec destruction. */
+    const struct duct_proto *proto;
 } duct_wire_codec_t;
 
 static_assert(offsetof(duct_wire_codec_t, engine) + sizeof(void *) <= duct_cacheline_size,

@@ -117,7 +117,7 @@ duct_zero_regs static void s_destroy(duct_seal_engine_t *eng)
  *  exhausted; the caller turns that into a fatal result, since draining
  *  already took those bytes out of wbio.
  */
-static bool s_drain_wbio(openssl_engine_t *e, duct_unseal_ctx_t *ctx)
+static duct_result_t s_drain_wbio(openssl_engine_t *e, duct_unseal_ctx_t *ctx)
 {
     auto wbio = SSL_get_wbio(e->ssl);
     for (size_t pending; (pending = (size_t)BIO_pending(wbio)) > 0u; ) {
@@ -126,11 +126,11 @@ static bool s_drain_wbio(openssl_engine_t *e, duct_unseal_ctx_t *ctx)
         /* On a memory BIO owned by this one worker thread, BIO_read hands
          * over exactly what BIO_pending just reported. */
         if (n <= 0)
-            return false;
+            return rc_invalid_arg;
         if (!ctx->tx_append(ctx, (duct_view_u8){ .data = duct_at(e->scratch), .size = (size_t)n }))
-            return false;
+            return rc_invalid_arg;
     }
-    return true;
+    return rc_ok;
 }
 
 /** @brief Consume one full TLS record.
@@ -175,7 +175,7 @@ s_unseal(duct_seal_engine_t *eng, duct_view_u8 record, duct_unseal_ctx_t *ctx)
             duct_do_if(!published, return rc_invalid_arg);
         }
     }
-    return s_drain_wbio(e, ctx) ? rc_ok : rc_invalid_arg;
+    return s_drain_wbio(e, ctx);
 }
 
 /** @brief Sealed byte count for @p ct_len.

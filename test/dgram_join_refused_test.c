@@ -48,25 +48,21 @@ static atomic_int g_preparse_join = 0;
 static _Atomic(duct_handle_t) g_tok;
 static _Atomic(duct_handle_t) g_tok_second;
 
-static duct_resolve_disposition_t
-preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek,
-         duct_handle_t *out_tok, duct_conn_id_t *out_conn_id, [[maybe_unused]] void **out_user_ctx,
-         [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size < 1u)
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     auto tag = *(const uint8_t *)peek.data;
     if (tag == tag_new) {
         duct_atomic_fetch(add, &g_preparse_new, 1, release);
-        return resolve_new;
+        return (duct_preparse_answer_t){ .disp = resolve_new };
     }
     auto tok = duct_atomic_load(&g_tok, acquire);
     if (tag != tag_join || tok == handle_null)
-        return resolve_reject;
-    *out_tok = tok;
-    *out_conn_id = 1u;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     duct_atomic_fetch(add, &g_preparse_join, 1, release);
-    return resolve_join;
+    return (duct_preparse_answer_t){ .disp = resolve_join, .tok = tok, .conn_id = 1u };
 }
 
 static duct_result_t

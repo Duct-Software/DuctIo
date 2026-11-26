@@ -32,6 +32,7 @@
 #include "duct_events.h"
 #include "duct_olb_rx.h"
 #include "duct_olb_tx.h"
+#include "duct_proto.h"
 #include "duct_protocol.h"
 #include "duct_relay.h"
 #include "duct_span.h"
@@ -85,6 +86,18 @@ typedef struct duct_conn_tx_done {
     alignas(duct_cacheline_size) uint64_t _Atomic seq;
 } duct_conn_tx_done_t;
 
+/* Page-0 context region: dgram shared ctx or device link at offset 0, plus unified proto hold. */
+typedef struct duct_conn_ctx {
+    union {
+        duct_dgram_shared_ctx_t dgram;
+        void                   *link;
+    };
+    const duct_proto_t * _Atomic proto;
+} duct_conn_ctx_t;
+
+static_assert(offsetof(duct_conn_ctx_t, dgram) == 0u && offsetof(duct_conn_ctx_t, link) == 0u,
+              "the ctx union must stay at offset 0 of duct_conn_ctx_t");
+
 /** @name Page-0 offsets
  *  The fixed resident head in first-reach order: the body's two cache lines,
  *  the generation word, the request node, the rx and tx OLB headers, the
@@ -101,7 +114,7 @@ static constexpr uint32_t conn_off_lane = conn_off_tx + sizeof(duct_olb_tx_t);
 static constexpr uint32_t conn_off_lane_ctrl = conn_off_lane + duct_cacheline_size;
 static constexpr uint32_t conn_off_tx_seq = conn_off_lane_ctrl + vmq_lane_ctrl_size;
 static constexpr uint32_t conn_off_ctx = conn_off_tx_seq + sizeof(duct_conn_tx_seq_t);
-static constexpr uint32_t conn_off_stats = conn_off_ctx + sizeof(duct_dgram_shared_ctx_t);
+static constexpr uint32_t conn_off_stats = conn_off_ctx + sizeof(duct_conn_ctx_t);
 static constexpr uint32_t conn_off_tx_done =
     (conn_off_stats + 32u + duct_cacheline_size - 1u) & ~(uint32_t)(duct_cacheline_size - 1u);
 /** @} */
@@ -401,20 +414,26 @@ static_assert((size_t)conn_page0_hard + conn_rx_region_max + conn_tx_region_max
                   + conn_retry_region + conn_retry_tx_region <= conn_block_size,
               "the engine park, the batch retry node and the TX retry region fit the block");
 
-/** @brief The conn's page-0 context region: the datagram shared context's
- *  shape, its first word reading as a plain link for the pointer users. */
-typedef union duct_conn_ctx {
-    duct_dgram_shared_ctx_t dgram;
-    void                   *link;
-} duct_conn_ctx_t;
-
-static_assert(sizeof(duct_conn_ctx_t) == sizeof(duct_dgram_shared_ctx_t),
-              "the ctx region is the dgram shape, the pointer shapes its first word");
-
 /** @brief The conn's context region in page 0. */
 duct_nonnull(1) static inline duct_conn_ctx_t *duct_conn_ctx(const duct_conn_t *conn)
 {
     return (duct_conn_ctx_t *)((uintptr_t)conn + conn_off_ctx);
+}
+
+duct_nonnull(1) static inline void
+duct_conn_proto_swap(duct_conn_t *conn, const duct_proto_t *next)
+{
+    if (next)
+        duct_proto_hold(next);
+    auto slot = &duct_conn_ctx(conn)->proto;
+    auto prev = duct_atomic_exchange(slot, next, acq_rel);
+    if (prev)
+        duct_proto_release(prev);
+}
+
+duct_nonnull(1) static inline void duct_conn_proto_drop(duct_conn_t *conn)
+{
+    duct_conn_proto_swap(conn, nullptr);
 }
 
 /** @brief The conn's datagram shared context, an @c x_udp_shared conn's shape. */

@@ -33,6 +33,12 @@ extern "C" {
  */
 [[nodiscard]] duct_nonnull(1, 2) duct_zero_regs bool duct_ct_equal(const void *a, const void *b, size_t n);
 
+static constexpr size_t duct_hmac_sha256_size = 32u;
+
+[[nodiscard]] duct_nonnull(1, 3, 5) duct_zero_regs bool
+duct_hmac_sha256(const void *key, size_t key_len, const void *data, size_t data_len,
+                 uint8_t out[static duct_hmac_sha256_size]);
+
 #ifdef __cplusplus
 }
 #endif

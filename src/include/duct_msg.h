@@ -55,7 +55,7 @@ typedef struct duct_msg {
  *  @p ... holds optional trailing FAM byte count.
  */
 #define duct_msg_new(T, _exec_fn, _arg, ...)                                    \
-    ((T *)({                                                                    \
+    ({                                                                          \
         static_assert(sizeof(T) >= sizeof(duct_msg_t),                          \
             "duct_msg_new: type too small");                                    \
         static_assert(offsetof(T, msg) == 0,                                    \
@@ -66,18 +66,14 @@ typedef struct duct_msg {
         T *_out = nullptr;                                                      \
         duct_exec_fn _fn = (_exec_fn);                                          \
         if (_fn) {                                                              \
-            size_t _size = sizeof(T);                                           \
-            __VA_OPT__(if (duct_ckd_add(&_size, _size, (size_t)(__VA_ARGS__)))  \
-                       _size = 0u;)                                             \
-            auto _base = (duct_msg_t *)duct_at(duct_new(char, _size, alignof(T))); \
-            if (_base) {                                                        \
-                _base->exec_fn = _fn;                                           \
-                _base->arg = (void *)(_arg);                                    \
-                _out = (T *)_base;                                              \
+            _out = duct_at(duct_new(T, 1u, 0u __VA_OPT__(, (size_t)(__VA_ARGS__)))); \
+            if (_out) {                                                         \
+                _out->msg.exec_fn = _fn;                                        \
+                _out->msg.arg = (void *)(_arg);                                 \
             }                                                                   \
         }                                                                       \
         _out;                                                                   \
-    }))
+    })
 
 /** @brief Release message and return @c exec_done. */
 static inline duct_exec_rc_t duct_msg_done(void *self)

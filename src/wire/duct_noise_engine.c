@@ -1,48 +1,17 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
-/** @file duct_noise_engine.c
- *  @brief Noise_IKpsk2 and Noise_XKpsk3 as a sealed-wire crypto engine.
- *
- *  One @ref duct_seal_engine_vtbl_t over the primitives in the internal Noise
- *  core, meeting the sealed-wire seam: framing with a 2-byte big-endian length
- *  this file writes itself, a first exchange of two messages under IKpsk2 or
- *  three under XKpsk3 driven by @c start and @c unseal, then transport AEAD both
- *  ways.
- *
- *  Message 1's payload leads with the config's hello, then zero padding of a
- *  random length. A responder passes the payload whole, with the peer's key, to
- *  @c peer_psk for the PSK that peer's message 2 mixes under IKpsk2 and its
- *  message 3 under XKpsk3, and names the peer by the key then the config's hello
- *  taken from the payload's head, zero-filled where the payload runs short — a
- *  peer of an older build may carry a shorter hello. Under XKpsk3 @c hello_ok
- *  sees the payload whole first and refuses it ahead of any answer; where no
- *  callback stands, a payload shorter than the config's hello is refused.
- *
- *  @c keys is the state every path branches on. Under IKpsk2 an initiator's
- *  exchange ends in @c key_settled, a responder's in @c key_confirming, which
- *  names no peer until a PDU authenticates under the split keys: message 1
- *  carries no freshness, and a recorded one still draws message 2. Under XKpsk3
- *  both ends settle at their last message, message 3 mixing the responder's
- *  ephemeral key. @c rekey then runs an IKpsk2 exchange over the keys still
- *  carrying traffic, so @c hs is live during a rekey as much as before an IKpsk2
- *  first split.
- *
- *  An XKpsk3 exchange lives in a handshake context, @c hc, made with the
- *  instance. On a datagram wire it outlives the split. A repeat of the peer's
- *  message, told by its length and closing tag, draws this end's last message
- *  again, and a responder that has read message 3 takes one without a word. An
- *  initiator with @c hs_rto_ms set retransmits automatically, from a timer
- *  @c start arms and @c retry re-arms; both draw on @c s_hs_tries. The first
- *  PDU of the peer that authenticates frees the context; on a stream it ends at
- *  the split.
- */
-
 #include "duct_noise_internal.h"
 #include "duct_core.h"
 #include "duct_crypto.h"
+#include "duct_hash.h"
+#include "duct_stream_framer.h"
+#include "duct_treiber.h"
 #include "duct_xopening.h"
 
+#include <assert.h>
+#include <stdatomic.h>
+#include <stddef.h>
 #include <string.h>
 
 static constexpr size_t s_len_prefix = 2u;
@@ -50,242 +19,430 @@ static constexpr size_t s_pdu_ct_max = 16384u;
 static constexpr size_t s_pdu_overhead = duct_noise_counter_size + duct_noise_tag_size;
 static constexpr size_t s_pdu_overhead_compact = duct_noise_counter_compact_size + duct_noise_tag_size;
 static constexpr size_t s_engine_hs_budget = 512u;
-/** @brief Cap on resends of a handshake message, counted from the start of an
- *  exchange and again from its split. */
+static constexpr size_t s_payload_stk_cap = 256u;
+static constexpr size_t s_opening_stk_cap = 512u;
+static constexpr size_t s_seal_stk_spans = 16u;
 static constexpr uint8_t s_hs_tries = 4u;
 
-/** @brief Counter room kept below the sealing ceiling for an offer to land in.
- *  A 100 Gbit path carrying nothing but minimum-size PDUs moves under 2^29 of
- *  them a second, so this is seconds of line-rate traffic — an exchange that
- *  loses its message 1 still has room for @ref s_rekey_fail_cap retries. */
-static constexpr uint64_t s_offer_slack       = UINT64_C(1) << 32;
-/** @brief Send counter at which this instance offers a fresh key set.
- *  The lifetime-driven @c rekey normally arrives long first; this stands
- *  between an instance whose lifetime is switched off and a sealer that has
- *  stopped answering. */
-static constexpr uint64_t s_offer_at_messages =
-    duct_noise_seal_counter_max - s_offer_slack;
-/** @brief Rekey-handshake reads an instance may fail before it stops trying, per
- *  key lifetime: a responder's message 1, an initiator's message 2.
- *  Each read costs a Diffie-Hellman before anything can say whether it is
- *  genuine, so bytes that cost a sender nothing buy work here; this bounds that
- *  work. */
-static constexpr uint8_t  s_rekey_fail_cap    = 4u;
+static constexpr size_t   s_dgram_frag_mtu_cap      = 1232u;
+static constexpr size_t   s_dgram_frag_lead_size    = 4u + 4u;      /* fid + masked meta */
+static constexpr size_t   s_dgram_frag_mac_size     = 8u;           /* SipHash-2-4 tag */
+static constexpr size_t   s_dgram_frag_hdr_size     = s_dgram_frag_lead_size + s_dgram_frag_mac_size;
+static constexpr size_t   s_dgram_frag_len_prefix   = 2u;           /* be16 total_len inside reassembled payload */
+static constexpr unsigned s_dgram_frag_max_chunks   = 32u;
+static constexpr uint32_t s_dgram_frag_parity_bit   = UINT32_C(1) << 31;
+static constexpr uint32_t s_dgram_frag_rsv_mask     = (UINT32_C(1) << 30) | (UINT32_C(3) << 16);
+static constexpr uint64_t s_offer_slack = UINT64_C(1) << 32;
+static constexpr uint64_t s_offer_at_messages = duct_noise_seal_counter_max - s_offer_slack;
+static constexpr uint8_t  s_rekey_fail_cap = 4u;
+static constexpr uint16_t s_mux_empty_slot = UINT16_MAX;
+static constexpr unsigned s_tbl_state_shift = 56u;
+static constexpr uint64_t s_tbl_hold_mask   = (1ull << s_tbl_state_shift) - 1ull;
+static constexpr uint32_t s_hub_banks       = 8u;
+static constexpr uint64_t s_bank_live       = 1ull << 63;
+static constexpr uint64_t s_bank_held       = 1ull << 62;
+static constexpr uint64_t s_bank_cnt_mask   = s_bank_held - 1ull;
 
 static_assert(s_offer_slack < duct_noise_seal_counter_max,
     "the slack is subtracted from the ceiling and must not wrap past it");
 static_assert(s_rekey_fail_cap < UINT8_MAX,
     "the budget has to stop the counter short of the wrap that reopens it");
 
-/** @brief What this instance's keys are doing.
- *  @c key_offering and @c key_pending are the two halves of a rekey: an offer
- *  outstanding, then a fresh set awaiting its first authentic PDU. */
 typedef enum : uint8_t {
-    key_handshaking, /**< First exchange; no transport keys yet. */
-    key_confirming,  /**< An IKpsk2 responder's first key set, which no PDU has
-                       *   authenticated under yet. */
-    key_settled,     /**< One key set, both directions. */
-    key_offering,    /**< An offer is outstanding; the settled keys still carry
-                       *   everything. */
-    key_pending,     /**< Fresh keys in @c tp, the ones they replace in
-                       *   @c prev. */
+    key_mux_offer = 0u,
+    key_handshaking,
+    key_confirming,
+    key_settled,
+    key_offering,
+    key_pending,
 } key_state_t;
 
 static_assert(sizeof(key_state_t) == sizeof(uint8_t),
     "key_state_t must be 8 bits wide");
 
-/** @brief Where an XKpsk3 exchange stands at one end.
- *  A state names the message the end awaits, or the repeats it answers once
- *  settled. The two confirm states exist on the datagram vtbl alone: a stream
- *  frees the context at the split. */
 typedef enum : uint8_t {
-    hc_i_m2,      /**< Initiator awaiting message 2. */
-    hc_i_confirm, /**< Initiator settled, answering repeats of message 2. */
-    hc_r_m1,      /**< Responder awaiting message 1. */
-    hc_r_m3,      /**< Responder awaiting message 3, answering repeats of
-                    *   message 1. */
-    hc_r_confirm, /**< Responder settled, taking repeats of messages 1 and 3
-                    *   without a word. */
+    hc_reasm_only = 0u,
+    hc_i_m2,
+    hc_i_confirm,
+    hc_r_m1,
+    hc_r_m3,
+    hc_r_confirm,
 } hc_state_t;
 
 static_assert(sizeof(hc_state_t) == sizeof(uint8_t),
     "hc_state_t must be 8 bits wide");
 
-/** @brief Bytes of the framed room an instance works its handshake messages in:
- *  the length prefix, message 1's fixed fields, the config's hello, the padding
- *  and the tag. The config's hello length is bounded at create so that this
- *  stays inside the handshake budget and the PDU envelope, and the kept-length
- *  fields of an exchange are @c uint16_t wide. */
-static size_t s_hs_frame_max(size_t hello_len)
-{
-    return s_len_prefix + duct_noise_msg1_fixed_size + hello_len + duct_noise_hs_pad_max
-         + duct_noise_tag_size;
-}
+typedef enum : uint8_t {
+    sf_rx_none = 0u,
+    sf_rx_hdr,
+    sf_rx_body,
+} sf_rx_state_t;
 
-/** @brief Length and closing tag of a peer message taken, which tell a repeat of it. */
+static_assert(sizeof(sf_rx_state_t) == sizeof(uint8_t),
+    "sf_rx_state_t must be 8 bits wide");
+
+typedef enum : uint8_t {
+    fl_eng_none      = 0u,
+    fl_eng_initiator = 1u << 0,
+    fl_eng_dgram     = 1u << 1,
+    fl_eng_peer_s    = 1u << 2,
+    fl_eng_have_ls   = 1u << 3,
+    fl_eng_self_frm  = 1u << 4,
+    fl_eng_mux       = 1u << 5,
+    fl_eng_mux_tx    = 1u << 6,
+} eng_flags_t;
+
 typedef struct {
-    uint16_t len;                      /**< Body length, bytes; a hello past a byte's
-                                        *  width is a length the config may name. */
-    uint8_t tag[duct_noise_tag_size];  /**< Last @c duct_noise_tag_size bytes of the body. */
+    uint16_t len;
+    uint8_t  tag[duct_crypto_max_tag_size]; /* AEAD tag ceiling from crypto ABI */
 } seen_t;
 
-/** @brief Handshake context of an XKpsk3 exchange.
- *  Made with the instance; freed when a PDU of the peer authenticates, at the
- *  split on a stream, or with the instance. */
+typedef enum : uint8_t {
+    frag_rx_idle = 0u,
+    frag_rx_collect,
+    frag_rx_parity,
+    frag_rx_complete,
+} frag_rx_state_t;
+
+typedef enum : uint8_t {
+    frag_step_pass = 0u,
+    frag_step_yield,
+    frag_step_ready,
+    frag_step_bad,
+} frag_step_rc_t;
+
 typedef struct {
-    duct_noise_hs_t *hs;                /**< Handshake state of the exchange, destroyed at
-                                          *  the split. */
-    duct_ptr_t(uint8_t) last;           /**< Last message this end sent, as emitted; kept
-                                          *  on the datagram vtbl alone, an allocation of
-                                          *  the config's frame length. */
-    uint16_t         last_len;          /**< Bytes in @c last, 0 until one is kept. */
-    seen_t         seen[2];           /**< Peer messages taken, in arrival order; kept on
-                                          *  the datagram vtbl alone. */
-    uint8_t          seen_n;            /**< Entries in @c seen. */
-    hc_state_t     state;             /**< Where the exchange stands. */
-    uint8_t          tries;             /**< Resends of @c last since the start or the split,
-                                          *  at most @c s_hs_tries. */
+    const uint8_t *chunk;
+    uint32_t       fid;
+    uint16_t       chunk_len;
+    uint16_t       chunk_stride;
+    uint8_t        k;
+    uint8_t        idx;
+    bool           is_parity;
+} s_frag_pkt_t;
+
+typedef struct {
+    duct_ptr_t(uint8_t) buf;
+    uint32_t            fid;
+    uint32_t            got_mask;
+    uint16_t            chunk_stride;
+    uint8_t             k;
+    bool                has_parity;
+    frag_rx_state_t     state;
+} frag_rx_t;
+
+typedef struct {
+    duct_noise_hs_t    *hs;
+    duct_ptr_t(uint8_t) last;
+    frag_rx_t           reasm;
+    uint16_t            last_len;
+    seen_t              seen[2]; /* initiator or responder sees at most 2 HS messages for replay */
+    uint8_t             seen_n;
+    hc_state_t          state;
+    uint8_t             tries;
 } hs_ctx_t;
 
-/** @brief Outcome of the handshake context's step on one PDU. */
 typedef enum : uint8_t {
-    hc_out_pass,    /**< Not the context's PDU: the key states take it. */
-    hc_out_ok,      /**< Taken, with nothing to commit. */
-    hc_out_refused, /**< Refused: unseal answers @c rc_invalid_arg. */
+    hc_out_pass = 0u,
+    hc_out_ok,
+    hc_out_refused,
 } hc_out_t;
 
+typedef enum : uint8_t {
+    slot_active  = 0u,
+    slot_retired = 1u,
+} s_slot_state_t;
+
+typedef enum : uint8_t {
+    tbl_live    = 0u,
+    tbl_retired = 1u,
+} s_tbl_state_t;
+
 typedef struct {
-    struct duct_seal_engine base;
-    duct_noise_hs_t        *hs;
-    hs_ctx_t             *hc; /**< Handshake context of an XKpsk3 first exchange.
-                                  *  Null under IKpsk2 and once the exchange has
-                                  *  ended. */
-    duct_noise_transport_t  tp,
-                            prev;
-    const duct_noise_cfg_t *cfg;
-    duct_ptr_t(uint8_t)     peer_id; /**< The peer's naming, duct_noise_key_size
-                              *  bytes of static public key, then on a responder
-                              *  the hello its message 1 carried: an allocation
-                              *  of the config's key and hello lengths together,
-                              *  made when the instance is and freed when it
-                              *  ends. An IKpsk2 responder copies
-                              *  both out of message 1 once the allowed list,
-                              *  verify_peer and the PSK lookup pass; an XKpsk3
-                              *  responder copies the hello out of message 1 and
-                              *  the key out of message 3, those checks passing
-                              *  inside its read. An initiator copies the key out
-                              *  of its config, where reading message 2
-                              *  proves the peer holds the private half. */
-    duct_ptr_t(uint8_t)     hs_payload; /**< Work room of message 1's payload:
-                              *  the config's hello and the padding, hello_len +
-                              *  duct_noise_hs_pad_max bytes. Written by the send
-                              *  and the read paths of the handshake, which never
-                              *  run together on one instance. */
-    duct_ptr_t(uint8_t)     hs_frame; /**< Work room of a framed handshake
-                              *  message, s_hs_frame_max bytes. */
-    key_state_t           keys;
-    uint8_t                 rekey_fails; /**< Rekey-handshake reads refused since
-                              *  this instance's last @c rekey: message 1 on a
-                              *  responder, message 2 on an initiator. A
-                              *  successful read costs nothing here, so no peer
-                              *  spends another's budget. */
-    bool                    is_initiator;
-    uint8_t                 ss_cache[duct_noise_key_size]; /**< Diffie-Hellman
-                              *  between this instance's static key and the
-                              *  peer's, `ss` to the handshake pattern. Spent
-                              *  once and read by every rekey after, both
-                              *  statics outliving them all.
-                              *  Empty until a handshake runs under a settled
-                              *  peer key in @c peer_id, which a responder first
-                              *  has at the first rekey. */
-    uint8_t                 exporter[duct_noise_key_size]; /**< Exporter of
-                              *  the first exchange, which @c derive answers
-                              *  from; no rekey replaces it. */
+    duct_noise_suite_entry_t entry;
+    duct_noise_suite_res_t   res_stream;
+    duct_noise_suite_res_t   res_dgram;
+    uint8_t                  dgram_ok;
+    uint8_t _Atomic          state;
+} s_suite_slot_t;
+
+struct duct_noise_suite_table {
+    uint64_t _Atomic life;
+    size_t           count;
+    size_t           cap;
+    s_suite_slot_t  *entries;
+    uint16_t         max_spub_len;
+    uint16_t         max_hash_len;
+    uint16_t         max_ss_len;
+    uint16_t         max_hs_cap;
+    uint16_t         max_tp_ovh_stream;
+    uint16_t         max_tp_ovh_self;
+    uint16_t         max_tp_ovh_dgram;
+    alignas(s_suite_slot_t) uint16_t slots[];
+};
+
+static_assert(offsetof(struct duct_noise_suite_table, slots) % alignof(s_suite_slot_t) == 0u,
+    "duct_noise_suite_table::slots must preserve s_suite_slot_t alignment");
+
+typedef struct {
+    duct_noise_suite_table_t *_Atomic tbl;
+    uint64_t _Atomic                  guard;
+    uint32_t _Atomic                  next;
+} s_mux_bank_t;
+
+DUCT_TREIBER_DECLARE(s_mux_bank_free, s_mux_bank_t, next)
+
+struct duct_noise_suite_hub {
+    uint32_t _Atomic active;
+    uint64_t _Atomic free_head;
+    s_mux_bank_t     banks[s_hub_banks]; /* bound matches bounded max in-flight swaps over the ~5ns reader bracket */
+};
+
+typedef struct {
+    /* CL-0: hot pointers used on steady-state seal/unseal */
+    struct duct_seal_engine       base;
+    duct_noise_transport_t       *tp;
+    duct_noise_transport_t       *prev;
+    duct_stream_framer_t         *rx_framer;
+    const duct_noise_suite_res_t *su;
+    const duct_noise_cfg_t       *cfg;
+    duct_noise_hs_t              *hs;
+    hs_ctx_t                     *hc;
+    /* Cold / mux / handshake offsets; slab holds resident identity, exporter & ss_cache only */
+    const duct_noise_mux_cfg_t   *mcfg;
+    duct_noise_suite_table_t     *tbl;
+    const s_suite_slot_t         *slot;
+    uint32_t                      last_done_fid;
+    uint16_t                      pending_body_len;
+    uint16_t                      off_exporter;
+    uint16_t                      off_ss_cache;
+    key_state_t                   keys;
+    sf_rx_state_t                 sf_state;
+    eng_flags_t                   flags;
+    uint8_t                       rekey_fails;
+    alignas(16) uint8_t           slab[];
 } noise_engine_t;
 
-/** @brief Check whether @p e runs the datagram vtbl. */
-static bool s_is_dgram(const noise_engine_t *e)
+static_assert(offsetof(noise_engine_t, hc) + sizeof(void *) <= duct_cacheline_size,
+    "noise_engine_t hot pointers must stay inside CL-0");
+
+static inline bool s_is_init(const noise_engine_t *e)  { return duct_has(e->flags, fl_eng_initiator); }
+static inline bool s_is_dgram(const noise_engine_t *e) { return duct_has(e->flags, fl_eng_dgram); }
+
+static inline uint8_t *s_peer_id(noise_engine_t *e)          { return e->slab; }
+static inline uint8_t *s_ss_cache(noise_engine_t *e)         { return e->slab + e->off_ss_cache; }
+static inline uint8_t *s_exporter(noise_engine_t *e)         { return e->slab + e->off_exporter; }
+static inline const uint8_t *s_peer_id_c(const noise_engine_t *e)  { return e->slab; }
+static inline const uint8_t *s_exporter_c(const noise_engine_t *e) { return e->slab + e->off_exporter; }
+
+static size_t s_hs_hdr_size(const duct_noise_suite_res_t *su, bool dgram)
 {
-    return e->base.vtbl == duct_noise_vtbl_dgram();
+    return dgram || su->fmt.hs_fmt == noise_hs_raw ? 0u : s_len_prefix;
 }
 
-/** @brief Split @p hs into @p out, whose counter then crosses the wire as wide as
- *  @p e's vtbl sends it. */
-duct_zero_regs static bool s_split(const noise_engine_t *e, duct_noise_hs_t *hs, duct_noise_transport_t *out)
+static size_t s_eng_hs_hdr(const noise_engine_t *e)
 {
-    if (!duct_noise_hs_split(hs, out))
-        return false;
-    if (s_is_dgram(e))
-        out->counter_size = duct_noise_counter_compact_size;
-    return true;
+    if (duct_has(e->flags, fl_eng_mux) && !duct_has(e->flags, fl_eng_self_frm))
+        return e->base.vtbl->pdu_hdr_size;
+    return e->su ? s_hs_hdr_size(e->su, s_is_dgram(e)) : e->base.vtbl->pdu_hdr_size;
 }
 
-/** @brief The key set this instance seals under.
- *  A responder with a pending set seals under @c prev until a PDU proves the
- *  peer holds the fresh one, since message 2 may have been lost. An
- *  initiator switches at once: the responder minted that set before
- *  answering. */
+static size_t s_tp_hdr_size(const noise_engine_t *e)
+{
+    if (duct_has(e->flags, fl_eng_mux) && !duct_has(e->flags, fl_eng_self_frm))
+        return e->base.vtbl->pdu_hdr_size;
+    return (s_is_dgram(e) || e->su->fmt.tp_fmt == noise_tp_enc_len2_le) ? 0u : s_len_prefix;
+}
+
+static size_t s_tp_overhead(const noise_engine_t *e)
+{
+    if (e->su->fmt.tp_fmt == noise_tp_enc_len2_le)
+        return 2u + 2u * e->su->tag_len;
+    return (size_t)e->su->counter_size + e->su->tag_len;
+}
+
+static size_t s_pay_cap(const noise_engine_t *e)
+{
+    return e->cfg->hello_len + duct_noise_hs_pad_max;
+}
+
+static inline size_t s_static_pub_len(const duct_noise_suite_res_t *su)
+{
+    return su && su->static_kex ? su->static_kex->wire_pub_len : 0u;
+}
+
+static size_t s_max_body_for_pat(const duct_noise_suite_res_t *su,
+                                 const duct_noise_pattern_desc_t *pat)
+{
+    size_t max_body = 0u;
+    if (!pat)
+        return 0u;
+    for (unsigned m = 0u; m < pat->n_msgs; ++m) {
+        size_t fixed = duct_noise_pattern_msg_size_for(su, pat, m);
+        if (fixed > max_body)
+            max_body = fixed;
+    }
+    return max_body;
+}
+
+static size_t s_hs_frame_max_for(const duct_noise_suite_res_t *su, size_t hello_len, bool dgram)
+{
+    size_t max_body = duct_max(s_max_body_for_pat(su, su->pattern),
+                               s_max_body_for_pat(su, su->rekey_pattern));
+    return s_hs_hdr_size(su, dgram) + max_body + hello_len + duct_noise_hs_pad_max;
+}
+
+static size_t s_answer_overhead_for(const duct_noise_suite_res_t *su)
+{
+    return su->pattern->n_msgs > 1u ? duct_noise_pattern_msg_fixed_size(su, 1u) : duct_noise_msg2_size;
+}
+
+static size_t s_mux_hdr_size(const duct_noise_mux_cfg_t *mcfg)
+{
+    return mcfg && mcfg->mask_suite_id
+         ? duct_noise_mux_masked_hdr_size
+         : duct_noise_mux_plain_hdr_size;
+}
+
+static bool s_split(const noise_engine_t *e, duct_noise_hs_t *hs, duct_noise_transport_t **out)
+{
+    return duct_noise_hs_split_for(hs, e->su->counter_size, out);
+}
+
 static duct_noise_transport_t *s_tx(noise_engine_t *e)
 {
-    return e->keys == key_pending && !e->is_initiator ? &e->prev : &e->tp;
+    return e->keys == key_pending && !s_is_init(e) ? e->prev : e->tp;
 }
 
-/** @brief Key the handshake's masks derive from.
- *  The config's wire key, or its PSK where the wire key is all-zero. */
 duct_zero_regs static const uint8_t *s_mask_key(const duct_noise_cfg_t *cfg)
 {
-    static const uint8_t zero[duct_noise_key_size];
+    static const uint8_t zero[duct_noise_key_size]; /* fixed wire key width */
     return duct_ct_equal(cfg->wire_key, zero, sizeof zero) ? cfg->psk : cfg->wire_key;
 }
 
-/** @brief New handshake state of @p pattern for one exchange, a first handshake
- *  or a rekey.
- *  A responder carries no remote static key into one; an initiator carries the
- *  one it already holds. The masks run on @ref s_mask_key and the psk token on
- *  the config's PSK, which a responder with @c peer_psk replaces once its peer
- *  is named, by message 1 under IKpsk2 and by message 3 under XKpsk3.
- *  @return nullptr on allocation failure. */
-duct_zero_regs static duct_noise_hs_t *s_hs_new(noise_engine_t *e, duct_noise_pattern_t pattern)
+static uint8_t *s_scratch_get(size_t need, size_t stk_cap, uint8_t *stk, duct_ptr_t(uint8_t) *heap)
 {
-    auto hs = duct_noise_hs_create_for(pattern, &e->cfg->local_static,
-                                       e->is_initiator ? duct_at(e->peer_id) : nullptr,
-                                       s_mask_key(e->cfg), e->is_initiator, (duct_view_u8){});
+    if (need <= stk_cap)
+        return stk;
+    *heap = duct_new_secret(uint8_t, need);
+    return *heap ? duct_at(*heap) : nullptr;
+}
+
+static bool s_resolve_cfg_keys(const noise_engine_t *e, const duct_noise_suite_res_t *su,
+                               bool is_initiator, duct_view_cu8 *ls_priv, duct_view_cu8 *ls_pub,
+                               duct_view_cu8 *rs_pub)
+{
+    auto c = e->cfg;
+    auto skex = su->static_kex;
+    *ls_priv = (duct_view_cu8){};
+    *ls_pub  = (duct_view_cu8){};
+    *rs_pub  = (duct_view_cu8){};
+    if (!skex)
+        return true;
+
+    if (e->slot && e->slot->entry.local_static_priv.size > 0u) {
+        auto ent = &e->slot->entry;
+        duct_do_if(ent->local_static_priv.size != skex->priv_len
+                   || ent->local_static_pub.size != skex->wire_pub_len,
+                   return false);
+        *ls_priv = ent->local_static_priv;
+        *ls_pub  = ent->local_static_pub;
+    } else if (c->local_static_priv_ex.size != 0u || c->local_static_pub_ex.size != 0u) {
+        duct_do_if(c->local_static_priv_ex.size != skex->priv_len
+                   || c->local_static_pub_ex.size != skex->wire_pub_len,
+                   return false);
+        *ls_priv = c->local_static_priv_ex;
+        *ls_pub  = c->local_static_pub_ex;
+    } else if (skex->priv_len == duct_noise_key_size && skex->wire_pub_len == duct_noise_key_size) {
+        *ls_priv = (duct_view_cu8){ .data = c->local_static.priv, .size = duct_noise_key_size };
+        *ls_pub  = (duct_view_cu8){ .data = c->local_static.pub,  .size = duct_noise_key_size };
+    }
+
+    if (is_initiator && su->pattern->pre_resp) {
+        if (c->remote_static_pub_ex.size != 0u) {
+            duct_do_if(c->remote_static_pub_ex.size != skex->wire_pub_len, return false);
+            *rs_pub = c->remote_static_pub_ex;
+        } else if (skex->wire_pub_len == duct_noise_key_size) {
+            *rs_pub = (duct_view_cu8){ .data = c->remote_static_pub, .size = duct_noise_key_size };
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+duct_zero_regs static duct_noise_hs_t *
+s_hs_new_for(noise_engine_t *e, const duct_noise_suite_t *suite_override)
+{
+    bool init = s_is_init(e);
+    duct_view_cu8 ls_priv, ls_pub, rs_pub;
+    bool resolved = s_resolve_cfg_keys(e, e->su, init, &ls_priv, &ls_pub, &rs_pub);
+    duct_do_if(!resolved, return nullptr);
+    size_t spub_len = s_static_pub_len(e->su);
+    if (duct_has(e->flags, fl_eng_peer_s) && spub_len != 0u)
+        rs_pub = (duct_view_cu8){ .data = s_peer_id(e), .size = spub_len };
+
+    const duct_noise_suite_t *base_suite = e->slot ? &e->slot->entry.suite : &e->cfg->suite;
+    auto hs = duct_noise_hs_create_for_suite(
+        suite_override ? suite_override : base_suite,
+        ls_priv, ls_pub, rs_pub,
+        (duct_view_cu8){ .data = s_mask_key(e->cfg), .size = 32u },
+        init, (duct_view_u8){});
     duct_do_if(!hs, return nullptr);
     duct_noise_hs_set_psk(hs, e->cfg->psk);
-    duct_noise_hs_ss_cache(hs, e->ss_cache, duct_at(e->peer_id));
+    if (spub_len != 0u && (duct_has(e->flags, fl_eng_peer_s) || init))
+        duct_noise_hs_set_ss_cache(hs, s_ss_cache(e), e->su->ss_len, s_peer_id(e), spub_len);
     return hs;
 }
 
-/** @brief Make @p e's XKpsk3 handshake context, its state set by @p e's role.
- *  @return nullptr on allocation failure. */
-static hs_ctx_t *s_hc_new(noise_engine_t *e)
+static void s_frag_rx_reset(frag_rx_t *r)
 {
-    duct_auto_del auto hc = duct_new(hs_ctx_t);
-    duct_do_if(!hc, return nullptr);
-    hc->last = duct_new(uint8_t, s_hs_frame_max(e->cfg->hello_len));
-    duct_do_if(!hc->last, return nullptr);
-    hc->hs = s_hs_new(e, noise_pattern_xkpsk3);
-    duct_do_if(!hc->hs, { duct_del(hc->last); return nullptr; });
-    hc->state = e->is_initiator ? hc_i_m2 : hc_r_m1;
-    return duct_move(hc);
+    duct_del(r->buf);
+    *r = (frag_rx_t){};
 }
 
-/** @brief Release @p e's handshake context and the handshake state in it, if it holds one. */
+static bool s_hc_init_for(noise_engine_t *e, hs_ctx_t *hc)
+{
+    if (s_is_dgram(e) && !hc->last) {
+        size_t cap = s_hs_frame_max_for(e->su, e->cfg->hello_len, true)
+                   + (e->mcfg ? s_mux_hdr_size(e->mcfg) : 0u);
+        hc->last = duct_new(uint8_t, cap);
+        duct_do_if(!hc->last, return false);
+    }
+    hc->hs = s_hs_new_for(e, nullptr);
+    duct_do_if(!hc->hs, return false);
+    hc->state = s_is_init(e) ? hc_i_m2 : hc_r_m1;
+    return true;
+}
+
+static hs_ctx_t *s_hc_reasm_ensure(noise_engine_t *e)
+{
+    if (!e->hc)
+        e->hc = duct_new(hs_ctx_t);
+    return e->hc;
+}
+
 static void s_hc_free(noise_engine_t *e)
 {
     auto hc = e->hc;
     if (!hc)
         return;
+    s_frag_rx_reset(&hc->reasm);
     duct_noise_hs_destroy(hc->hs);
     duct_del(hc->last);
     duct_del(hc);
     e->hc = nullptr;
 }
 
-/** @brief Framed PDU length: 2-byte big-endian body count plus the prefix.
- *  0 on a zero body, which no Noise PDU has — the shortest carries an 8-byte
- *  counter and a 16-byte tag.
- */
+static void s_hc_reasm_drop(noise_engine_t *e)
+{
+    if (!e->hc)
+        return;
+    s_frag_rx_reset(&e->hc->reasm);
+    if (e->hc->state == hc_reasm_only)
+        s_hc_free(e);
+}
+
 static size_t s_pdu_len(duct_view_u8 hdr)
 {
     auto h = (const uint8_t *)hdr.data;
@@ -293,63 +450,127 @@ static size_t s_pdu_len(duct_view_u8 hdr)
     return body == 0u ? 0u : s_len_prefix + body;
 }
 
-/** @brief Per-conn instance over the caller's borrowed static keys.
- *  @p cfg is a @ref duct_noise_cfg_t.
- *  A responder passes no remote static key — it learns the peer's from
- *  message 1 under IKpsk2 and from message 3 under XKpsk3 — while an initiator
- *  must already hold it. @p role naming neither side is refused here too, not
- *  only at wire construction, since this vtbl is reachable without one. @p vt is
- *  the vtbl the instance takes its framing from. The config's pattern decides
- *  what the first exchange lives in: IKpsk2 a handshake state, XKpsk3 a
- *  handshake context.
- *  @return nullptr for a missing config, a pattern at or past
- *          @c noise_pattern_count, a role naming neither side, or an
- *          allocation failure.
- */
-duct_zero_regs static duct_seal_engine_t *s_create_framed(const duct_seal_engine_vtbl_t *vt, void *cfg,
-                                           duct_seal_role_t role)
+static duct_seal_engine_t *s_create(const duct_seal_engine_vtbl_t *self, void *cfg, duct_seal_role_t role);
+static duct_seal_engine_t *s_create_dgram(const duct_seal_engine_vtbl_t *self, void *cfg, duct_seal_role_t role);
+
+static bool s_bind_suite_runtime(noise_engine_t *e, const duct_noise_suite_res_t *su,
+                                 const s_suite_slot_t *slot)
+{
+    bool dgram = s_is_dgram(e);
+    bool init = s_is_init(e);
+    size_t spub_len = s_static_pub_len(su);
+    if (e->cfg->n_allowed > 0u && spub_len > 0u) {
+        size_t stride = e->cfg->allowed_stride ? e->cfg->allowed_stride : spub_len;
+        duct_do_if(!e->cfg->allowed || stride < spub_len, return false);
+    }
+
+    size_t hs_cap = s_hs_frame_max_for(su, e->cfg->hello_len, dgram);
+    size_t budget = e->base.vtbl->engine_hs_budget ? e->base.vtbl->engine_hs_budget : s_engine_hs_budget;
+    duct_do_if(hs_cap > budget, return false);
+
+    e->su   = su;
+    e->slot = slot;
+
+    duct_view_cu8 ls_priv, ls_pub, rs_pub;
+    bool keys_ok = s_resolve_cfg_keys(e, su, init, &ls_priv, &ls_pub, &rs_pub);
+    duct_do_if(!keys_ok, return false);
+
+    if (ls_priv.size != 0u)
+        e->flags = duct_or(e->flags, fl_eng_have_ls);
+    e->off_exporter = (uint16_t)(spub_len + e->cfg->hello_len);
+    e->off_ss_cache = (uint16_t)(e->off_exporter + su->hash_len);
+
+    if (su->fmt.tp_fmt == noise_tp_enc_len2_le) {
+        e->flags = duct_or(e->flags, fl_eng_self_frm);
+        if (!e->rx_framer) {
+            size_t tp_max = s_pdu_ct_max + 2u * su->tag_len;
+            e->rx_framer = duct_stream_framer_create(duct_max(hs_cap, tp_max), true);
+            duct_do_if(!e->rx_framer, return false);
+            e->sf_state = sf_rx_hdr;
+        }
+    }
+
+    if (init && su->pattern->pre_resp && rs_pub.size == spub_len) {
+        memcpy(s_peer_id(e), rs_pub.data, spub_len);
+        e->flags = duct_or(e->flags, fl_eng_peer_s);
+    }
+
+    if (su->pattern->n_msgs >= 3u) {
+        auto hc = s_hc_reasm_ensure(e);
+        bool hc_ok = hc && s_hc_init_for(e, hc);
+        duct_do_if(!hc_ok, return false);
+    } else {
+        s_hc_reasm_drop(e);
+        e->hs = s_hs_new_for(e, nullptr);
+        duct_do_if(!e->hs, return false);
+    }
+
+    e->keys = key_handshaking;
+    return true;
+}
+
+static void s_tbl_release(duct_noise_suite_table_t *tbl)
+{
+    if (!tbl)
+        return;
+    uint64_t prev = duct_atomic_fetch(sub, &tbl->life, 1ull, acq_rel);
+    assert((prev & s_tbl_hold_mask) > 0u);
+    if ((prev & s_tbl_hold_mask) == 1ull)
+        duct_del(tbl);
+}
+
+duct_zero_regs static void s_destroy(duct_seal_engine_t *eng)
+{
+    auto e = DUCT_CAST(noise_engine_t, base, eng);
+    duct_noise_hs_destroy(e->hs);
+    s_hc_free(e);
+    duct_noise_transport_destroy(e->tp);
+    duct_noise_transport_destroy(e->prev);
+    duct_stream_framer_destroy(e->rx_framer);
+    s_tbl_release(e->tbl);
+    duct_del(e);
+}
+
+static inline void s_engine_auto_drop(noise_engine_t **ep)
+{
+    if (*ep)
+        s_destroy(&(*ep)->base);
+}
+
+duct_zero_regs static duct_seal_engine_t *
+s_create_framed(const duct_seal_engine_vtbl_t *vt, void *cfg, duct_seal_role_t role)
 {
     auto c = (const duct_noise_cfg_t *)cfg;
-    /* The config names the hello length, and the engine handshake budget
-     * bounds it: message 1 carries the hello, the padding and the tag inside the
-     * budget, prefix included. A length past that cannot send, and create returns
-     * nullptr on validation failure. */
-    duct_do_if(!c || c->suite.pattern >= noise_pattern_count, return nullptr);
-    duct_do_if(c->hello_len + duct_noise_hs_pad_max
-                   > s_engine_hs_budget - (s_len_prefix + duct_noise_msg1_fixed_size
-                                           + duct_noise_tag_size),
-               return nullptr);
     bool role_ok = duct_seal_role_valid(role);
-    duct_do_if(!role_ok, return nullptr);
-    bool initiator = role == seal_role_initiator;
-    duct_auto_del auto e = duct_new_secret(noise_engine_t);
+    duct_do_if(!c || !role_ok, return nullptr);
+
+    bool dgram = vt->retry != nullptr;
+    duct_noise_suite_res_t su;
+    bool su_ok = duct_noise_suite_resolve(&c->suite, dgram, &su);
+    bool warm_ok = su_ok && duct_noise_suite_warm_up(&su);
+    duct_do_if(!warm_ok, return nullptr);
+
+    size_t spub_len = s_static_pub_len(&su);
+    size_t res_base = duct_align_up(spub_len + c->hello_len + su.hash_len + su.ss_len,
+                                    alignof(duct_noise_suite_res_t));
+    size_t tail = res_base + sizeof(duct_noise_suite_res_t);
+
+    [[gnu::cleanup(s_engine_auto_drop)]] noise_engine_t *e =
+        duct_at(duct_new_secret(noise_engine_t, 1u, alignof(max_align_t), tail));
     duct_do_if(!e, return nullptr);
-    e->cfg = c;
-    e->is_initiator = initiator;
+
     e->base.vtbl = vt;
-    e->keys = key_handshaking;
-    e->peer_id = duct_new_secret(uint8_t, duct_noise_key_size + c->hello_len);
-    duct_do_if(!e->peer_id, return nullptr);
-    e->hs_payload = duct_new_secret(uint8_t, c->hello_len + duct_noise_hs_pad_max);
-    e->hs_frame = duct_new_secret(uint8_t, s_hs_frame_max(c->hello_len));
-    if (!e->hs_payload || !e->hs_frame) {
-        duct_del(e->peer_id);
-        duct_del(e->hs_payload);
-        duct_del(e->hs_frame);
-        return nullptr;
-    }
-    if (initiator)
-        memcpy(duct_at(e->peer_id), c->remote_static_pub, duct_noise_key_size);
-    if (c->suite.pattern == noise_pattern_xkpsk3)
-        e->hc = s_hc_new(e);
-    else
-        e->hs = s_hs_new(e, noise_pattern_ikpsk2);
-    if (!e->hs && !e->hc) {
-        duct_del(e->peer_id);
-        duct_del(e->hs_payload);
-        duct_del(e->hs_frame);
-        return nullptr;
-    }
+    e->cfg = c;
+    if (role == seal_role_initiator)
+        e->flags = duct_or(e->flags, fl_eng_initiator);
+    if (dgram)
+        e->flags = duct_or(e->flags, fl_eng_dgram);
+
+    auto su_dst = (duct_noise_suite_res_t *)(e->slab + res_base);
+    *su_dst = su;
+    bool bound = s_bind_suite_runtime(e, su_dst, nullptr);
+    duct_do_if(!bound, return nullptr);
+
     return &duct_move(e)->base;
 }
 
@@ -363,43 +584,64 @@ static duct_seal_engine_t *s_create_dgram(const duct_seal_engine_vtbl_t *self, v
     return s_create_framed(self, cfg, role);
 }
 
-/** @brief Release the instance, a handshake state or context still live included.
- *  The block is wiped whole: the transport keys, the exporter and the Diffie-Hellman cache
- *  go with it. */
-duct_zero_regs static void s_destroy(duct_seal_engine_t *eng)
+static size_t s_tp_seal_one(const noise_engine_t *e, duct_noise_transport_t *t,
+                            const duct_view_u8 *spans, size_t n_spans,
+                            size_t pt_len, size_t out_cap, uint8_t *out)
 {
-    auto e = DUCT_CAST(noise_engine_t, base, eng);
-    duct_noise_hs_destroy(e->hs);
-    s_hc_free(e);
-    duct_noise_transport_destroy(&e->tp);
-    duct_noise_transport_destroy(&e->prev);
-    duct_del(e->peer_id);
-    duct_del(e->hs_payload);
-    duct_del(e->hs_frame);
-    duct_del(e);
-}
-
-/** @brief Backfill @p framed's @p hdr bytes of length prefix and hand the whole
- *  PDU to @c tx_append. The body is already written at @p hdr, so no copy
- *  happens here.
- */
-static bool s_emit(duct_unseal_ctx_t *ctx, size_t hdr, size_t len,
-                   uint8_t framed[static hdr + len])
-{
-    duct_do_if(len == 0u, return false);
+    if (e->su->fmt.tp_fmt == noise_tp_enc_len2_le)
+        return duct_noise_transport_seal_enc_len2_le(t, spans, n_spans, out_cap, out);
+    size_t hdr = s_tp_hdr_size(e);
+    size_t body = duct_noise_transport_seal_size_of(t, pt_len);
+    duct_do_if(out_cap < hdr + body, return 0u);
     if (hdr)
-        duct_store_be16(framed, (uint16_t)len);
-    return ctx->tx_append(ctx, (duct_view_u8){ .data = framed, .size = hdr + len });
+        duct_store_be16(out, (uint16_t)body);
+    size_t got = duct_noise_transport_seal(t, spans, n_spans, body, out + hdr);
+    return got == body ? hdr + body : 0u;
 }
 
-/** @brief Pad the payload in @p out behind its first @p lead bytes with a random
- *  run of zeros, @p room being the bytes @p out holds.
- *  The run is a handshake message's padding; the bytes are zero, since the
- *  handshake AEAD makes the ciphertext pseudorandom whatever they are. The run
- *  stays within @p room behind the lead, so the whole stays within the room the
- *  caller sized from its config. */
-static size_t s_hs_pad(size_t room, uint8_t out[static room], size_t lead)
+static void s_mux_build_hdr(const duct_noise_mux_cfg_t *mcfg, uint16_t id, const uint8_t *body,
+                            size_t body_len, uint8_t *out_hdr)
 {
+    if (!mcfg->mask_suite_id) {
+        duct_store_be16(out_hdr, id);
+        return;
+    }
+    size_t head = duct_min(body_len, (size_t)16u);
+    uint64_t mask = duct_siphash24(mcfg->mux_key, body, head);
+    duct_store_be16(out_hdr, id ^ (uint16_t)mask);
+    uint8_t mac_in[18]; /* 16B handshake prefix + 2B masked suite_id */
+    memcpy(mac_in, body, head);
+    memcpy(mac_in + head, out_hdr, 2u);
+    uint64_t tag = duct_siphash24(mcfg->mux_key, mac_in, head + 2u);
+    duct_sip_put_le64(8u, out_hdr + 2u, tag);
+}
+
+static bool s_mux_verify_hdr(const duct_noise_mux_cfg_t *mcfg, const uint8_t *hdr,
+                             const uint8_t *body, size_t body_len, uint16_t *out_id)
+{
+    if (!mcfg->mask_suite_id) {
+        *out_id = (uint16_t)duct_load_be16(hdr);
+        return true;
+    }
+    size_t head = duct_min(body_len, (size_t)16u);
+    uint8_t mac_in[18]; /* 16B handshake prefix + 2B masked suite_id */
+    memcpy(mac_in, body, head);
+    memcpy(mac_in + head, hdr, 2u);
+    uint8_t want_tag[8]; /* SipHash-2-4 tag */
+    duct_sip_put_le64(sizeof want_tag, want_tag,
+                      duct_siphash24(mcfg->mux_key, mac_in, head + 2u));
+    bool tag_ok = duct_ct_equal(want_tag, hdr + 2u, sizeof want_tag);
+    duct_do_if(!tag_ok, return false);
+    uint16_t masked_id = (uint16_t)duct_load_be16(hdr);
+    uint64_t mask = duct_siphash24(mcfg->mux_key, body, head);
+    *out_id = masked_id ^ (uint16_t)mask;
+    return true;
+}
+
+static size_t s_hs_pad_for(const noise_engine_t *e, size_t room, uint8_t out[static room], size_t lead)
+{
+    if (e && !s_is_dgram(e) && e->su->fmt.hs_fmt == noise_hs_raw)
+        return lead;
     uint32_t draw = 0u;
     duct_discard duct_random_bytes(&draw, sizeof draw);
     size_t n = draw % (room - lead + 1u);
@@ -407,199 +649,281 @@ static size_t s_hs_pad(size_t room, uint8_t out[static room], size_t lead)
     return lead + n;
 }
 
-/** @brief Draw the random zero padding of a message 2 answering a message 1 of
- *  @p msg1_body bytes, short enough that message 2 is no larger than that
- *  message 1 and no longer than the padding bound both ends build with.
- *  @return the padding, a payload over @p pad. */
-static duct_view_u8 s_answer_pad(uint8_t pad[static duct_noise_hs_pad_max], size_t msg1_body)
+static size_t s_answer_pad_len(const noise_engine_t *e, const duct_noise_hs_t *hs, size_t msg1_body,
+                               size_t cap, uint8_t out[static cap])
 {
-    size_t cap = msg1_body > duct_noise_msg2_size ? msg1_body - duct_noise_msg2_size : 0u;
-    return (duct_view_u8){ .data = pad, .size = duct_min(s_hs_pad(duct_noise_hs_pad_max, pad, 0u), cap) };
+    size_t m2_min = s_answer_overhead_for(duct_noise_hs_suite(hs));
+    size_t room = msg1_body > m2_min ? msg1_body - m2_min : 0u;
+    return duct_min(s_hs_pad_for(e, duct_min(cap, duct_noise_hs_pad_max), out, 0u), room);
 }
 
-/** @brief Build message 1's payload in the instance's work room: the config's
- *  hello, then random zero padding. */
-static duct_view_u8 s_msg1_payload(const noise_engine_t *e)
+static size_t s_msg1_payload_build(const noise_engine_t *e, size_t cap, uint8_t out[static cap])
 {
     size_t lead = e->cfg->hello_len;
-    auto payload = duct_at(e->hs_payload);
     if (lead)
-        memcpy(payload, e->cfg->hello, lead);
-    return (duct_view_u8){ .data = payload, .size = s_hs_pad(lead + duct_noise_hs_pad_max, payload, lead) };
+        memcpy(out, e->cfg->hello, lead);
+    return s_hs_pad_for(e, cap, out, lead);
 }
 
-/** @brief Write this initiator's IKpsk2 message 1 and hand it to @p ctx.
- *  The payload is the config's hello then random zero padding, and the PDU leads
- *  with the vtbl's length prefix where it has one.
- *  @return false when the message does not write or @p ctx refuses it. */
-duct_zero_regs static bool s_offer_msg1(noise_engine_t *e, duct_unseal_ctx_t *ctx)
+static void s_frag_key_get(const noise_engine_t *e, uint8_t out_key[static duct_siphash_key_size])
 {
-    size_t hdr = e->base.vtbl->pdu_hdr_size;
-    size_t framed_cap = s_hs_frame_max(e->cfg->hello_len);
-    size_t len = 0u;
-    return duct_noise_hs_write_msg1(e->hs, s_msg1_payload(e), framed_cap - hdr,
-                                    duct_at(e->hs_frame) + hdr, &len)
-        && s_emit(ctx, hdr, len, duct_at(e->hs_frame));
+    const uint8_t *src = e->mcfg ? e->mcfg->mux_key : s_mask_key(e->cfg);
+    memcpy(out_key, src, duct_siphash_key_size);
 }
 
-/** @brief Write the IKpsk2 message 2 into a PDU behind @p hdr bytes of length
- *  prefix and hand it to @p ctx. */
-duct_zero_regs static bool s_answer_msg1(duct_noise_hs_t *hs, duct_unseal_ctx_t *ctx, size_t hdr,
-                          duct_view_u8 payload, size_t framed_cap,
-                          uint8_t framed[static framed_cap])
+static uint32_t s_frag_meta_mask(const uint8_t key[static duct_siphash_key_size], uint32_t fid)
 {
-    size_t len = 0u;
-    return duct_noise_hs_write_msg2(hs, payload, framed_cap - hdr, framed + hdr, &len)
-        && s_emit(ctx, hdr, len, framed);
+    uint8_t fid_be[4];
+    duct_store_be32(fid_be, fid);
+    return (uint32_t)duct_siphash24(key, fid_be, sizeof fid_be);
 }
 
-/** @brief Write the IKpsk2 initiator's key confirmation, an empty PDU sealed under
- *  @c tp, and hand it to @p ctx.
- *  It leaves at the split: the responder names its peer only on a PDU
- *  authenticating under these keys, and a protocol stays free to hold all
- *  application traffic until then. */
-duct_zero_regs static bool s_confirm(noise_engine_t *e, duct_unseal_ctx_t *ctx)
+static size_t s_frag_ceil_of(const duct_unseal_ctx_t *ctx)
 {
-    size_t hdr = e->base.vtbl->pdu_hdr_size;
-    uint8_t framed[s_len_prefix + s_pdu_overhead];
-    size_t len = duct_noise_transport_seal(&e->tp, nullptr, 0u, sizeof framed - hdr,
-                                           framed + hdr);
-    return s_emit(ctx, hdr, len, framed);
+    return ctx && ctx->opening_ceiling
+         ? duct_min((size_t)ctx->opening_ceiling, s_dgram_frag_mtu_cap)
+         : s_dgram_frag_mtu_cap;
 }
 
-/** @brief Hand the message at @p framed, @p len body bytes behind the vtbl's length
- *  prefix, to @p ctx.
- *  The datagram vtbl also keeps it in @c last as the message a repeat is answered
- *  with, whether or not @p ctx took it.
- *  @return false when @p ctx refuses it. */
-static bool s_hc_send(noise_engine_t *e, duct_unseal_ctx_t *ctx, size_t len,
-                      uint8_t framed[static len])
+static inline uint8_t s_frag_stream_byte(const uint8_t len_be[static s_dgram_frag_len_prefix],
+                                         const uint8_t *frame, size_t spos)
 {
-    size_t hdr = e->base.vtbl->pdu_hdr_size;
-    bool sent = s_emit(ctx, hdr, len, framed);
-    if (s_is_dgram(e)) {
-        memcpy(duct_at(e->hc->last), framed, hdr + len);
-        e->hc->last_len = (uint16_t)(hdr + len);
+    return spos < s_dgram_frag_len_prefix ? len_be[spos]
+                                          : frame[spos - s_dgram_frag_len_prefix];
+}
+
+static bool s_frag_sign_and_emit(duct_unseal_ctx_t *ctx,
+                                 const uint8_t fkey[static duct_siphash_key_size],
+                                 uint32_t fid, uint32_t meta_mask,
+                                 uint8_t pkt[static s_dgram_frag_mtu_cap],
+                                 uint32_t meta_plain, size_t clen)
+{
+    duct_store_be32(pkt, fid);
+    duct_store_be32(pkt + 4u, meta_plain ^ meta_mask);
+    uint64_t tag = duct_siphash24(fkey, pkt, s_dgram_frag_lead_size + clen);
+    duct_sip_put_le64(s_dgram_frag_mac_size, pkt + s_dgram_frag_lead_size + clen, tag);
+    return ctx->tx_append(ctx, (duct_view_u8){ .data = pkt, .size = s_dgram_frag_hdr_size + clen });
+}
+
+static bool s_frag_tx_emit(const noise_engine_t *e, duct_unseal_ctx_t *ctx, size_t frag_ceil,
+                           const uint8_t *frame, size_t total)
+{
+    duct_do_if(frag_ceil < s_dgram_frag_hdr_size + 16u || total > UINT16_MAX, return false);
+    size_t chunk_max = frag_ceil - s_dgram_frag_hdr_size;
+    size_t stream_len = s_dgram_frag_len_prefix + total;
+    size_t k = (stream_len + chunk_max - 1u) / chunk_max;
+    duct_do_if(k < 2u || k > s_dgram_frag_max_chunks, return false);
+
+    duct_secret_array(uint8_t, fkey, duct_siphash_key_size);
+    s_frag_key_get(e, fkey);
+    uint32_t fid = 0u;
+    duct_discard duct_random_bytes(&fid, sizeof fid);
+    if (fid == 0u)
+        fid = 1u;
+    uint32_t meta_mask = s_frag_meta_mask(fkey, fid);
+
+    uint8_t len_be[s_dgram_frag_len_prefix];
+    duct_store_be16(len_be, (uint16_t)total);
+
+    /* Single MTU-capped working buffer fits within the IPv6-safe datagram ceiling (1232 B). */
+    uint8_t pkt[s_dgram_frag_mtu_cap];
+
+    for (size_t idx = 0u; idx < k; ++idx) {
+        size_t off = idx * chunk_max;
+        size_t clen = duct_min(chunk_max, stream_len - off);
+        for (size_t j = 0u; j < clen; ++j)
+            pkt[s_dgram_frag_lead_size + j] = s_frag_stream_byte(len_be, frame, off + j);
+        uint32_t meta_plain = ((uint32_t)k << 24) | ((uint32_t)idx << 18) | (uint32_t)chunk_max;
+        if (!s_frag_sign_and_emit(ctx, fkey, fid, meta_mask, pkt, meta_plain, clen))
+            return false;
     }
+
+    memset(pkt + s_dgram_frag_lead_size, 0, chunk_max);
+    for (size_t idx = 0u; idx < k; ++idx) {
+        size_t off = idx * chunk_max;
+        size_t clen = duct_min(chunk_max, stream_len - off);
+        for (size_t j = 0u; j < clen; ++j)
+            pkt[s_dgram_frag_lead_size + j] ^= s_frag_stream_byte(len_be, frame, off + j);
+    }
+    uint32_t pmeta = s_dgram_frag_parity_bit | ((uint32_t)k << 24)
+                   | ((uint32_t)k << 18) | (uint32_t)chunk_max;
+    return s_frag_sign_and_emit(ctx, fkey, fid, meta_mask, pkt, pmeta, chunk_max);
+}
+
+static bool s_dgram_hs_tx_emit(const noise_engine_t *e, duct_unseal_ctx_t *ctx,
+                               const uint8_t *frame, size_t total)
+{
+    if (s_is_dgram(e) && e->su) {
+        size_t frag_ceil = s_frag_ceil_of(ctx);
+        bool allow_frag = e->su->fmt.hs_fmt == noise_hs_dgram_frag || total > s_dgram_frag_mtu_cap;
+        if (allow_frag && total > frag_ceil)
+            return s_frag_tx_emit(e, ctx, frag_ceil, frame, total);
+    }
+    return ctx->tx_append(ctx, (duct_view_u8){ .data = (void *)frame, .size = total });
+}
+
+duct_zero_regs static bool
+s_emit_hs(noise_engine_t *e, duct_noise_hs_t *hs, duct_unseal_ctx_t *ctx,
+          duct_view_u8 payload, bool record_last)
+{
+    bool with_mux = duct_has(e->flags, fl_eng_mux_tx);
+    size_t inner_hdr = s_eng_hs_hdr(e);
+    size_t mh = with_mux ? s_mux_hdr_size(e->mcfg) : 0u;
+    size_t max_msg = s_hs_frame_max_for(e->su, e->cfg->hello_len, s_is_dgram(e));
+    size_t cap = max_msg + mh;
+    size_t budget = e->base.vtbl->engine_hs_budget ? e->base.vtbl->engine_hs_budget : s_engine_hs_budget;
+
+    duct_secret_array(uint8_t, stk_frame, s_engine_hs_budget);
+    duct_auto_del duct_ptr_t(uint8_t) heap_frame = nullptr;
+    uint8_t *frame = s_scratch_get(cap, sizeof stk_frame, stk_frame, &heap_frame);
+    duct_do_if(!frame, return false);
+
+    size_t len = 0u;
+    bool ok = duct_noise_hs_write_step(hs, payload, cap - inner_hdr - mh,
+                                       frame + inner_hdr + mh, &len);
+    duct_do_if(!ok || len == 0u || inner_hdr + mh + len > budget, return false);
+
+    if (with_mux)
+        s_mux_build_hdr(e->mcfg, e->mcfg->client_suite_id, frame + inner_hdr + mh, len,
+                        frame + inner_hdr);
+    if (inner_hdr)
+        duct_store_be16(frame, (uint16_t)(mh + len));
+
+    size_t total = inner_hdr + mh + len;
+    if (record_last && e->hc && s_is_dgram(e)) {
+        memcpy(duct_at(e->hc->last), frame, total);
+        e->hc->last_len = (uint16_t)total;
+    }
+
+    bool sent = s_dgram_hs_tx_emit(e, ctx, frame, total);
+    if (sent && with_mux)
+        e->flags = duct_and(e->flags, duct_not(fl_eng_mux_tx));
     return sent;
 }
 
-/** @brief Arm the next resend of the last message, @c hs_rto_ms shifted left by
- *  the resends made.
- *  Nothing is armed by a context without @c arm, on a stream, with @c hs_rto_ms
- *  of 0 or once @c s_hs_tries resends are made. */
+duct_zero_regs static bool s_offer_msg1(noise_engine_t *e, duct_noise_hs_t *hs,
+                                        duct_unseal_ctx_t *ctx, bool record_last)
+{
+    size_t pay_cap = s_pay_cap(e);
+    duct_secret_array(uint8_t, stk_pay, s_payload_stk_cap);
+    duct_auto_del duct_ptr_t(uint8_t) heap_pay = nullptr;
+    uint8_t *pay = s_scratch_get(pay_cap, sizeof stk_pay, stk_pay, &heap_pay);
+    duct_do_if(!pay, return false);
+    size_t plen = s_msg1_payload_build(e, pay_cap, pay);
+    return s_emit_hs(e, hs, ctx, (duct_view_u8){ .data = pay, .size = plen }, record_last);
+}
+
+duct_zero_regs static bool s_answer_hs(noise_engine_t *e, duct_noise_hs_t *hs,
+                                       duct_unseal_ctx_t *ctx, size_t msg1_body, bool record_last)
+{
+    duct_secret_array(uint8_t, pad, duct_noise_hs_pad_max);
+    size_t n = s_answer_pad_len(e, hs, msg1_body, sizeof pad, pad);
+    return s_emit_hs(e, hs, ctx, (duct_view_u8){ .data = pad, .size = n }, record_last);
+}
+
+duct_zero_regs static bool s_confirm(noise_engine_t *e, duct_unseal_ctx_t *ctx)
+{
+    uint8_t framed[s_len_prefix + 2u + 2u * duct_crypto_max_tag_size + duct_noise_counter_size];
+    size_t n = s_tp_seal_one(e, e->tp, nullptr, 0u, 0u, sizeof framed, framed);
+    return n > 0u && ctx->tx_append(ctx, (duct_view_u8){ .data = framed, .size = n });
+}
+
 static void s_hc_arm(const noise_engine_t *e, duct_unseal_ctx_t *ctx)
 {
     if (ctx->arm && s_is_dgram(e) && e->cfg->hs_rto_ms != 0u && e->hc->tries < s_hs_tries)
         duct_discard ctx->arm(ctx, (uint32_t)e->cfg->hs_rto_ms << e->hc->tries);
 }
 
-/** @brief Write this initiator's XKpsk3 message 1, hand it to @p ctx and arm its
- *  first resend.
- *  @return false when the message does not write or @p ctx refuses it; the first
- *  resend is armed once it has written, refused or not. */
-duct_zero_regs static bool s_hc_offer(noise_engine_t *e, duct_unseal_ctx_t *ctx)
-{
-    size_t hdr = e->base.vtbl->pdu_hdr_size;
-    size_t framed_cap = s_hs_frame_max(e->cfg->hello_len);
-    size_t len = 0u;
-    bool written = duct_noise_hs_write_msg1_xk(e->hc->hs, s_msg1_payload(e),
-                                               framed_cap - hdr, duct_at(e->hs_frame) + hdr, &len);
-    bool sent = written && s_hc_send(e, ctx, len, duct_at(e->hs_frame));
-    if (written)
-        s_hc_arm(e, ctx);
-    return sent;
-}
-
-/** @brief Hand one opening packet to @p sink, a @c duct_unseal_ctx_t, through its
- *  @c tx_append_bare. */
 static bool s_opening_put(void *sink, duct_view_u8 bytes)
 {
     auto ctx = (duct_unseal_ctx_t *)sink;
     return ctx->tx_append_bare(ctx, bytes);
 }
 
-/** @brief Stage the opening packets the config's @c opening_next supplies, each
- *  as @p ctx takes it.
- *  The callback writes packet @c idx into a buffer of @p ctx's @c opening_ceiling
- *  bytes, clamped to @c s_pdu_ct_max, and those bytes go out as they are;
- *  @ref duct_x_opening_emit ends the opening. Stages none without a ceiling,
- *  @c tx_append_bare or the callback. */
 static void s_emit_opening(noise_engine_t *e, duct_unseal_ctx_t *ctx)
 {
     auto next = e->cfg->opening_next;
     size_t room = duct_min((size_t)ctx->opening_ceiling, s_pdu_ct_max);
     if (!next || room == 0u || !ctx->tx_append_bare)
         return;
-    uint8_t packet[room];
-    duct_discard duct_x_opening_emit(next, e->cfg->opening_ctx, packet, room,
-                                     s_opening_put, ctx);
+    uint8_t stk[s_opening_stk_cap]; /* small opening packets stay off heap */
+    duct_auto_del duct_ptr_t(uint8_t) heap_pkt = nullptr;
+    uint8_t *pkt = room <= sizeof stk ? stk : nullptr;
+    if (!pkt) {
+        heap_pkt = duct_new(uint8_t, room);
+        duct_do_if(!heap_pkt, return);
+        pkt = duct_at(heap_pkt);
+    }
+    duct_discard duct_x_opening_emit(next, e->cfg->opening_ctx, pkt, room, s_opening_put, ctx);
 }
 
-/** @brief Initiator's opening packets, then message 1; a responder emits
- *  nothing here.
- *  Nothing reports a refused @c tx_append: @c start returns void and runs
- *  before any @c engine_hs_budget reservation, so a full TX ring leaves the
- *  handshake unstarted unless the resend timer an XKpsk3 datagram initiator arms
- *  here sends message 1 again. A refused opening packet ends the opening and
- *  message 1 still follows.
- */
 duct_zero_regs static void s_start(duct_seal_engine_t *eng, duct_unseal_ctx_t *ctx)
 {
     auto e = DUCT_CAST(noise_engine_t, base, eng);
-    duct_do_if(!e->is_initiator, return);
+    bool init = s_is_init(e);
+    duct_do_if(!init || !e->su, return);
     s_emit_opening(e, ctx);
-    duct_discard (e->hc ? s_hc_offer(e, ctx) : s_offer_msg1(e, ctx));
+    if (e->hc) {
+        if (s_offer_msg1(e, e->hc->hs, ctx, true))
+            s_hc_arm(e, ctx);
+    } else {
+        duct_discard s_offer_msg1(e, e->hs, ctx, false);
+    }
 }
 
-/** @brief Check whether @p peer is among @p cfg's allowed keys.
- *  A config naming none admits every peer.
- */
-static bool s_peer_allowed(const duct_noise_cfg_t *cfg, const uint8_t peer[duct_noise_key_size])
+static bool s_peer_allowed(const duct_noise_cfg_t *cfg, const duct_noise_suite_res_t *su,
+                           duct_view_cu8 peer)
 {
-    if (cfg->n_allowed == 0u)
+    if (cfg->n_allowed == 0u || !su->static_kex)
         return true;
+    size_t stride = cfg->allowed_stride ? cfg->allowed_stride : su->static_kex->wire_pub_len;
     for (unsigned i = 0u; i < cfg->n_allowed; ++i)
-        if (duct_ct_equal(cfg->allowed + (size_t)i * duct_noise_key_size, peer, duct_noise_key_size))
+        if (duct_ct_equal(cfg->allowed + (size_t)i * stride, peer.data, peer.size))
             return true;
     return false;
 }
 
-/** @brief Check @p peer against the allowed list, then @c verify_peer where set. */
-static bool s_peer_admitted(const duct_noise_cfg_t *cfg, const uint8_t peer[duct_noise_key_size])
+static bool s_peer_admitted(const duct_noise_cfg_t *cfg, const duct_noise_suite_res_t *su,
+                            duct_view_cu8 peer)
 {
-    return s_peer_allowed(cfg, peer)
-        && (!cfg->verify_peer || cfg->verify_peer(cfg->verify_ctx, peer));
+    if (!s_peer_allowed(cfg, su, peer))
+        return false;
+    if (cfg->verify_peer_ex)
+        return cfg->verify_peer_ex(cfg->verify_ctx, peer);
+    if (cfg->verify_peer)
+        return peer.size == duct_noise_key_size && cfg->verify_peer(cfg->verify_ctx, peer.data);
+    return true;
 }
 
-/** @brief Look up the PSK of the peer @p remote: the config PSK where
- *  @c peer_psk is unset, else what it answers for @p payload.
- *  @return false for a peer @c peer_psk refuses, else true with the PSK in @p out. */
-duct_zero_regs static bool s_psk_lookup(const duct_noise_cfg_t *cfg, const uint8_t remote[duct_noise_key_size],
-                         duct_view_u8 payload, uint8_t out[duct_noise_key_size])
+static bool s_accept_remote_static(noise_engine_t *e, duct_view_cu8 remote, bool check_admit)
 {
-    if (!cfg->peer_psk) {
-        memcpy(out, cfg->psk, duct_noise_key_size);
+    if (remote.size == 0u)
         return true;
-    }
-    return cfg->peer_psk(cfg->verify_ctx, remote, payload, out);
+    if (check_admit && !s_peer_admitted(e->cfg, e->su, remote))
+        return false;
+    memcpy(s_peer_id(e), remote.data, remote.size);
+    e->flags = duct_or(e->flags, fl_eng_peer_s);
+    return true;
 }
 
-/** @brief Check the hello a peer's message 1 carried and set the PSK its IKpsk2
- *  message 2 mixes.
- *  @p payload is what message 1 carried whole, the hello then its zero padding,
- *  and it is what @c peer_psk is asked about for @p remote; without @c peer_psk
- *  the config's PSK stands and the payload must carry the config's hello whole.
- *  @return false for an empty payload under @c peer_psk when the config names a
- *          hello, for a payload shorter than the hello without @c peer_psk, and
- *          for a peer @c peer_psk refuses. */
-duct_zero_regs static bool s_psk_for(const duct_noise_cfg_t *cfg, duct_noise_hs_t *hs,
-                      const uint8_t remote[duct_noise_key_size], duct_view_u8 payload)
+duct_zero_regs static bool
+s_psk_lookup(const duct_noise_cfg_t *cfg, duct_view_cu8 remote, duct_view_u8 payload,
+             uint8_t out[duct_noise_key_size])
 {
-    /* A config with no hello admits an empty payload: what carries is padding
-     * alone. One with a hello refuses it — no hello came at all. */
-    duct_do_if(cfg->peer_psk ? (cfg->hello_len != 0u && payload.size == 0u)
-                             : payload.size < cfg->hello_len,
+    if (cfg->peer_psk_ex)
+        return cfg->peer_psk_ex(cfg->verify_ctx, remote, payload, out);
+    if (cfg->peer_psk)
+        return remote.size == duct_noise_key_size
+            && cfg->peer_psk(cfg->verify_ctx, remote.data, payload, out);
+    memcpy(out, cfg->psk, duct_noise_key_size);
+    return true;
+}
+
+duct_zero_regs static bool
+s_psk_for(const duct_noise_cfg_t *cfg, duct_noise_hs_t *hs, duct_view_cu8 remote, duct_view_u8 payload)
+{
+    bool has_cb = cfg->peer_psk_ex || cfg->peer_psk;
+    duct_do_if(has_cb ? (cfg->hello_len != 0u && payload.size == 0u) : payload.size < cfg->hello_len,
                return false);
     duct_secret_array(uint8_t, psk, duct_noise_key_size);
     if (!s_psk_lookup(cfg, remote, payload, psk))
@@ -608,131 +932,112 @@ duct_zero_regs static bool s_psk_for(const duct_noise_cfg_t *cfg, duct_noise_hs_
     return true;
 }
 
-/** @brief Keep the peer's hello in its naming: the payload's head, zero-filled to
- *  the config's hello length, so a peer whose hello runs short of it still names
- *  whole and no work-room byte past the payload is read. */
-static void s_hello_keep(const noise_engine_t *e, size_t payload_len,
-                         const uint8_t payload[static payload_len])
+static void s_hello_keep(noise_engine_t *e, size_t payload_len, const uint8_t payload[static payload_len])
 {
-    auto dst = duct_at(e->peer_id) + duct_noise_key_size;
+    auto dst = s_peer_id(e) + s_static_pub_len(e->su);
     size_t take = duct_min(payload_len, e->cfg->hello_len);
     memcpy(dst, payload, take);
     memset(dst + take, 0, e->cfg->hello_len - take);
 }
 
-/** @brief Run this role's half of the IKpsk2 first exchange on @p body.
- *
- *  An initiator reads message 2, settles and sends its key confirmation; a
- *  responder reads message 1, admits its peer through the allowed list,
- *  @c verify_peer and the PSK lookup in that order, answers message 2 through
- *  @c ctx->tx_append and waits in @c key_confirming.
- */
-duct_zero_regs static duct_result_t s_hs_step(noise_engine_t *e, duct_view_u8 body,
-                               duct_unseal_ctx_t *ctx)
+duct_zero_regs static duct_result_t s_hs_step(noise_engine_t *e, duct_view_u8 body, duct_unseal_ctx_t *ctx)
 {
-    if (e->is_initiator) {
-        bool ok = duct_noise_hs_read_msg2(e->hs, body);
-        duct_do_if(!ok, return rc_invalid_arg);
+    size_t spub_len = s_static_pub_len(e->su);
+    duct_secret_array(uint8_t, stk_remote, duct_crypto_max_hash_size);
+    duct_auto_del duct_ptr_t(uint8_t) heap_remote = nullptr;
+    uint8_t *remote = s_scratch_get(spub_len, sizeof stk_remote, stk_remote, &heap_remote);
+    duct_do_if(!remote, return rc_no_memory);
+
+    size_t remote_len = 0u;
+    if (s_is_init(e)) {
+        duct_secret_array(uint8_t, discard, duct_noise_hs_pad_max);
+        size_t got = 0u;
+        bool ok = duct_noise_hs_read_step(e->hs, body, nullptr, nullptr, spub_len, remote, &remote_len,
+                                          sizeof discard, discard, &got);
+        bool r_ok = ok && s_accept_remote_static(e, (duct_view_cu8){ remote, remote_len },
+                                                 !e->su->pattern->pre_resp);
+        duct_do_if(!r_ok, return rc_invalid_arg);
     } else {
-        uint8_t remote[duct_noise_key_size];
+        size_t pay_cap = s_pay_cap(e);
+        duct_secret_array(uint8_t, stk_pay, s_payload_stk_cap);
+        duct_auto_del duct_ptr_t(uint8_t) heap_pay = nullptr;
+        uint8_t *payload = s_scratch_get(pay_cap, sizeof stk_pay, stk_pay, &heap_pay);
+        duct_do_if(!payload, return rc_no_memory);
         size_t payload_len = 0u;
-        auto payload = duct_at(e->hs_payload);
-        bool ok = duct_noise_hs_read_msg1(e->hs, body, remote,
-                                          e->cfg->hello_len + duct_noise_hs_pad_max, payload, &payload_len);
+        bool ok = duct_noise_hs_read_step(e->hs, body, nullptr, nullptr, spub_len, remote, &remote_len,
+                                          pay_cap, payload, &payload_len);
         duct_do_if(!ok, return rc_invalid_arg);
-        /* Ahead of message 2, not after it: a rejected peer that still draws a
-         * reply learns its key is one this responder does not carry. */
-        bool admitted = s_peer_admitted(e->cfg, remote)
-                     && s_psk_for(e->cfg, e->hs, remote,
-                                  (duct_view_u8){ .data = payload, .size = payload_len });
-        if (!admitted)
-            return rc_invalid_arg;
-        memcpy(duct_at(e->peer_id), remote, duct_noise_key_size);
+        if (remote_len > 0u) {
+            duct_view_cu8 rview = { .data = remote, .size = remote_len };
+            duct_view_u8  pview = { .data = payload, .size = payload_len };
+            bool admitted = s_accept_remote_static(e, rview, true)
+                         && s_psk_for(e->cfg, e->hs, rview, pview);
+            duct_do_if(!admitted, return rc_invalid_arg);
+        }
         s_hello_keep(e, payload_len, payload);
-        /* The payload has gone into the peer's naming, so the answer's padding
-         * reuses its room. */
-        ok = s_answer_msg1(e->hs, ctx, e->base.vtbl->pdu_hdr_size,
-                           s_answer_pad(duct_at(e->hs_payload), body.size),
-                           s_hs_frame_max(e->cfg->hello_len), duct_at(e->hs_frame));
-        duct_do_if(!ok, return rc_invalid_arg);
+        bool ans_ok = s_answer_hs(e, e->hs, ctx, body.size, false);
+        duct_do_if(!ans_ok, return rc_invalid_arg);
     }
-    bool ok = s_split(e, e->hs, &e->tp)
-           && duct_noise_hs_exporter(e->hs, e->exporter);
-    duct_do_if(!ok, return rc_invalid_arg);
+
+    bool split = s_split(e, e->hs, &e->tp)
+              && duct_noise_hs_exporter_ex(e->hs, e->su->hash_len, s_exporter(e));
+    duct_do_if(!split, return rc_invalid_arg);
     duct_noise_hs_destroy(e->hs);
     e->hs = nullptr;
-    e->keys = e->is_initiator ? key_settled : key_confirming;
-    ok = !e->is_initiator || s_confirm(e, ctx);
-    duct_do_if(!ok, return rc_invalid_arg);
+
+    bool init = s_is_init(e);
+    bool need_confirm = !init && duct_has(e->flags, fl_eng_peer_s) && e->su->pattern->pre_resp;
+    e->keys = need_confirm ? key_confirming : key_settled;
+    bool conf_ok = !init || s_confirm(e, ctx);
+    duct_do_if(!conf_ok, return rc_invalid_arg);
     return rc_ok;
 }
 
-/** @brief Resolve the PSK of the sender of message 3, @p ctx being the instance.
- *  The core asks while message 3 reads, ahead of its payload opening, so @p remote
- *  is the sender's claim. The allowed list and @c verify_peer admit it, then
- *  @c peer_psk answers for the hello message 1 left in @c peer_id.
- *  @return false for a peer refused, else true with the PSK in @p out. */
-duct_zero_regs static bool s_xk_psk_for(void *ctx, const uint8_t remote[duct_noise_key_size],
-                         uint8_t out[duct_noise_key_size])
+duct_zero_regs static bool s_xk_psk_for(void *ctx, duct_view_cu8 remote, uint8_t out[duct_noise_key_size])
 {
     auto e = (const noise_engine_t *)ctx;
-    return s_peer_admitted(e->cfg, remote)
-        && s_psk_lookup(e->cfg, remote,
-                        (duct_view_u8){ .data = duct_at(e->peer_id) + duct_noise_key_size,
+    if (!s_peer_admitted(e->cfg, e->su, remote))
+        return false;
+    return s_psk_lookup(e->cfg, remote,
+                        (duct_view_u8){ .data = (uint8_t *)s_peer_id_c(e) + s_static_pub_len(e->su),
                                         .size = e->cfg->hello_len },
                         out);
 }
 
-/** @brief Closing tag of the message in @p body, its last @c duct_noise_tag_size
- *  bytes. */
-static const uint8_t *s_tag_of(duct_view_u8 body)
+static const uint8_t *s_tag_of(const noise_engine_t *e, duct_view_u8 body)
 {
-    return (const uint8_t *)body.data + body.size - duct_noise_tag_size;
+    return (const uint8_t *)body.data + body.size - e->su->tag_len;
 }
 
-/** @brief Keep the length and closing tag of the peer message in @p body, by which
- *  a repeat of it is told.
- *  The datagram vtbl alone keeps them, so a stream recognises no repeat. */
 static void s_remember(noise_engine_t *e, duct_view_u8 body)
 {
     auto hc = e->hc;
     if (!s_is_dgram(e))
         return;
     hc->seen[hc->seen_n].len = (uint16_t)body.size;
-    memcpy(hc->seen[hc->seen_n].tag, s_tag_of(body), duct_noise_tag_size);
+    memcpy(hc->seen[hc->seen_n].tag, s_tag_of(e, body), e->su->tag_len);
     ++hc->seen_n;
 }
 
-/** @brief Check whether @p body repeats a peer message taken, by its length and
- *  closing tag.
- *  Whoever holds the message's bytes matches, from any source, so what a repeat
- *  draws is capped by @c s_hs_tries. */
-static bool s_repeat(const hs_ctx_t *hc, duct_view_u8 body)
+static bool s_repeat(const noise_engine_t *e, const hs_ctx_t *hc, duct_view_u8 body)
 {
     for (unsigned i = 0u; i < hc->seen_n; ++i)
         if (body.size == hc->seen[i].len
-            && memcmp(hc->seen[i].tag, s_tag_of(body), duct_noise_tag_size) == 0)
+            && memcmp(hc->seen[i].tag, s_tag_of(e, body), e->su->tag_len) == 0)
             return true;
     return false;
 }
 
-/** @brief Send the last message again, at most @c s_hs_tries times.
- *  Answers a repeat of the peer's message, and is the send of @c s_retry.
- *  @return hc_out_ok: the repeat is taken whether or not anything went out. */
 static hc_out_t s_resend(noise_engine_t *e, duct_unseal_ctx_t *ctx)
 {
     auto hc = e->hc;
-    if (hc->tries < s_hs_tries) {
+    if (hc->tries < s_hs_tries && hc->last) {
         ++hc->tries;
-        duct_discard ctx->tx_append(ctx, (duct_view_u8){ .data = duct_at(hc->last), .size = hc->last_len });
+        duct_discard s_dgram_hs_tx_emit(e, ctx, duct_at(hc->last), hc->last_len);
     }
     return hc_out_ok;
 }
 
-/** @brief Send the last message again when the timer @c s_hc_arm armed fires, and
- *  arm the next resend.
- *  A context already freed by the peer's first authentic PDU leaves nothing to
- *  send, and the call does nothing. */
 static void s_retry(duct_seal_engine_t *eng, duct_unseal_ctx_t *ctx)
 {
     auto e = DUCT_CAST(noise_engine_t, base, eng);
@@ -742,20 +1047,17 @@ static void s_retry(duct_seal_engine_t *eng, duct_unseal_ctx_t *ctx)
     s_hc_arm(e, ctx);
 }
 
-/** @brief Split the exchange into the transport keys and the exporter, destroy its
- *  handshake state and settle the keys.
- *  The datagram vtbl moves the context to its confirm state; a stream frees it.
- *  @return false when the split or the exporter fails. */
 duct_zero_regs static bool s_hc_settle(noise_engine_t *e)
 {
     auto hc = e->hc;
-    bool ok = s_split(e, hc->hs, &e->tp) && duct_noise_hs_exporter(hc->hs, e->exporter);
+    bool ok = s_split(e, hc->hs, &e->tp)
+           && duct_noise_hs_exporter_ex(hc->hs, e->su->hash_len, s_exporter(e));
     duct_do_if(!ok, return false);
     duct_noise_hs_destroy(hc->hs);
     hc->hs = nullptr;
     e->keys = key_settled;
     if (s_is_dgram(e)) {
-        hc->state = e->is_initiator ? hc_i_confirm : hc_r_confirm;
+        hc->state = s_is_init(e) ? hc_i_confirm : hc_r_confirm;
         hc->tries = 0u;
     } else {
         s_hc_free(e);
@@ -763,48 +1065,47 @@ duct_zero_regs static bool s_hc_settle(noise_engine_t *e)
     return true;
 }
 
-/** @brief Read message 2, send message 3 and settle.
- *  @return hc_out_refused for a message 2 that does not read, which leaves the
- *          exchange ready for the genuine one, and for a message 3 that does not
- *          write, send or settle; one that @p ctx refuses leaves the end
- *          settled. Else hc_out_ok. */
-duct_zero_regs static hc_out_t s_hc_initiator_m2(noise_engine_t *e, duct_view_u8 body, duct_unseal_ctx_t *ctx)
+duct_zero_regs static hc_out_t
+s_hc_initiator_m2(noise_engine_t *e, duct_view_u8 body, duct_unseal_ctx_t *ctx)
 {
     auto hc = e->hc;
-    bool ok = duct_noise_hs_read_msg2_xk(hc->hs, body);
-    duct_do_if(!ok, return hc_out_refused);
+    size_t spub_len = s_static_pub_len(e->su);
+    duct_secret_array(uint8_t, stk_remote, duct_crypto_max_hash_size);
+    duct_auto_del duct_ptr_t(uint8_t) heap_remote = nullptr;
+    uint8_t *remote = s_scratch_get(spub_len, sizeof stk_remote, stk_remote, &heap_remote);
+    duct_do_if(!remote, return hc_out_refused);
+
+    size_t remote_len = 0u;
+    duct_secret_array(uint8_t, discard, duct_noise_hs_pad_max);
+    size_t got = 0u;
+    bool ok = duct_noise_hs_read_step(hc->hs, body, nullptr, nullptr, spub_len, remote, &remote_len,
+                                      sizeof discard, discard, &got);
+    bool r_ok = ok && s_accept_remote_static(e, (duct_view_cu8){ remote, remote_len },
+                                             !e->su->pattern->pre_resp);
+    duct_do_if(!r_ok, return hc_out_refused);
     s_remember(e, body);
-    auto pad = duct_at(e->hs_payload);
-    size_t hdr = e->base.vtbl->pdu_hdr_size;
-    size_t framed_cap = s_hs_frame_max(e->cfg->hello_len);
-    size_t len = 0u;
-    ok = duct_noise_hs_write_msg3_xk(hc->hs, (duct_view_u8){ .data = pad, .size = s_hs_pad(duct_noise_hs_pad_max, pad, 0u) },
-                                     framed_cap - hdr, duct_at(e->hs_frame) + hdr, &len);
-    duct_do_if(!ok, return hc_out_refused);
-    bool sent = s_hc_send(e, ctx, len, duct_at(e->hs_frame));
+
+    duct_secret_array(uint8_t, pad, duct_noise_hs_pad_max);
+    size_t pad_len = s_hs_pad_for(e, sizeof pad, pad, 0u);
+    bool sent = s_emit_hs(e, hc->hs, ctx, (duct_view_u8){ .data = pad, .size = pad_len }, true);
     bool settled = s_hc_settle(e);
     return sent && settled ? hc_out_ok : hc_out_refused;
 }
 
-/** @brief Read message 1, ask @c hello_ok and answer message 2.
- *  The hello is kept in @c peer_id ahead of the answer, for the resolver of
- *  message 3.
- *  @return hc_out_refused for a message 1 that does not read, a payload the
- *          length gate refuses, and a hello @c hello_ok refuses, none of which
- *          draws message 2, and for an answer that does not write or send. Else
- *          hc_out_ok. */
-duct_zero_regs static hc_out_t s_hc_responder_m1(noise_engine_t *e, duct_view_u8 body, duct_unseal_ctx_t *ctx)
+duct_zero_regs static hc_out_t
+s_hc_responder_m1(noise_engine_t *e, duct_view_u8 body, duct_unseal_ctx_t *ctx)
 {
     auto hc = e->hc;
     auto cfg = e->cfg;
-    auto payload = duct_at(e->hs_payload);
+    size_t pay_cap = s_pay_cap(e);
+    duct_secret_array(uint8_t, stk_pay, s_payload_stk_cap);
+    duct_auto_del duct_ptr_t(uint8_t) heap_pay = nullptr;
+    uint8_t *payload = s_scratch_get(pay_cap, sizeof stk_pay, stk_pay, &heap_pay);
+    duct_do_if(!payload, return hc_out_refused);
+
     size_t payload_len = 0u;
-    bool ok = duct_noise_hs_read_msg1_xk(hc->hs, body,
-                                         cfg->hello_len + duct_noise_hs_pad_max, payload, &payload_len);
-    /* Where @c hello_ok stands it names the payload whole — the hello then its
-     * zero padding — and an empty one is refused ahead of it unless the config
-     * names no hello at all; without the callback the config's hello must be
-     * there whole. */
+    bool ok = duct_noise_hs_read_step(hc->hs, body, nullptr, nullptr, 0u, nullptr, nullptr,
+                                      pay_cap, payload, &payload_len);
     duct_do_if(!ok || (cfg->hello_ok ? (cfg->hello_len != 0u && payload_len == 0u)
                                      : payload_len < cfg->hello_len),
                return hc_out_refused);
@@ -814,44 +1115,43 @@ duct_zero_regs static hc_out_t s_hc_responder_m1(noise_engine_t *e, duct_view_u8
         return hc_out_refused;
     s_hello_keep(e, payload_len, payload);
     s_remember(e, body);
-    auto pad = duct_at(e->hs_payload);
-    size_t hdr = e->base.vtbl->pdu_hdr_size;
-    size_t framed_cap = s_hs_frame_max(cfg->hello_len);
-    size_t len = 0u;
-    ok = duct_noise_hs_write_msg2_xk(hc->hs, s_answer_pad(pad, body.size),
-                                     framed_cap - hdr, duct_at(e->hs_frame) + hdr, &len);
-    duct_do_if(!ok, return hc_out_refused);
     hc->state = hc_r_m3;
-    return s_hc_send(e, ctx, len, duct_at(e->hs_frame)) ? hc_out_ok : hc_out_refused;
+    return s_answer_hs(e, hc->hs, ctx, body.size, true) ? hc_out_ok : hc_out_refused;
 }
 
-/** @brief Answer a repeat of message 1 with message 2 again, else read message 3,
- *  name the peer and settle.
- *  @return hc_out_refused for a message 3 that does not read, a peer the allowed
- *          list, @c verify_peer or @c peer_psk refuses included; the exchange stays
- *          ready for a message 3 they admit. Else hc_out_ok. */
-duct_zero_regs static hc_out_t s_hc_responder_m3(noise_engine_t *e, duct_view_u8 body, duct_unseal_ctx_t *ctx)
+duct_zero_regs static hc_out_t
+s_hc_responder_m3(noise_engine_t *e, duct_view_u8 body, duct_unseal_ctx_t *ctx)
 {
-    if (s_repeat(e->hc, body))
+    if (s_repeat(e, e->hc, body))
         return s_resend(e, ctx);
-    uint8_t remote[duct_noise_key_size];
-    auto payload = duct_at(e->hs_payload);
-    size_t payload_len = 0u;
-    bool ok = duct_noise_hs_read_msg3_xk(e->hc->hs, body, s_xk_psk_for, e, remote,
-                                         duct_noise_hs_pad_max, payload, &payload_len);
-    duct_do_if(!ok, return hc_out_refused);
-    memcpy(duct_at(e->peer_id), remote, duct_noise_key_size);
+    size_t spub_len = s_static_pub_len(e->su);
+    duct_secret_array(uint8_t, stk_remote, duct_crypto_max_hash_size);
+    duct_auto_del duct_ptr_t(uint8_t) heap_remote = nullptr;
+    uint8_t *remote = s_scratch_get(spub_len, sizeof stk_remote, stk_remote, &heap_remote);
+    duct_do_if(!remote, return hc_out_refused);
+
+    size_t pay_cap = s_pay_cap(e);
+    duct_secret_array(uint8_t, stk_pay, s_payload_stk_cap);
+    duct_auto_del duct_ptr_t(uint8_t) heap_pay = nullptr;
+    uint8_t *payload = s_scratch_get(pay_cap, sizeof stk_pay, stk_pay, &heap_pay);
+    duct_do_if(!payload, return hc_out_refused);
+
+    size_t remote_len = 0u, payload_len = 0u;
+    bool has_psk = e->su->pattern->has_psk;
+    bool ok = duct_noise_hs_read_step(e->hc->hs, body, has_psk ? s_xk_psk_for : nullptr, e,
+                                      spub_len, remote, &remote_len,
+                                      pay_cap, payload, &payload_len);
+    bool r_ok = ok && s_accept_remote_static(e, (duct_view_cu8){ remote, remote_len }, !has_psk);
+    duct_do_if(!r_ok, return hc_out_refused);
     s_remember(e, body);
     return s_hc_settle(e) ? hc_out_ok : hc_out_refused;
 }
 
-/** @brief Run the handshake context's step on @p body, by the state the exchange
- *  stands in.
- *  @return hc_out_pass for a PDU past the split that repeats no peer message;
- *          every PDU before it is the context's. */
 duct_zero_regs static hc_out_t s_hc_step(noise_engine_t *e, duct_view_u8 body, duct_unseal_ctx_t *ctx)
 {
     switch (e->hc->state) {
+    case hc_reasm_only:
+        return hc_out_pass;
     case hc_i_m2:
         return s_hc_initiator_m2(e, body, ctx);
     case hc_r_m1:
@@ -859,140 +1159,131 @@ duct_zero_regs static hc_out_t s_hc_step(noise_engine_t *e, duct_view_u8 body, d
     case hc_r_m3:
         return s_hc_responder_m3(e, body, ctx);
     case hc_i_confirm:
-        return s_repeat(e->hc, body) ? s_resend(e, ctx) : hc_out_pass;
+        return s_repeat(e, e->hc, body) ? s_resend(e, ctx) : hc_out_pass;
     case hc_r_confirm:
-        return s_repeat(e->hc, body) ? hc_out_ok : hc_out_pass;
+        return s_repeat(e, e->hc, body) ? hc_out_ok : hc_out_pass;
     }
     duct_unreachable();
 }
 
-/** @brief Install @p fresh as the sealing set, keeping what it replaces in
- *  @c prev.
- *  A second offer answered while a set is already pending leaves @c prev
- *  alone: it holds the keys the peer is still sealing under, while the
- *  half-finished set in @c tp is the one nobody reached. */
 duct_zero_regs static void s_adopt(noise_engine_t *e, duct_noise_transport_t *fresh)
 {
     if (e->keys != key_pending) {
-        duct_noise_transport_destroy(&e->prev);
+        duct_noise_transport_destroy(e->prev);
         e->prev = e->tp;
-        e->tp = (duct_noise_transport_t){};
+        e->tp = nullptr;
     }
-    duct_noise_transport_destroy(&e->tp);
-    e->tp = *fresh;
-    *fresh = (duct_noise_transport_t){};
+    duct_noise_transport_destroy(e->tp);
+    e->tp = fresh;
     e->keys = key_pending;
+    e->rekey_fails = 0u;
 }
 
-/** @brief Settle on @c tp, a PDU having authenticated under it, and drop
- *  @c prev, which is empty where @c tp holds the first key set. */
 duct_zero_regs static void s_promote(noise_engine_t *e)
 {
-    duct_noise_transport_destroy(&e->prev);
+    duct_noise_transport_destroy(e->prev);
+    e->prev = nullptr;
     e->keys = key_settled;
+    e->rekey_fails = 0u;
 }
 
-/** @brief Answer a rekey offer, minting the fresh key set it asks for.
- *
- *  The static key read out of message 1 is compared against the one this conn
- *  already authenticated; an offer under another identity is refused to protect
- *  against identity replacement in flight. The PSK is asked for that peer again with the hello this message
- *  carries, since the hello sits inside the message and shows only after the
- *  Diffie-Hellman that reads it.
- *
- *  A refusal, the PSK lookup's included, is charged to @c rekey_fails, and an
- *  offer arriving past @ref s_rekey_fail_cap is turned away ahead of the
- *  Diffie-Hellman that reads one.
- *
- *  @return @c rc_invalid_arg for anything that is not this peer's message 1,
- *          which an undecryptable PDU gets either way.
- */
-duct_zero_regs static duct_result_t s_rekey_msg1(noise_engine_t *e, duct_view_u8 body,
-                                  duct_unseal_ctx_t *ctx)
+static bool s_rekey_supported(const noise_engine_t *e)
 {
-    /* A rekey's message 1 carries the hello, so its payload spans the config's
-     * hello and the padding; under @c peer_psk a peer of an older build may
-     * carry a shorter hello, so the floor is the fixed fields and one payload
-     * byte, and @c s_psk_for refuses the empty payload. */
-    size_t lo = duct_noise_hs_msg1_size(e->cfg->peer_psk ? 0u : e->cfg->hello_len),
-           hi = duct_noise_hs_msg1_size(e->cfg->hello_len + duct_noise_hs_pad_max);
-    duct_do_if(e->is_initiator || body.size < lo || body.size > hi, return rc_invalid_arg);
-    duct_do_if(e->rekey_fails >= s_rekey_fail_cap, return rc_invalid_arg);
-    auto hs = s_hs_new(e, noise_pattern_ikpsk2);
+    return e->su && e->su->rekey_pattern
+        && duct_has(e->flags, fl_eng_peer_s) && duct_has(e->flags, fl_eng_have_ls);
+}
+
+static duct_noise_suite_t s_rekey_suite_of(const noise_engine_t *e)
+{
+    duct_noise_suite_t rk = e->slot ? e->slot->entry.suite : e->cfg->suite;
+    rk.pattern_desc       = e->su->rekey_pattern;
+    rk.rekey_pattern_desc = e->su->rekey_pattern;
+    return rk;
+}
+
+duct_zero_regs static duct_result_t s_rekey_msg1(noise_engine_t *e, duct_view_u8 body, duct_unseal_ctx_t *ctx)
+{
+    bool init = s_is_init(e);
+    bool can_rekey = !init && s_rekey_supported(e);
+    duct_do_if(!can_rekey || e->rekey_fails >= s_rekey_fail_cap,
+               return rc_invalid_arg);
+
+    duct_noise_suite_t rk = s_rekey_suite_of(e);
+    duct_noise_suite_res_t rk_res;
+    bool resolved = duct_noise_suite_resolve(&rk, s_is_dgram(e), &rk_res);
+    duct_do_if(!resolved, return rc_invalid_arg);
+
+    size_t pay_cap = s_pay_cap(e);
+    size_t fixed0 = duct_noise_pattern_msg_fixed_size(&rk_res, 0u);
+    size_t lo = fixed0 + ((e->cfg->peer_psk_ex || e->cfg->peer_psk) ? 0u : e->cfg->hello_len),
+           hi = fixed0 + pay_cap;
+    duct_do_if(body.size < lo || body.size > hi, return rc_invalid_arg);
+
+    auto hs = s_hs_new_for(e, &rk);
     duct_do_if(!hs, return rc_invalid_arg);
-    uint8_t remote[duct_noise_key_size];
-    auto payload = duct_at(e->hs_payload);
-    size_t payload_len = 0u;
-    duct_secret(duct_noise_transport_t, fresh, {});
-    bool ok = duct_noise_hs_read_msg1(hs, body, remote,
-                                      e->cfg->hello_len + duct_noise_hs_pad_max, payload, &payload_len)
-           && duct_ct_equal(remote, duct_at(e->peer_id), sizeof remote)
-           && s_psk_for(e->cfg, hs, remote,
+
+    size_t spub_len = s_static_pub_len(e->su);
+    duct_secret_array(uint8_t, stk_remote, duct_crypto_max_hash_size);
+    duct_auto_del duct_ptr_t(uint8_t) heap_remote = nullptr;
+    uint8_t *remote = s_scratch_get(spub_len, sizeof stk_remote, stk_remote, &heap_remote);
+
+    duct_secret_array(uint8_t, stk_pay, s_payload_stk_cap);
+    duct_auto_del duct_ptr_t(uint8_t) heap_pay = nullptr;
+    uint8_t *payload = s_scratch_get(pay_cap, sizeof stk_pay, stk_pay, &heap_pay);
+
+    size_t remote_len = 0u, payload_len = 0u;
+    duct_noise_transport_t *fresh = nullptr;
+    bool need_s_check = spub_len != 0u && duct_noise_pattern_has_token(e->su->rekey_pattern, tok_s);
+    bool ok = remote && payload
+           && duct_noise_hs_read_step(hs, body, nullptr, nullptr, spub_len, remote, &remote_len,
+                                      pay_cap, payload, &payload_len)
+           && (!need_s_check || (remote_len == spub_len && duct_ct_equal(remote, s_peer_id(e), spub_len)))
+           && s_psk_for(e->cfg, hs,
+                        (duct_view_cu8){ .data = spub_len ? s_peer_id(e) : nullptr, .size = spub_len },
                         (duct_view_u8){ .data = payload, .size = payload_len })
-           && s_answer_msg1(hs, ctx, e->base.vtbl->pdu_hdr_size,
-                            s_answer_pad(payload, body.size),
-                            s_hs_frame_max(e->cfg->hello_len), duct_at(e->hs_frame))
+           && s_answer_hs(e, hs, ctx, body.size, false)
            && s_split(e, hs, &fresh);
     duct_noise_hs_destroy(hs);
     if (!ok) {
-        duct_noise_transport_destroy(&fresh);
+        duct_noise_transport_destroy(fresh);
         ++e->rekey_fails;
         return rc_invalid_arg;
     }
-    s_adopt(e, &fresh);
+    s_adopt(e, fresh);
     return rc_ok;
 }
 
-/** @brief Take the answer to this instance's offer.
- *  A genuine message 2 adopts the fresh keys and answers @c rc_ok; a
- *  non-authenticating body answers @c rc_invalid_arg with the offer left live.
- *  Past @c s_rekey_fail_cap such bodies in one window @c read_msg2 is skipped and
- *  the genuine answer is turned away too, deferring the rekey. */
 duct_zero_regs static duct_result_t s_rekey_msg2(noise_engine_t *e, duct_view_u8 body)
 {
-    duct_do_if(!e->hs, return rc_invalid_arg);
-    duct_do_if(e->rekey_fails >= s_rekey_fail_cap, return rc_invalid_arg);
-    bool authed = duct_noise_hs_read_msg2(e->hs, body);
+    duct_do_if(!e->hs || e->rekey_fails >= s_rekey_fail_cap, return rc_invalid_arg);
+    duct_secret_array(uint8_t, discard, duct_noise_hs_pad_max);
+    size_t got = 0u;
+    bool authed = duct_noise_hs_read_step(e->hs, body, nullptr, nullptr, 0u, nullptr, nullptr,
+                                          sizeof discard, discard, &got);
     duct_do_if(!authed, ++e->rekey_fails; return rc_invalid_arg);
-    duct_secret(duct_noise_transport_t, fresh, {});
+    duct_noise_transport_t *fresh = nullptr;
     bool split = s_split(e, e->hs, &fresh);
     duct_noise_hs_destroy(e->hs);
     e->hs = nullptr;
-    duct_do_if(!split, duct_noise_transport_destroy(&fresh); return rc_invalid_arg);
-    s_adopt(e, &fresh);
+    duct_do_if(!split, duct_noise_transport_destroy(fresh); return rc_invalid_arg);
+    s_adopt(e, fresh);
     return rc_ok;
 }
 
-/** @brief Offer the peer a fresh key set, over the keys still carrying
- *  traffic.
- *
- *  Offering again from @c key_offering recovers a lost message 2: the
- *  stale exchange goes first, and a late answer to it reaches
- *  @ref s_rekey_msg2 and is refused there. A responder declines, IK giving it
- *  no way to open an exchange.
- *
- *  The rekey budget clears ahead of that role check, so this call is also the
- *  period @ref s_rekey_fail_cap is measured over — which is the whole of what
- *  a responder lifetime does.
- *
- *  Answers @c rc_ok where it offered or declined by role, @c rc_no_memory on a
- *  fresh handshake it cannot build, @c rc_again on an offer that fails to go
- *  out, the last two asked again at the conn's next PDU. Never @c rc_fatal, so
- *  this engine outlasts internal operational failures.
- */
 duct_zero_regs static duct_result_t s_rekey(duct_seal_engine_t *eng, duct_unseal_ctx_t *ctx)
 {
     auto e = DUCT_CAST(noise_engine_t, base, eng);
     e->rekey_fails = 0u;
-    bool offerable = e->is_initiator
+    bool offerable = s_is_init(e) && s_rekey_supported(e)
                   && (e->keys == key_settled || e->keys == key_offering);
     duct_do_if(!offerable, return rc_ok);
     duct_noise_hs_destroy(e->hs);
     e->hs = nullptr;
-    e->hs = s_hs_new(e, noise_pattern_ikpsk2);
+
+    duct_noise_suite_t rk = s_rekey_suite_of(e);
+    e->hs = s_hs_new_for(e, &rk);
     duct_do_if(!e->hs, return rc_no_memory);
-    bool ok = s_offer_msg1(e, ctx);
-    if (!ok) {
+    if (!s_offer_msg1(e, e->hs, ctx, false)) {
         duct_noise_hs_destroy(e->hs);
         e->hs = nullptr;
         return rc_again;
@@ -1001,75 +1292,78 @@ duct_zero_regs static duct_result_t s_rekey(duct_seal_engine_t *eng, duct_unseal
     return rc_ok;
 }
 
-/** @brief Answer the peer's identity, empty until the peer has proven it holds
- *  the split keys.
- *  The identity is the peer's static public key, followed on a responder by the
- *  hello the peer's first message 1 carried. Message 2 is the proof to an
- *  initiator, message 3 to an XKpsk3 responder, and the first PDU authenticating
- *  under @c tp to an IKpsk2 one. A rekey leaves the identity as it was: the offer
- *  it accepts has to carry this same key. */
+static inline bool s_keys_ready(key_state_t st)
+{
+    switch (st) {
+    case key_settled:
+    case key_offering:
+    case key_pending:
+        return true;
+    case key_mux_offer:
+    case key_handshaking:
+    case key_confirming:
+        return false;
+    }
+    duct_unreachable();
+}
+
 static duct_view_u8 s_peer_identity(duct_seal_engine_t *eng)
 {
     auto e = DUCT_CAST(noise_engine_t, base, eng);
-    if (e->keys == key_handshaking || e->keys == key_confirming)
+    if (!s_keys_ready(e->keys) || !duct_has(e->flags, fl_eng_peer_s))
         return (duct_view_u8){};
-    return (duct_view_u8){ .data = duct_at(e->peer_id),
-                         .size = duct_noise_key_size + (e->is_initiator ? 0u : e->cfg->hello_len) };
+    return (duct_view_u8){
+        .data = s_peer_id(e),
+        .size = s_static_pub_len(e->su) + (s_is_init(e) ? 0u : e->cfg->hello_len),
+    };
 }
 
-/** @brief Derive @p len bytes under @p label from the exporter, once the peer
- *  is named. */
 duct_zero_regs static bool s_derive(duct_seal_engine_t *eng, const char *label, void *out, size_t len)
 {
-    auto e = DUCT_CAST(noise_engine_t, base, eng);
-    if (s_peer_identity(eng).size == 0u)
-        return false;
-    return duct_noise_derive(e->exporter, label, len, (uint8_t *)out);
+    const noise_engine_t *e = DUCT_CAST(noise_engine_t, base, eng);
+    return e->su && s_keys_ready(e->keys)
+        && duct_noise_derive_with(e->su->hash,
+                                  (duct_view_cu8){ .data = s_exporter_c(e), .size = e->su->hash_len },
+                                  label, len, (uint8_t *)out);
 }
 
-/** @brief Size the cleartext @p pdu unseals to: what is left past the length
- *  prefix where the vtbl has one, the counter and the tag.
- *  0 until the peer is named, so @c on_peer_auth fires on a PDU that reserved
- *  nothing on the frame's destination; 0 also for a PDU no longer than that
- *  overhead. A rekey message is measured as though it were transport data,
- *  which over-reserves on the frame's destination and commits none of it.
- */
 static size_t s_unseal_size(duct_seal_engine_t *eng, duct_view_u8 pdu)
 {
-    if (s_peer_identity(eng).size == 0u)
-        return 0u;
     const noise_engine_t *e = DUCT_CAST(noise_engine_t, base, eng);
-    size_t framed = e->base.vtbl->pdu_hdr_size + e->base.vtbl->pdu_overhead;
+    if (!e->su || !s_keys_ready(e->keys))
+        return 0u;
+    size_t framed = s_tp_hdr_size(e) + s_tp_overhead(e);
     duct_do_if(pdu.size <= framed, return 0u);
     return pdu.size - framed;
 }
 
-/** @brief Unseal one inbound PDU: the first exchange's message, transport
- *  data, or a rekey message.
- *
- *  A live handshake context takes the PDU first: it reads its exchange's
- *  message, answers a repeat of the peer's or takes it without a word, and past
- *  the split passes on any PDU that repeats nothing. Transport is tried next and
- *  under both key sets, so a rekey message is only ever considered for bytes no
- *  key decrypts: an ordinary packet unseals as transport and never reaches the
- *  rekey path. A PDU authenticating under @c tp while a set is pending or a
- *  responder is confirming settles the keys, and any authenticating PDU frees the
- *  handshake context. A confirming responder refuses every other PDU outright:
- *  the rekey path ends in @c key_pending, where the peer is named, and a replayed
- *  message 1 passes it.
- *
- *  An inbound PDU is also where a counter past @ref s_offer_at_messages turns
- *  into an offer, this being the one per-PDU call that carries a @p ctx to
- *  emit through.
- */
-static duct_result_t
-s_unseal(duct_seal_engine_t *eng, duct_view_u8 pdu, duct_unseal_ctx_t *ctx)
+static const s_suite_slot_t *s_tbl_find_slot(const duct_noise_suite_table_t *tbl, uint16_t id);
+
+static duct_result_t s_unseal_hs_or_mux(noise_engine_t *e, duct_view_u8 body, duct_unseal_ctx_t *ctx)
 {
-    auto e = DUCT_CAST(noise_engine_t, base, eng);
-    size_t hdr = e->base.vtbl->pdu_hdr_size;
-    duct_do_if(pdu.size <= hdr, return rc_invalid_arg);
-    duct_view_u8 body = { .data = (uint8_t *)pdu.data + hdr, .size = pdu.size - hdr };
-    if (e->hc) {
+    if (e->keys == key_mux_offer) {
+        size_t mh = s_mux_hdr_size(e->mcfg);
+        duct_do_if(body.size <= mh, return rc_invalid_arg);
+        auto hdr = (const uint8_t *)body.data;
+        uint16_t sid = 0u;
+        bool verified = s_mux_verify_hdr(e->mcfg, hdr, hdr + mh, body.size - mh, &sid);
+        duct_do_if(!verified, return rc_invalid_arg);
+
+        auto rec = s_tbl_find_slot(e->tbl, sid);
+        bool dgram = s_is_dgram(e);
+        bool active = rec && duct_atomic_load(&rec->state, acquire) == slot_active;
+        duct_do_if(!active || (dgram && !rec->dgram_ok), return rc_invalid_arg);
+        const duct_noise_suite_res_t *su = dgram ? &rec->res_dgram : &rec->res_stream;
+        bool self_frame = duct_has(e->flags, fl_eng_self_frm);
+        duct_do_if(self_frame && su->fmt.tp_fmt != noise_tp_enc_len2_le, return rc_invalid_arg);
+        bool bound = s_bind_suite_runtime(e, su, rec);
+        duct_do_if(!bound, return rc_invalid_arg);
+
+        body.data = (uint8_t *)body.data + mh;
+        body.size -= mh;
+    }
+
+    if (e->hc && e->hc->state != hc_reasm_only) {
         switch (s_hc_step(e, body, ctx)) {
         case hc_out_ok:
             return rc_ok;
@@ -1081,81 +1375,433 @@ s_unseal(duct_seal_engine_t *eng, duct_view_u8 pdu, duct_unseal_ctx_t *ctx)
     }
     if (e->keys == key_handshaking)
         return s_hs_step(e, body, ctx);
-    if (e->keys == key_settled
-        && s_tx(e)->send_counter >= s_offer_at_messages)
+    return rc_invalid_arg;
+}
+
+static duct_result_t s_unseal_self_hs(noise_engine_t *e, duct_view_u8 pdu, duct_unseal_ctx_t *ctx)
+{
+    sf_rx_state_t save_sf = e->sf_state;
+    uint16_t save_plen = e->pending_body_len;
+    size_t save_have = duct_stream_framer_have(e->rx_framer);
+    size_t consumed = 0u;
+    duct_view_cu8 rem = { .data = pdu.data, .size = pdu.size };
+    size_t hs_cap = e->keys == key_mux_offer
+                  ? e->base.vtbl->engine_hs_budget
+                  : s_hs_frame_max_for(e->su, e->cfg->hello_len, false);
+
+    switch (e->sf_state) {
+    case sf_rx_hdr:
+        size_t got = 0u;
+        if (e->keys == key_handshaking && e->su->fmt.hs_fmt == noise_hs_raw) {
+            unsigned step = duct_noise_hs_step(e->hc ? e->hc->hs : e->hs);
+            size_t fixed = duct_noise_pattern_msg_fixed_size(e->su, step)
+                         + (step == 0u ? e->cfg->hello_len : 0u);
+            duct_do_if(fixed == 0u || fixed > hs_cap, return rc_invalid_arg);
+            e->pending_body_len = (uint16_t)fixed;
+            e->sf_state = sf_rx_body;
+        } else {
+            const uint8_t *hdr_ptr = nullptr;
+            got = duct_stream_framer_take(e->rx_framer, rem, s_len_prefix, &hdr_ptr);
+            consumed += got;
+            rem.data = (const uint8_t *)rem.data + got;
+            rem.size -= got;
+            if (!hdr_ptr) {
+                ctx->stream_consumed = consumed;
+                return rc_ok;
+            }
+            uint16_t hs_len = (uint16_t)duct_load_be16(hdr_ptr);
+            duct_stream_framer_clear(e->rx_framer);
+            if (hs_cap <= s_len_prefix || hs_len == 0u || hs_len > hs_cap - s_len_prefix) {
+                e->sf_state = sf_rx_hdr;
+                return rc_invalid_arg;
+            }
+            e->pending_body_len = hs_len;
+            e->sf_state = sf_rx_body;
+        }
+        [[fallthrough]];
+    case sf_rx_body:
+        if (rem.size == 0u) {
+            ctx->stream_consumed = consumed;
+            return rc_ok;
+        }
+        const uint8_t *bp = nullptr;
+        got = duct_stream_framer_take(e->rx_framer, rem, e->pending_body_len, &bp);
+        consumed += got;
+        if (!bp) {
+            ctx->stream_consumed = consumed;
+            return rc_ok;
+        }
+        auto rc = s_unseal_hs_or_mux(e, (duct_view_u8){ .data = (void *)bp, .size = e->pending_body_len }, ctx);
+        if (rc == rc_again && save_sf == sf_rx_hdr && save_have == 0u) {
+            e->sf_state = sf_rx_hdr;
+            e->pending_body_len = save_plen;
+            duct_stream_framer_clear(e->rx_framer);
+            return rc_again;
+        }
+        duct_stream_framer_clear(e->rx_framer);
+        e->pending_body_len = 0u;
+        e->sf_state = sf_rx_hdr;
+        if (rc == rc_ok)
+            ctx->stream_consumed = consumed;
+        return rc;
+    default:
+        duct_unreachable();
+    }
+}
+
+static duct_result_t s_unseal_self_tp(noise_engine_t *e, duct_view_u8 pdu, duct_unseal_ctx_t *ctx)
+{
+    size_t consumed = 0u;
+    duct_view_cu8 rem = { .data = pdu.data, .size = pdu.size };
+    switch (e->sf_state) {
+    case sf_rx_hdr:
+        const uint8_t *hdr_ptr = nullptr;
+        size_t got = duct_stream_framer_take(e->rx_framer, rem, 2u + e->su->tag_len, &hdr_ptr);
+        consumed += got;
+        rem.data = (const uint8_t *)rem.data + got;
+        rem.size -= got;
+        if (!hdr_ptr) {
+            ctx->stream_consumed = consumed;
+            return rc_ok;
+        }
+        uint16_t body_len = 0u;
+        bool hdr_ok = duct_noise_transport_open_len2_le_hdr(e->tp, hdr_ptr, &body_len);
+        duct_stream_framer_clear(e->rx_framer);
+        duct_do_if(!hdr_ok || body_len < e->su->tag_len
+                   || body_len > e->base.vtbl->pdu_ct_max + e->su->tag_len,
+                   return rc_invalid_arg);
+        e->pending_body_len = body_len;
+        e->sf_state = sf_rx_body;
+        [[fallthrough]];
+    case sf_rx_body:
+        if (rem.size == 0u) {
+            ctx->stream_consumed = consumed;
+            return rc_ok;
+        }
+        const uint8_t *bp = nullptr;
+        got = duct_stream_framer_take(e->rx_framer, rem, e->pending_body_len, &bp);
+        consumed += got;
+        if (!bp) {
+            ctx->stream_consumed = consumed;
+            return rc_ok;
+        }
+        uint16_t blen = e->pending_body_len;
+        size_t cap = 0u;
+        auto ct = (uint8_t *)ctx->reserve(ctx, &cap);
+        size_t out_len = 0u;
+        bool ok = duct_noise_transport_open_len2_le_body(e->tp, bp, blen, cap, ct, &out_len);
+        duct_stream_framer_clear(e->rx_framer);
+        e->pending_body_len = 0u;
+        e->sf_state = sf_rx_hdr;
+        duct_do_if(!ok, return rc_invalid_arg);
+        s_hc_free(e);
+        if (e->keys == key_confirming)
+            e->keys = key_settled;
+        ctx->stream_consumed = consumed;
+        return ctx->commit(ctx, out_len) ? rc_ok : rc_invalid_arg;
+    default:
+        duct_unreachable();
+    }
+}
+
+static bool s_frag_wire_decode(const noise_engine_t *e, duct_view_u8 pdu, s_frag_pkt_t *out)
+{
+    duct_do_if(pdu.size <= s_dgram_frag_hdr_size, return false);
+    auto raw = (const uint8_t *)pdu.data;
+    size_t mac_off = pdu.size - s_dgram_frag_mac_size;
+
+    duct_secret_array(uint8_t, fkey, duct_siphash_key_size);
+    s_frag_key_get(e, fkey);
+    uint64_t want = duct_siphash24(fkey, raw, mac_off);
+    uint8_t want_bytes[s_dgram_frag_mac_size];
+    duct_sip_put_le64(sizeof want_bytes, want_bytes, want);
+    bool mac_ok = duct_ct_equal(want_bytes, raw + mac_off, sizeof want_bytes);
+    duct_do_if(!mac_ok, return false);
+
+    uint32_t fid = duct_load_be32(raw);
+    uint32_t meta = duct_load_be32(raw + 4u) ^ s_frag_meta_mask(fkey, fid);
+    duct_do_if((meta & s_dgram_frag_rsv_mask) != 0u, return false);
+
+    bool is_parity = (meta & s_dgram_frag_parity_bit) != 0u;
+    uint8_t k      = (uint8_t)((meta >> 24) & 0x3Fu);
+    uint8_t idx    = (uint8_t)((meta >> 18) & 0x3Fu);
+    uint16_t stride = (uint16_t)(meta & 0xFFFFu);
+    duct_do_if(k < 2u || k > s_dgram_frag_max_chunks || stride < 16u, return false);
+    duct_do_if(is_parity ? idx != k : idx >= k, return false);
+
+    size_t clen = mac_off - s_dgram_frag_lead_size;
+    duct_do_if(clen == 0u || clen > stride, return false);
+    *out = (s_frag_pkt_t){
+        .chunk        = raw + s_dgram_frag_lead_size,
+        .fid          = fid,
+        .chunk_len    = (uint16_t)clen,
+        .chunk_stride = stride,
+        .k            = k,
+        .idx          = idx,
+        .is_parity    = is_parity,
+    };
+    return true;
+}
+
+static bool s_frag_is_done(const noise_engine_t *e, const s_frag_pkt_t *pkt)
+{
+    return e->last_done_fid != 0u && pkt->fid == e->last_done_fid;
+}
+
+static frag_step_rc_t s_frag_rx_step(noise_engine_t *e, duct_view_u8 body,
+                                     duct_view_u8 *out_msg, duct_ptr_t(uint8_t) *out_hold)
+{
+    s_frag_pkt_t pkt;
+    if (!s_frag_wire_decode(e, body, &pkt))
+        return frag_step_pass;
+    if (s_frag_is_done(e, &pkt))
+        return frag_step_yield;
+
+    auto hc = s_hc_reasm_ensure(e);
+    duct_do_if(!hc, return frag_step_bad);
+    frag_rx_t *r = &hc->reasm;
+    size_t budget = e->base.vtbl->engine_hs_budget ? e->base.vtbl->engine_hs_budget : s_engine_hs_budget;
+
+    if (r->state == frag_rx_collect && r->fid != pkt.fid)
+        s_frag_rx_reset(r);
+
+    for (;;) {
+        switch (r->state) {
+        case frag_rx_idle:;
+            size_t max_bytes = (size_t)pkt.k * pkt.chunk_stride;
+            duct_do_if(max_bytes - s_dgram_frag_len_prefix > budget + pkt.chunk_stride,
+                       return frag_step_bad);
+            r->buf = duct_new_secret(uint8_t, ((size_t)pkt.k + 1u) * pkt.chunk_stride);
+            duct_do_if(!r->buf, return frag_step_bad);
+            r->fid          = pkt.fid;
+            r->k            = pkt.k;
+            r->chunk_stride = pkt.chunk_stride;
+            r->got_mask     = 0u;
+            r->has_parity   = false;
+            r->state        = frag_rx_collect;
+            continue;
+        case frag_rx_collect:
+            if (pkt.k != r->k || pkt.chunk_stride != r->chunk_stride) {
+                s_frag_rx_reset(r);
+                return frag_step_bad;
+            }
+            if (pkt.is_parity) {
+                if (pkt.chunk_len != r->chunk_stride) {
+                    s_frag_rx_reset(r);
+                    return frag_step_bad;
+                }
+                if (!r->has_parity) {
+                    memcpy(duct_at(r->buf) + (size_t)r->k * r->chunk_stride, pkt.chunk, pkt.chunk_len);
+                    r->has_parity = true;
+                }
+            } else {
+                bool len_ok = pkt.idx < r->k - 1u
+                            ? pkt.chunk_len == r->chunk_stride
+                            : pkt.chunk_len <= r->chunk_stride;
+                if (!len_ok) {
+                    s_frag_rx_reset(r);
+                    return frag_step_bad;
+                }
+                uint32_t bit = UINT32_C(1) << pkt.idx;
+                if (!(r->got_mask & bit)) {
+                    uint8_t *slot = duct_at(r->buf) + (size_t)pkt.idx * r->chunk_stride;
+                    memcpy(slot, pkt.chunk, pkt.chunk_len);
+                    if (pkt.chunk_len < r->chunk_stride)
+                        memset(slot + pkt.chunk_len, 0, r->chunk_stride - pkt.chunk_len);
+                    r->got_mask |= bit;
+                }
+            }
+            unsigned got_n = duct_popcount_u32(r->got_mask);
+            if (got_n == r->k) {
+                r->state = frag_rx_complete;
+                continue;
+            }
+            if (r->has_parity && got_n == r->k - 1u) {
+                r->state = frag_rx_parity;
+                continue;
+            }
+            return frag_step_yield;
+        case frag_rx_parity:;
+            uint32_t full_mask = r->k == 32u ? UINT32_MAX : ((UINT32_C(1) << r->k) - 1u);
+            unsigned miss_idx = duct_ctz_ull(full_mask ^ r->got_mask);
+            uint8_t *base = duct_at(r->buf);
+            uint8_t *dst  = base + (size_t)miss_idx * r->chunk_stride;
+            memcpy(dst, base + (size_t)r->k * r->chunk_stride, r->chunk_stride);
+            for (unsigned j = 0u; j < r->k; ++j)
+                if (j != miss_idx) {
+                    const uint8_t *src = base + (size_t)j * r->chunk_stride;
+                    for (size_t b = 0u; b < r->chunk_stride; ++b)
+                        dst[b] ^= src[b];
+                }
+            r->got_mask = full_mask;
+            r->state    = frag_rx_complete;
+            continue;
+        case frag_rx_complete:;
+            uint8_t *assembled = duct_at(r->buf);
+            uint16_t total_len = duct_load_be16(assembled);
+            size_t max_payload = (size_t)r->k * r->chunk_stride;
+            if (total_len == 0u || (size_t)total_len + s_dgram_frag_len_prefix > max_payload
+                || total_len > budget) {
+                s_frag_rx_reset(r);
+                return frag_step_bad;
+            }
+            *out_hold = r->buf;
+            r->buf    = nullptr;
+            *out_msg  = (duct_view_u8){ .data = assembled + s_dgram_frag_len_prefix, .size = total_len };
+            e->last_done_fid = r->fid;
+            s_frag_rx_reset(r);
+            return frag_step_ready;
+        default:
+            duct_unreachable();
+        }
+    }
+}
+
+static bool s_unseal_frag_step(noise_engine_t *e, duct_view_u8 *body,
+                               duct_ptr_t(uint8_t) *reasm_hold, bool count_rekey_fail,
+                               duct_result_t *out_rc)
+{
+    switch (s_frag_rx_step(e, *body, body, reasm_hold)) {
+    case frag_step_yield:
+        *out_rc = rc_ok;
+        return true;
+    case frag_step_bad:
+        if (count_rekey_fail)
+            ++e->rekey_fails;
+        s_hc_reasm_drop(e);
+        *out_rc = rc_invalid_arg;
+        return true;
+    case frag_step_ready:
+        s_hc_reasm_drop(e);
+        return false;
+    case frag_step_pass:
+        return false;
+    }
+    duct_unreachable();
+}
+
+static duct_result_t s_unseal(duct_seal_engine_t *eng, duct_view_u8 pdu, duct_unseal_ctx_t *ctx)
+{
+    auto e = DUCT_CAST(noise_engine_t, base, eng);
+    if (e->rx_framer) {
+        duct_do_if(pdu.size == 0u, return rc_invalid_arg);
+        return (e->keys == key_mux_offer || e->keys == key_handshaking)
+             ? s_unseal_self_hs(e, pdu, ctx)
+             : s_unseal_self_tp(e, pdu, ctx);
+    }
+
+    size_t hdr = e->base.vtbl->pdu_hdr_size;
+    duct_do_if(pdu.size <= hdr, return rc_invalid_arg);
+    duct_view_u8 body = { .data = (uint8_t *)pdu.data + hdr, .size = pdu.size - hdr };
+
+    duct_auto_del duct_ptr_t(uint8_t) reasm_hold = nullptr;
+    duct_result_t frag_rc = rc_ok;
+    switch (e->keys) {
+    case key_mux_offer:
+    case key_handshaking:
+        if (s_is_dgram(e) && s_unseal_frag_step(e, &body, &reasm_hold, false, &frag_rc))
+            return frag_rc;
+        return s_unseal_hs_or_mux(e, body, ctx);
+    case key_confirming:
+    case key_settled:
+    case key_offering:
+    case key_pending:
+        break;
+    }
+    if (e->hc && e->hc->state != hc_reasm_only) {
+        switch (s_hc_step(e, body, ctx)) {
+        case hc_out_ok:
+            return rc_ok;
+        case hc_out_refused:
+            return rc_invalid_arg;
+        case hc_out_pass:
+            break;
+        }
+    }
+    if (e->keys == key_settled && s_tx(e)->send_counter >= s_offer_at_messages)
         duct_discard s_rekey(eng, ctx);
+
     size_t cap = 0u;
     auto ct = (uint8_t *)ctx->reserve(ctx, &cap);
     size_t out_len = 0u;
     bool pending = e->keys == key_pending;
     bool stale = false;
-    bool got = duct_noise_transport_unseal_ex(&e->tp, body, cap, ct, &out_len, &stale);
+    bool got = duct_noise_transport_unseal_ex(e->tp, body, cap, ct, &out_len, &stale);
     if (got && (pending || e->keys == key_confirming))
         s_promote(e);
     else if (!got && pending) {
-        got = duct_noise_transport_unseal_ex(&e->prev, body, cap, ct, &out_len, &stale);
-        if (got && e->tp.replay_started)
+        got = duct_noise_transport_unseal_ex(e->prev, body, cap, ct, &out_len, &stale);
+        if (got && duct_has(e->tp->flags, fl_tp_replay_started))
             stale = true;
     }
     if (got) {
+        e->rekey_fails = 0u;
         ctx->rx_stale = stale;
-        s_hc_free(e);
+        if (e->hc && e->hc->state != hc_reasm_only)
+            s_hc_free(e);
         return ctx->commit(ctx, out_len) ? rc_ok : rc_invalid_arg;
     }
-    duct_do_if(e->keys == key_confirming, return rc_invalid_arg);
-    if (e->keys == key_offering)
+    if (e->keys == key_confirming) {
+        s_frag_pkt_t pkt;
+        return s_is_dgram(e) && s_frag_wire_decode(e, body, &pkt) && s_frag_is_done(e, &pkt)
+             ? rc_ok : rc_invalid_arg;
+    }
+
+    if (s_is_dgram(e) && e->rekey_fails < s_rekey_fail_cap
+        && s_unseal_frag_step(e, &body, &reasm_hold, true, &frag_rc))
+        return frag_rc;
+
+    switch (e->keys) {
+    case key_offering:
         return s_rekey_msg2(e, body);
-    return s_rekey_msg1(e, body, ctx);
+    case key_settled:
+    case key_pending:
+        return s_rekey_msg1(e, body, ctx);
+    case key_mux_offer:
+    case key_handshaking:
+    case key_confirming:
+        duct_unreachable();
+        return rc_invalid_arg;
+    }
+    return rc_invalid_arg;
 }
 
-/** @brief Sealed byte count for @p ct_len, 0 until the first exchange ends.
- *
- *  A rekey never parks it: the settled keys go on sealing throughout.
- *  Segmented at @c pdu_ct_max, each PDU charged its length prefix (none on the
- *  datagram vtbl), counter and tag — the arithmetic @ref s_seal then writes.
- *
- *  It answers 0 again once the sealing counter passes
- *  @c duct_noise_seal_counter_max, which parks the response on the
- *  runtime's retry path. A counter that far along means every rekey since
- *  @ref s_offer_at_messages went unanswered, and a nonce repeated under one key
- *  costs both confidentiality and authenticity.
- */
 static size_t s_seal_size(duct_seal_engine_t *eng, size_t ct_len)
 {
     auto e = DUCT_CAST(noise_engine_t, base, eng);
-    duct_do_if(e->keys == key_handshaking, return 0u);
+    duct_do_if(!e->su || e->keys == key_mux_offer || e->keys == key_handshaking, return 0u);
     uint64_t sent = s_tx(e)->send_counter;
     duct_do_if(sent > duct_noise_seal_counter_max, return 0u);
-    size_t n = ct_len / s_pdu_ct_max;
-    if (ct_len % s_pdu_ct_max != 0u || n == 0u)
+    size_t pdu_max = e->base.vtbl->pdu_ct_max;
+    size_t n = ct_len / pdu_max;
+    if (ct_len % pdu_max != 0u || n == 0u)
         ++n;
-    return ct_len + n * (e->base.vtbl->pdu_hdr_size + e->base.vtbl->pdu_overhead);
+    return ct_len + n * (s_tp_hdr_size(e) + s_tp_overhead(e));
 }
 
-/** @brief Seal @p spans as one cleartext stream into @p dst.
- *  Segmented at @c pdu_ct_max, each chunk behind a length prefix where the
- *  vtbl writes one. A chunk is sealed from the spans where they lie, one AEAD
- *  update per span it touches.
- */
-static void s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans,
-                   size_t n_spans, void *dst)
+static void s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, void *dst)
 {
     auto e = DUCT_CAST(noise_engine_t, base, eng);
-    size_t hdr = e->base.vtbl->pdu_hdr_size;
+    size_t pdu_max = e->base.vtbl->pdu_ct_max;
     auto out = (uint8_t *)dst;
     size_t total = 0u;
     for (size_t i = 0u; i < n_spans; ++i)
         total += spans[i].size;
-    duct_fatal(total == 0u);
+    duct_fatal(total == 0u || !e->su);
 
-    duct_view_u8 window[n_spans];
-    size_t span_i = 0u,
-           span_off = 0u,
-           remaining = total;
+    duct_view_u8 win_stk[s_seal_stk_spans]; /* bound typical stack window to 16 spans */
+    duct_auto_del duct_ptr_t(duct_view_u8) win_heap = nullptr;
+    duct_view_u8 *window = n_spans <= s_seal_stk_spans ? win_stk : nullptr;
+    if (!window) {
+        win_heap = duct_new(duct_view_u8, n_spans);
+        duct_fatal(!win_heap);
+        window = duct_at(win_heap);
+    }
+
+    size_t cap = pdu_max + s_tp_hdr_size(e) + s_tp_overhead(e);
+    size_t span_i = 0u, span_off = 0u, remaining = total;
     while (remaining > 0u) {
-        size_t chunk = duct_min(remaining, s_pdu_ct_max),
-               left = chunk,
-               pieces = 0u;
+        size_t chunk = duct_min(remaining, pdu_max), left = chunk, pieces = 0u;
         while (left > 0u) {
             size_t part = duct_min(spans[span_i].size - span_off, left);
             if (part)
@@ -1168,18 +1814,13 @@ static void s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans,
                 span_off = 0u;
             }
         }
-        size_t body = duct_noise_transport_seal_size_of(s_tx(e), chunk);
-        if (hdr)
-            duct_store_be16(out, (uint16_t)body);
-        size_t got = duct_noise_transport_seal(s_tx(e), window, pieces, body, out + hdr);
-        duct_fatal(got != body);
-        out += hdr + body;
+        size_t got = s_tp_seal_one(e, s_tx(e), window, pieces, chunk, cap, out);
+        duct_fatal(got == 0u);
+        out += got;
         remaining -= chunk;
     }
 }
 
-/* Everything the two framings share; each vtbl adds its create, its name, its PDU
- * framing and the bytes that framing spends on each PDU. */
 #define s_vtbl_common                           \
     .destroy = s_destroy,                       \
     .unseal = s_unseal,                         \
@@ -1187,7 +1828,6 @@ static void s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans,
     .peer_identity = s_peer_identity,           \
     .derive = s_derive,                         \
     .pdu_ct_max = s_pdu_ct_max,                 \
-    .flags = fl_seal_dgram_ok,                  \
     .engine_hs_budget = s_engine_hs_budget,     \
     .seal_size = s_seal_size,                   \
     .seal = s_seal,                             \
@@ -1198,21 +1838,17 @@ static const duct_seal_engine_vtbl_t s_vtbl = {
     s_vtbl_common,
     .create = s_create,
     .name = "noise",
+    .flags = fl_seal_dgram_ok,
     .pdu_hdr_size = s_len_prefix,
     .pdu_len = s_pdu_len,
     .pdu_overhead = s_pdu_overhead,
 };
 
-/** @brief The datagram-wire crypto engine, @c noise-dgram.
- *  Writes no length prefix: the record header already delimits a datagram's
- *  one PDU. Each PDU sends its sequence number covered down to its low 4
- *  bytes, the receiver uncovering them and rebuilding the rest from the
- *  highest it has accepted.
- */
 static const duct_seal_engine_vtbl_t s_vtbl_dgram = {
     s_vtbl_common,
     .create = s_create_dgram,
     .name = "noise-dgram",
+    .flags = fl_seal_dgram_ok,
     .pdu_overhead = s_pdu_overhead_compact,
     .retry = s_retry,
 };
@@ -1232,4 +1868,425 @@ void duct_noise_vtbl_make(duct_seal_engine_vtbl_t *out, size_t hs_budget)
     duct_do_if(!out, return);
     *out = s_vtbl;
     out->engine_hs_budget = hs_budget != 0u ? hs_budget : s_engine_hs_budget;
+}
+
+bool duct_noise_vtbl_for_suite(duct_seal_engine_vtbl_t *out, const duct_noise_suite_t *suite,
+                               bool dgram, size_t hs_budget)
+{
+    duct_do_if(!out, return false);
+    duct_noise_suite_res_t su;
+    bool su_ok = duct_noise_suite_resolve(suite, dgram, &su);
+    bool warm_ok = su_ok && duct_noise_suite_warm_up(&su);
+    duct_do_if(!warm_ok, return false);
+    bool enc_len2 = su.fmt.tp_fmt == noise_tp_enc_len2_le;
+    *out = dgram ? s_vtbl_dgram : s_vtbl;
+    out->pdu_hdr_size = enc_len2 ? 0u : s_hs_hdr_size(&su, dgram);
+    out->pdu_len      = out->pdu_hdr_size ? s_pdu_len : nullptr;
+    out->pdu_overhead = enc_len2 ? (2u + 2u * su.tag_len)
+                                 : ((size_t)su.counter_size + su.tag_len);
+    out->flags        = enc_len2 ? fl_seal_stream_self_frame
+                                 : (su.counter_size ? fl_seal_dgram_ok : fl_seal_none);
+    size_t min_hs     = s_hs_frame_max_for(&su, 0u, dgram);
+    out->engine_hs_budget = hs_budget ? hs_budget : duct_max(s_engine_hs_budget, min_hs);
+    return true;
+}
+
+static uint32_t s_mux_id_hash(uint16_t id)
+{
+    return (uint32_t)id * UINT32_C(2654435761);
+}
+
+static bool s_tbl_hold_live(duct_noise_suite_table_t *tbl)
+{
+    duct_do_if(!tbl, return false);
+    uint64_t cur = duct_atomic_load(&tbl->life, acquire);
+    for (;;) {
+        duct_do_if((cur >> s_tbl_state_shift) != tbl_live, return false);
+        duct_do_if((cur & s_tbl_hold_mask) == s_tbl_hold_mask, return false);
+        if (duct_atomic_cas(weak, &tbl->life, &cur, cur + 1ull, acq_rel, acquire))
+            return true;
+    }
+}
+
+/* Valid only while the caller guarantees >= 1 existing hold on tbl (hub bank pin). */
+static void s_tbl_hold_child(duct_noise_suite_table_t *tbl)
+{
+    uint64_t prev = duct_atomic_fetch(add, &tbl->life, 1ull, relaxed);
+    assert((prev & s_tbl_hold_mask) > 0u);
+    duct_discard prev;
+}
+
+/* Lock-free bank reap: single winner of guard == s_bank_held resets tbl, pushes bank back to
+ * Treiber free stack, and releases the table ref. Bank slots are recycled by versioned free_head
+ * across swaps, making transient reader observation benign (reader validates live bit + CAS). */
+static void s_hub_bank_reap(duct_noise_suite_hub_t *hub, uint32_t idx)
+{
+    auto b = &hub->banks[idx];
+    uint64_t cur = duct_atomic_load(&b->guard, acquire);
+    if (cur != s_bank_held)
+        return;
+    uint64_t expected = s_bank_held;
+    if (!duct_atomic_cas(strong, &b->guard, &expected, 0ull, acq_rel, relaxed))
+        return;
+    auto old = duct_atomic_load(&b->tbl, relaxed);
+    duct_atomic_store(&b->tbl, nullptr, relaxed);
+    s_mux_bank_free_push(&hub->free_head, hub->banks, idx);
+    s_tbl_release(old);
+}
+
+static duct_noise_suite_table_t *s_hub_acquire(duct_noise_suite_hub_t *hub)
+{
+    for (;;) {
+        uint32_t idx = duct_atomic_load(&hub->active, acquire);
+        duct_do_if(idx == treiber_empty, return nullptr);
+        auto b = &hub->banks[idx];
+        uint64_t cur = duct_atomic_load(&b->guard, acquire);
+        if (!(cur & s_bank_live))
+            continue;
+        duct_do_if((cur & s_bank_cnt_mask) == s_bank_cnt_mask, return nullptr);
+        if (!duct_atomic_cas(weak, &b->guard, &cur, cur + 1ull, acq_rel, acquire))
+            continue;
+
+        auto tbl = duct_atomic_load(&b->tbl, relaxed);
+        if (tbl)
+            s_tbl_hold_child(tbl);
+
+        uint64_t prev = duct_atomic_fetch(sub, &b->guard, 1ull, acq_rel);
+        if ((prev & ~s_bank_cnt_mask) == s_bank_held && (prev & s_bank_cnt_mask) == 1ull)
+            s_hub_bank_reap(hub, idx);
+        return tbl;
+    }
+}
+
+duct_noise_suite_table_t *
+duct_noise_suite_table_create(const duct_noise_suite_entry_t *entries, size_t count)
+{
+    duct_do_if(!entries || count == 0u || count >= s_mux_empty_slot, return nullptr);
+    size_t cap = 8u;
+    while (cap < count * 2u) {
+        duct_do_if(cap > SIZE_MAX / 2u, return nullptr);
+        cap *= 2u;
+    }
+    size_t slots_bytes = 0u, entries_bytes = 0u, total_tail = 0u;
+    bool ovf = duct_ckd_mul(&slots_bytes, cap, sizeof(uint16_t))
+            || duct_ckd_mul(&entries_bytes, count, sizeof(s_suite_slot_t));
+    duct_do_if(ovf, return nullptr);
+    size_t slots_padded = duct_align_up(slots_bytes, alignof(s_suite_slot_t));
+    ovf = duct_ckd_add(&total_tail, slots_padded, entries_bytes);
+    duct_do_if(ovf, return nullptr);
+
+    duct_auto_del auto tbl = duct_at(duct_new(duct_noise_suite_table_t, 1u, alignof(max_align_t), total_tail));
+    duct_do_if(!tbl, return nullptr);
+    atomic_init(&tbl->life, 1ull);
+    tbl->count   = count;
+    tbl->cap     = cap;
+    tbl->entries = (s_suite_slot_t *)((uint8_t *)tbl->slots + slots_padded);
+
+    for (size_t i = 0u; i < cap; ++i)
+        tbl->slots[i] = s_mux_empty_slot;
+
+    size_t mask = cap - 1u;
+    for (size_t i = 0u; i < count; ++i) {
+        s_suite_slot_t rec = { .entry = entries[i] };
+        bool ok = duct_noise_suite_resolve(&entries[i].suite, false, &rec.res_stream)
+               && duct_noise_suite_warm_up(&rec.res_stream);
+        duct_do_if(!ok, return nullptr);
+        if (entries[i].suite.fmt.tp_fmt != noise_tp_enc_len2_le) {
+            ok = duct_noise_suite_resolve(&entries[i].suite, true, &rec.res_dgram);
+            duct_do_if(!ok, return nullptr);
+            rec.dgram_ok = 1u;
+            uint16_t ovh_d = (uint16_t)(rec.res_dgram.counter_size + rec.res_dgram.tag_len);
+            if (ovh_d > tbl->max_tp_ovh_dgram)
+                tbl->max_tp_ovh_dgram = ovh_d;
+            uint16_t ovh_s = (uint16_t)(rec.res_stream.counter_size + rec.res_stream.tag_len);
+            if (ovh_s > tbl->max_tp_ovh_stream)
+                tbl->max_tp_ovh_stream = ovh_s;
+        } else {
+            uint16_t ovh_sf = (uint16_t)(2u + 2u * rec.res_stream.tag_len);
+            if (ovh_sf > tbl->max_tp_ovh_self)
+                tbl->max_tp_ovh_self = ovh_sf;
+            if (ovh_sf > tbl->max_tp_ovh_stream)
+                tbl->max_tp_ovh_stream = ovh_sf;
+        }
+        tbl->entries[i] = rec;
+        atomic_init(&tbl->entries[i].state, slot_active);
+
+        uint16_t spub = (uint16_t)s_static_pub_len(&rec.res_stream);
+        if (spub > tbl->max_spub_len) tbl->max_spub_len = spub;
+        if (rec.res_stream.hash_len > tbl->max_hash_len) tbl->max_hash_len = rec.res_stream.hash_len;
+        if (rec.res_stream.ss_len > tbl->max_ss_len)     tbl->max_ss_len = rec.res_stream.ss_len;
+        uint16_t hc = (uint16_t)s_hs_frame_max_for(&rec.res_stream, 0u, false);
+        if (hc > tbl->max_hs_cap) tbl->max_hs_cap = hc;
+
+        size_t pos = s_mux_id_hash(entries[i].suite.id) & mask;
+        for (;;) {
+            uint16_t cur = tbl->slots[pos];
+            if (cur == s_mux_empty_slot) {
+                tbl->slots[pos] = (uint16_t)i;
+                break;
+            }
+            duct_do_if(tbl->entries[cur].entry.suite.id == entries[i].suite.id, return nullptr);
+            pos = (pos + 1u) & mask;
+        }
+    }
+    return duct_move(tbl);
+}
+
+void duct_noise_suite_table_destroy(duct_noise_suite_table_t *tbl)
+{
+    if (!tbl)
+        return;
+    uint64_t cur = duct_atomic_load(&tbl->life, acquire);
+    for (;;) {
+        if ((cur >> s_tbl_state_shift) != tbl_live)
+            return;
+        uint64_t next = ((uint64_t)tbl_retired << s_tbl_state_shift) | (cur & s_tbl_hold_mask);
+        if (duct_atomic_cas(weak, &tbl->life, &cur, next, acq_rel, acquire))
+            break;
+    }
+    s_tbl_release(tbl);
+}
+
+static const s_suite_slot_t *s_tbl_find_slot(const duct_noise_suite_table_t *tbl, uint16_t id)
+{
+    duct_do_if(!tbl || tbl->count == 0u, return nullptr);
+    size_t mask = tbl->cap - 1u;
+    size_t pos = s_mux_id_hash(id) & mask;
+    for (size_t probes = 0u; probes < tbl->cap; ++probes) {
+        uint16_t idx = tbl->slots[pos];
+        if (idx == s_mux_empty_slot)
+            return nullptr;
+        if (tbl->entries[idx].entry.suite.id == id)
+            return &tbl->entries[idx];
+        pos = (pos + 1u) & mask;
+    }
+    return nullptr;
+}
+
+bool duct_noise_suite_table_retire(duct_noise_suite_table_t *tbl, uint16_t id)
+{
+    auto slot = (s_suite_slot_t *)s_tbl_find_slot(tbl, id);
+    duct_do_if(!slot, return false);
+    duct_atomic_store(&slot->state, slot_retired, release);
+    return true;
+}
+
+const duct_noise_suite_entry_t *
+duct_noise_suite_table_find(const duct_noise_suite_table_t *tbl, uint16_t id)
+{
+    auto slot = s_tbl_find_slot(tbl, id);
+    return slot ? &slot->entry : nullptr;
+}
+
+duct_noise_suite_hub_t *duct_noise_suite_hub_create(duct_noise_suite_table_t *initial)
+{
+    bool held = s_tbl_hold_live(initial);
+    duct_do_if(!held, return nullptr);
+    auto hub = duct_new(duct_noise_suite_hub_t);
+    if (!hub) {
+        s_tbl_release(initial);
+        return nullptr;
+    }
+    s_mux_bank_free_seed(&hub->free_head, hub->banks, s_hub_banks);
+    uint32_t b0 = s_mux_bank_free_pop(&hub->free_head, hub->banks);
+    atomic_init(&hub->banks[b0].tbl, initial);
+    atomic_init(&hub->banks[b0].guard, s_bank_live | s_bank_held);
+    atomic_init(&hub->active, b0);
+    return hub;
+}
+
+static void s_hub_retire_bank(duct_noise_suite_hub_t *hub, uint32_t old_idx)
+{
+    if (old_idx == treiber_empty)
+        return;
+    uint64_t prev = duct_atomic_fetch(and, &hub->banks[old_idx].guard, ~s_bank_live, acq_rel);
+    if ((prev & s_bank_cnt_mask) == 0u)
+        s_hub_bank_reap(hub, old_idx);
+}
+
+bool duct_noise_suite_hub_swap(duct_noise_suite_hub_t *hub, duct_noise_suite_table_t *fresh)
+{
+    bool held = hub && s_tbl_hold_live(fresh);
+    duct_do_if(!held, return false);
+    uint32_t idx = s_mux_bank_free_pop(&hub->free_head, hub->banks);
+    if (idx == treiber_empty) {
+        s_tbl_release(fresh);
+        return false;
+    }
+    auto b = &hub->banks[idx];
+    duct_atomic_store(&b->tbl, fresh, relaxed);
+    duct_atomic_store(&b->guard, s_bank_live | s_bank_held, release);
+    uint32_t old_idx = duct_atomic_exchange(&hub->active, idx, acq_rel);
+    s_hub_retire_bank(hub, old_idx);
+    return true;
+}
+
+/* Caller contract: invoke only after stopping all concurrent mux create / hub_swap threads. */
+void duct_noise_suite_hub_destroy(duct_noise_suite_hub_t *hub)
+{
+    if (!hub)
+        return;
+    uint32_t old_idx = duct_atomic_exchange(&hub->active, treiber_empty, acq_rel);
+    s_hub_retire_bank(hub, old_idx);
+    duct_del(hub);
+}
+
+static duct_noise_suite_table_t *s_mux_acquire_table(const duct_noise_mux_cfg_t *mcfg)
+{
+    if (mcfg->hub)
+        return s_hub_acquire(mcfg->hub);
+    return s_tbl_hold_live(mcfg->table) ? mcfg->table : nullptr;
+}
+
+static duct_seal_engine_t *
+s_mux_create_mode(const duct_seal_engine_vtbl_t *vt, void *cfg, duct_seal_role_t role,
+                  bool dgram, bool self_frame)
+{
+    auto mcfg = (const duct_noise_mux_cfg_t *)cfg;
+    bool role_ok = duct_seal_role_valid(role);
+    duct_do_if(!mcfg || !mcfg->base || (!mcfg->table && !mcfg->hub) || !role_ok, return nullptr);
+
+    duct_noise_suite_table_t *tbl = s_mux_acquire_table(mcfg);
+    duct_do_if(!tbl, return nullptr);
+
+    const s_suite_slot_t *init_slot = nullptr;
+    size_t tail = 0u;
+    if (role == seal_role_initiator) {
+        init_slot = s_tbl_find_slot(tbl, mcfg->client_suite_id);
+        bool slot_ok = init_slot && duct_atomic_load(&init_slot->state, acquire) == slot_active
+                    && (!dgram || init_slot->dgram_ok);
+        if (!slot_ok) {
+            s_tbl_release(tbl);
+            return nullptr;
+        }
+        const duct_noise_suite_res_t *su = dgram ? &init_slot->res_dgram : &init_slot->res_stream;
+        if (self_frame && su->fmt.tp_fmt != noise_tp_enc_len2_le) {
+            s_tbl_release(tbl);
+            return nullptr;
+        }
+        tail = s_static_pub_len(su) + mcfg->base->hello_len + su->hash_len + su->ss_len;
+    } else {
+        tail = tbl->max_spub_len + mcfg->base->hello_len + tbl->max_hash_len + tbl->max_ss_len;
+    }
+
+    [[gnu::cleanup(s_engine_auto_drop)]] noise_engine_t *e =
+        duct_at(duct_new_secret(noise_engine_t, 1u, alignof(max_align_t), tail));
+    if (!e) {
+        s_tbl_release(tbl);
+        return nullptr;
+    }
+    e->base.vtbl = vt;
+    e->cfg       = mcfg->base;
+    e->mcfg      = mcfg;
+    e->tbl       = tbl;
+    eng_flags_t fl = fl_eng_mux;
+    if (role == seal_role_initiator)
+        fl = duct_or(fl, fl_eng_initiator, fl_eng_mux_tx);
+    if (dgram)
+        fl = duct_or(fl, fl_eng_dgram);
+    if (self_frame)
+        fl = duct_or(fl, fl_eng_self_frm);
+    e->flags = fl;
+
+    if (init_slot) {
+        const duct_noise_suite_res_t *su = dgram ? &init_slot->res_dgram : &init_slot->res_stream;
+        bool bound = s_bind_suite_runtime(e, su, init_slot);
+        duct_do_if(!bound, return nullptr);
+    } else {
+        e->keys = key_mux_offer;
+        if (self_frame) {
+            size_t fcap = duct_max(vt->engine_hs_budget, (size_t)tbl->max_hs_cap + s_mux_hdr_size(mcfg));
+            size_t tp_max = s_pdu_ct_max + 2u * duct_crypto_max_tag_size;
+            e->rx_framer = duct_stream_framer_create(duct_max(fcap, tp_max), true);
+            duct_do_if(!e->rx_framer, return nullptr);
+            e->sf_state = sf_rx_hdr;
+        }
+    }
+
+    return &duct_move(e)->base;
+}
+
+static duct_seal_engine_t *s_mux_create(const duct_seal_engine_vtbl_t *vt, void *cfg, duct_seal_role_t role)
+{
+    return s_mux_create_mode(vt, cfg, role, false, false);
+}
+
+static duct_seal_engine_t *s_mux_create_dgram(const duct_seal_engine_vtbl_t *vt, void *cfg, duct_seal_role_t role)
+{
+    return s_mux_create_mode(vt, cfg, role, true, false);
+}
+
+static duct_seal_engine_t *s_mux_create_self_frame(const duct_seal_engine_vtbl_t *vt, void *cfg, duct_seal_role_t role)
+{
+    return s_mux_create_mode(vt, cfg, role, false, true);
+}
+
+static const duct_seal_engine_vtbl_t s_mux_vtbl = {
+    s_vtbl_common,
+    .create       = s_mux_create,
+    .name         = "noise-mux",
+    .flags        = fl_seal_dgram_ok,
+    .pdu_hdr_size = s_len_prefix,
+    .pdu_len      = s_pdu_len,
+    .pdu_overhead = s_pdu_overhead,
+};
+
+static const duct_seal_engine_vtbl_t s_mux_vtbl_dgram = {
+    s_vtbl_common,
+    .create       = s_mux_create_dgram,
+    .name         = "noise-mux-dgram",
+    .flags        = fl_seal_dgram_ok,
+    .pdu_overhead = s_pdu_overhead_compact,
+    .retry        = s_retry,
+};
+
+static const duct_seal_engine_vtbl_t s_mux_vtbl_self_frame = {
+    s_vtbl_common,
+    .create       = s_mux_create_self_frame,
+    .name         = "noise-mux-self-frame",
+    .flags        = fl_seal_stream_self_frame,
+    .pdu_overhead = 2u + 2u * duct_crypto_max_tag_size,
+};
+
+const duct_seal_engine_vtbl_t *duct_noise_mux_vtbl(void)
+{
+    return &s_mux_vtbl;
+}
+
+const duct_seal_engine_vtbl_t *duct_noise_mux_vtbl_dgram(void)
+{
+    return &s_mux_vtbl_dgram;
+}
+
+const duct_seal_engine_vtbl_t *duct_noise_mux_vtbl_stream_self_frame(void)
+{
+    return &s_mux_vtbl_self_frame;
+}
+
+void duct_noise_mux_vtbl_make(duct_seal_engine_vtbl_t *out,
+                              bool dgram, bool self_frame,
+                              size_t hs_budget, size_t pdu_overhead)
+{
+    duct_do_if(!out || (dgram && self_frame), return);
+    *out = dgram ? s_mux_vtbl_dgram : (self_frame ? s_mux_vtbl_self_frame : s_mux_vtbl);
+    if (hs_budget)
+        out->engine_hs_budget = hs_budget;
+    if (pdu_overhead)
+        out->pdu_overhead = pdu_overhead;
+}
+
+bool duct_noise_mux_vtbl_for_table(duct_seal_engine_vtbl_t *out,
+                                   const duct_noise_suite_table_t *tbl,
+                                   bool dgram, bool self_frame, bool masked,
+                                   size_t hs_budget)
+{
+    duct_do_if(!out || !tbl || (dgram && self_frame), return false);
+    size_t ovh = dgram ? tbl->max_tp_ovh_dgram
+                       : (self_frame ? tbl->max_tp_ovh_self : tbl->max_tp_ovh_stream);
+    duct_do_if(ovh == 0u, return false);
+    size_t mux_hdr = masked ? duct_noise_mux_masked_hdr_size : duct_noise_mux_plain_hdr_size;
+    size_t min_hs = (size_t)tbl->max_hs_cap + mux_hdr;
+    size_t eff_hs = hs_budget ? hs_budget : duct_max(s_engine_hs_budget, min_hs);
+    duct_noise_mux_vtbl_make(out, dgram, self_frame, eff_hs, ovh);
+    return true;
 }

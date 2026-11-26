@@ -26,6 +26,7 @@
 #include "duct_olb_tx.h"
 #include "duct_pre_conn.h"
 #include "duct_protocol.h"
+#include "duct_proto.h"
 #include "duct_relay.h"
 #include "duct_session.h"
 #include "duct_span.h"
@@ -324,17 +325,25 @@ static void s_pre_conn_free(duct_io_t *t, duct_pre_conn_t *pre_conn);
 static duct_pre_conn_t *s_pre_conn_take(duct_io_t *t);
 static uint8_t *s_pre_conn_peek_tail(duct_io_t *t, duct_pre_conn_t *pre_conn);
 static duct_exec_rc_t s_pre_conn_timeout_fire(void *arg);
+static unsigned s_dgram_peer_idx(const duct_peer_t *peer);
 static bool s_dgram_peer_find(duct_listener_t *listener, const duct_peer_t *peer,
                               duct_conn_t **out_conn, bool *out_candidate,
                               uint64_t *out_cand_seq);
+static bool s_dgram_peer_find_at(duct_listener_t *listener, unsigned idx,
+                                 const duct_peer_t *peer,
+                                 duct_conn_t **out_conn, bool *out_candidate,
+                                 uint64_t *out_cand_seq);
 static void s_dgram_peer_candidate_clear(duct_conn_t *conn);
 static void s_dgram_shared_reconcile(duct_listener_t *listener, duct_conn_t *conn, bool drop_to_cap);
 static void s_dgram_peer_add(duct_listener_t *listener, const duct_peer_t *peer, duct_conn_t *conn);
 static void s_dgram_peer_add_at(duct_listener_t *listener, const duct_peer_t *peer,
                                 duct_conn_t *conn, bool candidate, uint64_t cand_seq);
+static void s_dgram_peer_add_idx(duct_listener_t *listener, unsigned idx, const duct_peer_t *peer,
+                                 duct_conn_t *conn, bool candidate, uint64_t cand_seq);
 static void s_dgram_peer_add_pending(duct_listener_t *listener, const duct_peer_t *peer);
-static void s_dgram_peer_clear_pending(duct_listener_t *listener, const duct_peer_t *peer);
+static void s_dgram_peer_clear_pending_at(duct_listener_t *listener, unsigned idx, const duct_peer_t *peer);
 static duct_exec_rc_t s_preparse_exec_result(void *self);
+static void s_retire_drain(duct_listener_t *l);
 static void s_io_abandon_listener_register(duct_msg_listener_register *m);
 static inline void s_msg_push(unsigned io_id, duct_msg_t *msg);
 
@@ -639,7 +648,7 @@ static void s_attach_device(const duct_wfq_route_t *route,
                             const duct_session_handle_t *tok,
                             duct_conn_id_t conn_id,
                             const duct_device_ops_t *ops,
-                            [[maybe_unused]] const duct_proto_t *proto)
+                            const duct_proto_t *proto)
 {
     auto stok = *tok;
     auto target = duct_session_by_handle(stok);
@@ -652,13 +661,23 @@ static void s_attach_device(const duct_wfq_route_t *route,
         ops->release(ops->ctx);
         return;
     }
+    const duct_proto_t *hold_proto = proto ? proto : target->proto;
+    if (hold_proto && !duct_proto_hold_classify(hold_proto)) {
+        ops->release(ops->ctx);
+        return;
+    }
     auto conn = s_inter_conn_create(route, target);
-    duct_do_if(!conn, ops->release(ops->ctx); return);
+    if (!conn) {
+        duct_proto_release(hold_proto);
+        ops->release(ops->ctx);
+        return;
+    }
     auto leg = duct_conn_device_leg(conn);
     leg->ops = *ops;
     leg->prev = leg->next = nullptr;
     leg->n_held = 0u;
     duct_conn_ctx(conn)->link = &leg->ops;
+    duct_atomic_store(&duct_conn_ctx(conn)->proto, hold_proto, release);
     if (!duct_events_watch_device(s_io_this->trunk.events, ops->wait_handle,
                                   (void *)(uintptr_t)s_conn_tag_word(conn))) {
         duct_conn_discard(conn);
@@ -1060,8 +1079,8 @@ s_dgram_shared_route_group(duct_listener_t *listener, const duct_peer_t *peer,
 /** @brief Light-attach done: route the first datagram and alias the peer in
  *  dgram_peers.
  *
- *  Shared by @c s_dgram_shared_admit_join and @c s_dgram_shared_admit_open
- *  once each has posted its own way.
+ *  Shared by @c s_dgram_shared_admit_join and the new-session datagram admit
+ *  path once each has posted its own way.
  */
 static void
 s_dgram_shared_admit_tail(duct_listener_t *listener, const duct_peer_t *peer,
@@ -1082,23 +1101,6 @@ s_dgram_shared_admit_join(const duct_wfq_route_t *route, duct_listener_t *listen
     if (!conn)
         return;
     if (!duct_sessions_post_conn_join(conn, tok, conn_id, peer, (duct_seal_prefix_t){})) {
-        duct_io_conn_close(conn, close_internal_error);
-        return;
-    }
-    s_dgram_shared_admit_tail(listener, peer, local, data, conn);
-}
-
-/** @brief resolve_new tail for fl_proto_dgram_shared. */
-static void
-s_dgram_shared_admit_open(const duct_wfq_route_t *route, duct_listener_t *listener,
-                          const duct_peer_t *peer, const duct_peer_t *local,
-                          const duct_view_u8 *data, const duct_proto_t *proto,
-                          uint32_t worker_id, void *user_ctx)
-{
-    auto conn = s_dgram_shared_conn_new(route, listener, peer, local, proto, worker_id);
-    if (!conn)
-        return;
-    if (!duct_sessions_post_session_open(conn, proto, user_ctx, (duct_seal_prefix_t){}, false)) {
         duct_io_conn_close(conn, close_internal_error);
         return;
     }
@@ -1164,20 +1166,23 @@ static void s_open_packet_fd(duct_io_t *t, duct_sock_t fd, duct_proto_t *proto, 
  *  @p out_lead takes the lead of a @c resolve_new or @c resolve_join alone, so
  *  a fallback match after this call inherits none.
  */
-static duct_resolve_disposition_t
-s_preparse_call(const duct_proto_cfg_t *cfg, const duct_peer_t *peer, duct_view_u8 data,
-                duct_handle_t *out_tok, duct_conn_id_t *out_conn_id, void **out_user_ctx,
-                size_t *out_lead)
+static duct_preparse_answer_t
+s_preparse_call(const duct_protos_box_t *box, const duct_proto_cfg_t *cfg,
+                const duct_peer_t *peer, duct_view_u8 data, const duct_proto_t **out_target)
 {
-    size_t lead = 0u;
-    auto disp = cfg->preparse(cfg->preparse_ctx, peer, data,
-                              out_tok, out_conn_id, out_user_ctx, &lead);
-    if (disp != resolve_join && disp != resolve_new)
-        return disp;
-    if (lead > data.size || (disp == resolve_join && *out_conn_id >= duct_session_max_legs))
-        return resolve_reject;
-    *out_lead = lead;
-    return disp;
+    auto ans = cfg->preparse(cfg->preparse_ctx, peer, data);
+    if (ans.disp != resolve_join && ans.disp != resolve_new && ans.disp != resolve_retry)
+        return ans;
+    if ((ans.disp == resolve_join || ans.disp == resolve_new)
+        && (ans.lead > data.size || (ans.disp == resolve_join && ans.conn_id >= duct_session_max_legs)))
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
+    if (ans.route_key != 0u) {
+        auto target = duct_protos_box_route_find(box, ans.route_key);
+        if (!target)
+            return (duct_preparse_answer_t){ .disp = resolve_reject };
+        *out_target = target;
+    }
+    return ans;
 }
 
 /** @brief Classification bytes of @p m as a buffer.
@@ -1188,72 +1193,93 @@ static duct_view_u8 s_preparse_payload(duct_msg_pre_parse *m)
     return m->payload_len ? (duct_view_u8){ .data = m->payload, .size = m->payload_len } : (duct_view_u8){};
 }
 
-/** @brief Worker-side classification for one async pre-parse round trip.
- *
- *  Reposts @p self back to its listener's I/O thread on every outcome,
- *  including a reject or no-match, so the I/O side can clear the pending
- *  marker it set on that peer before posting this job.
- *
- *  @c listener stays valid here: a reference taken on it before this job
- *  was posted keeps it alive for the round trip's whole duration.
- */
+static const duct_proto_t *
+s_resolve_target_take(const duct_proto_t *caller_held, const duct_proto_t *target,
+                      duct_resolve_disposition_t disp)
+{
+    if (target != caller_held) {
+        duct_proto_release(caller_held);
+        if (!target || !duct_proto_hold_classify(target))
+            return nullptr;
+    }
+    auto st = duct_proto_state_of(target);
+    if (st >= proto_closing || (disp == resolve_new && st != proto_on)) {
+        duct_proto_release(target);
+        return nullptr;
+    }
+    return target;
+}
+
 static duct_exec_rc_t s_preparse_exec(void *self)
 {
     auto msg = (duct_msg_pre_parse *)self;
     auto listener = msg->listener;
+    auto box = msg->box;
 
-    const duct_proto_t *matched = nullptr;
-    duct_resolve_disposition_t disp = resolve_not_me;
-    duct_handle_t out_tok = {};
-    duct_conn_id_t out_conn_id = duct_conn_id_primary;
-    void *out_user_ctx = nullptr;
-    size_t lead = 0u;
+    const duct_proto_t *matched = nullptr, *fallback = nullptr;
+    duct_preparse_answer_t ans = { .disp = resolve_not_me, .conn_id = duct_conn_id_primary };
+    auto payload = s_preparse_payload(msg);
 
-    for (unsigned i = 0u; i < listener->n_protos; ++i) {
-        auto proto = listener->protos[i];
-        auto cfg = &proto->cfg;
-        if (!cfg->preparse || cfg->preparse_mode != resolve_async)
+    for (unsigned i = 0u; i < box->n; ++i) {
+        auto proto = box->protos[i];
+        if (!duct_proto_hold_classify(proto))
             continue;
-        disp = s_preparse_call(cfg, &msg->peer, s_preparse_payload(msg),
-                               &out_tok, &out_conn_id, &out_user_ctx, &lead);
-        if (disp == resolve_hold)
-            disp = resolve_not_me;
-        if (disp != resolve_not_me) {
-            matched = proto;
+        auto cfg = &proto->cfg;
+        if (!cfg->preparse) {
+            if (!fallback && !cfg->route_key && duct_proto_state_of(proto) == proto_on)
+                fallback = proto;
+            else
+                duct_proto_release(proto);
+            continue;
+        }
+        if (cfg->preparse_mode != resolve_async) {
+            duct_proto_release(proto);
+            continue;
+        }
+        const duct_proto_t *target = proto;
+        ans = s_preparse_call(box, cfg, &msg->peer, payload, &target);
+        if (ans.disp == resolve_hold)
+            ans.disp = resolve_not_me;
+        if (ans.disp == resolve_not_me) {
+            duct_proto_release(proto);
+            continue;
+        }
+        if (ans.disp == resolve_reject) {
+            duct_proto_release(proto);
+            matched = nullptr;
             break;
         }
-    }
-
-    /* No async match: fall back to the first preparse==NULL proto (always new). */
-    if (disp == resolve_not_me) {
-        for (unsigned i = 0u; i < listener->n_protos; ++i) {
-            auto proto = listener->protos[i];
-            if (!proto->cfg.preparse) {
-                matched = proto;
-                disp = resolve_new;
-                out_user_ctx = proto->cfg.user_ctx;
-                break;
-            }
+        matched = s_resolve_target_take(proto, target, ans.disp);
+        if (!matched) {
+            ans.disp = resolve_reject;
+            break;
         }
+        break;
     }
 
-    msg->decision = disp;
-    msg->lead = (uint16_t)lead;
+    if (ans.disp == resolve_not_me && fallback) {
+        matched = fallback;
+        fallback = nullptr;
+        ans = (duct_preparse_answer_t){
+            .disp = resolve_new,
+            .conn_id = duct_conn_id_primary,
+            .user_ctx = matched->cfg.user_ctx,
+        };
+    }
+    if (fallback)
+        duct_proto_release(fallback);
+
+    msg->decision = ans.disp;
+    msg->lead = ans.lead;
     msg->proto = matched;
-    msg->join_tok = out_tok;
-    msg->join_conn_id = out_conn_id;
-    msg->user_ctx = out_user_ctx;
+    msg->join_tok = ans.tok;
+    msg->join_conn_id = ans.conn_id;
+    msg->user_ctx = ans.user_ctx;
     msg->msg.exec_fn = s_preparse_exec_result;
     s_msg_post(listener->io_id, msg);
     return exec_done;
 }
 
-/** @brief One async pre-parse job, posted to @p listener's home worker.
- *  Takes a reference on @p listener for the round trip's whole duration:
- *  neither the probe fd nor the datagram listener socket keeps it
- *  referenced while the job travels from I/O to worker and back. @p peek is
- *  copied behind the message and the caller keeps its own bytes.
- */
 static bool s_preparse_post(duct_listener_t *listener, duct_sock_t fd,
                                        const duct_peer_t *peer, const duct_peer_t *local,
                                        duct_view_u8 peek, bool fd_registered)
@@ -1262,6 +1288,7 @@ static bool s_preparse_post(duct_listener_t *listener, duct_sock_t fd,
     if (!msg)
         return false;
     msg->listener = listener;
+    msg->box = listener->box;
     msg->fd = fd;
     msg->peer = peer ? *peer : (duct_peer_t){};
     msg->local = local ? *local : (duct_peer_t){};
@@ -1274,6 +1301,7 @@ static bool s_preparse_post(duct_listener_t *listener, duct_sock_t fd,
         duct_msg_done(msg);
         return false;
     }
+    ++listener->box->inflight;
     ++listener->pre_conn_refs;
     /* Datagram only: marks this peer pending so a retransmit arriving
      * during this round trip is not classified again as a brand-new peer.
@@ -1310,23 +1338,21 @@ static void s_close_fd(duct_sock_t fd, bool abort)
 /** @brief Shared sync-preparse resolution result.
  *
  *  Either a match, or still @c resolve_not_me pending the has-async and
- *  fallback tail, @c s_resolve_tail. @c want_async is set only by that tail,
+ *  fallback tail, @c s_resolve_finish. @c want_async is set only by that tail,
  *  when no sync proto matched and at least one async-preparse proto is
  *  registered; the caller performs the handoff, this struct only reports it.
  */
 typedef struct {
-    duct_resolve_disposition_t disp;
     const duct_proto_t        *proto;
+    const duct_proto_t        *fallback;
     duct_handle_t              tok;
-    duct_conn_id_t             conn_id;
     void                      *user_ctx;
     size_t                     lead;
+    duct_conn_id_t             conn_id;
+    duct_resolve_disposition_t disp;
     bool                       want_async;
 } resolve_result_t;
 
-/** @brief Resolve a join lead the engine built, ahead of every preparse.
- *  Only a first read of at least @c duct_join_lead_size bytes is asked; a
- *  lead this listener's protocols do not take leaves the read to them. */
 static resolve_result_t
 s_resolve_lead(const duct_listener_t *listener, size_t n, const uint8_t peek[static n])
 {
@@ -1334,86 +1360,98 @@ s_resolve_lead(const duct_listener_t *listener, size_t n, const uint8_t peek[sta
     duct_session_handle_t tok;
     duct_conn_id_t cid;
     const duct_proto_t *proto;
+    auto box = listener->box;
     bool joins = n >= duct_join_lead_size
-              && duct_join_match(peek, listener->protos, listener->n_protos,
-                                 &tok, &cid, &proto);
-    if (joins)
+              && duct_join_match(peek, box->protos, box->n, &tok, &cid, &proto);
+    if (joins && duct_proto_hold_classify(proto))
         r = (resolve_result_t){ .disp = resolve_join, .proto = proto, .tok = tok.word,
                                   .conn_id = cid, .lead = duct_join_lead_size };
     return r;
 }
 
-/** @brief Resolve a datagram whose wire leads it with a join lead, ahead of
- *  every preparse.
- *  Each protocol of @p listener on a wire that raises @c fl_wire_join_lead is
- *  asked in turn, and the first naming a session takes the datagram as a join
- *  on the primary conn id. */
 static resolve_result_t
 s_resolve_dgram_lead(const duct_listener_t *listener, const duct_view_u8 *data)
 {
-    for (unsigned i = 0u; i < listener->n_protos; ++i) {
-        auto proto = listener->protos[i];
-        auto wire = proto->cfg.wire;
-        if (!wire || !duct_has(wire->flags, fl_wire_join_lead))
-            continue;
-        auto tok = duct_join_dgram_match(data->size, data->data, proto);
-        if (tok.word != handle_null)
-            return (resolve_result_t){ .disp = resolve_join, .proto = proto,
-                                         .tok = tok.word, .conn_id = duct_conn_id_primary };
-    }
+    auto box = listener->box;
+    const duct_proto_t *proto = nullptr;
+    auto tok = duct_join_dgram_match(data->size, data->data, box->protos, box->n, &proto);
+    if (tok.word != handle_null && duct_proto_hold_classify(proto))
+        return (resolve_result_t){ .disp = resolve_join, .proto = proto,
+                                     .tok = tok.word, .conn_id = duct_conn_id_primary };
     return (resolve_result_t){ .disp = resolve_not_me };
 }
 
-/** @brief Sync-preparse loop only, shared verbatim by the accept and
- *  datagram classification paths. Kept separate from the has-async
- *  check and preparse==NULL fallback that follow it: those two ignore
- *  the read entirely and, run together, resolve a listener with a fallback
- *  proto on the very first, still-empty read, before probe-wait arms.
- */
 static resolve_result_t
 s_resolve_sync(duct_listener_t *listener, const duct_peer_t *peer, const duct_view_u8 *data)
 {
+    auto box = listener->box;
     resolve_result_t r = { .disp = resolve_not_me, .conn_id = duct_conn_id_primary };
-    for (unsigned i = 0u; i < listener->n_protos; ++i) {
-        auto proto = listener->protos[i];
-        auto cfg = &proto->cfg;
-        if (!cfg->preparse || cfg->preparse_mode != resolve_sync)
+    for (unsigned i = 0u; i < box->n; ++i) {
+        auto proto = box->protos[i];
+        if (!duct_proto_hold_classify(proto))
             continue;
-        r.disp = s_preparse_call(cfg, peer, *data, &r.tok, &r.conn_id, &r.user_ctx, &r.lead);
-        if (r.disp != resolve_not_me) {
-            r.proto = proto;
+        auto cfg = &proto->cfg;
+        if (!cfg->preparse) {
+            if (!r.fallback && !cfg->route_key && duct_proto_state_of(proto) == proto_on)
+                r.fallback = proto;
+            else
+                duct_proto_release(proto);
+            continue;
+        }
+        if (cfg->preparse_mode != resolve_sync) {
+            if (cfg->preparse_mode == resolve_async)
+                r.want_async = true;
+            duct_proto_release(proto);
+            continue;
+        }
+        const duct_proto_t *target = proto;
+        auto ans = s_preparse_call(box, cfg, peer, *data, &target);
+        if (ans.disp == resolve_not_me) {
+            duct_proto_release(proto);
+            continue;
+        }
+        if (ans.disp == resolve_reject) {
+            duct_proto_release(proto);
+            duct_proto_release(r.fallback);
+            r.fallback = nullptr;
+            r.disp = resolve_reject;
+            r.proto = nullptr;
             break;
         }
+        if (ans.disp != resolve_hold) {
+            target = s_resolve_target_take(proto, target, ans.disp);
+            if (!target) {
+                duct_proto_release(r.fallback);
+                r.fallback = nullptr;
+                r.disp = resolve_reject;
+                r.proto = nullptr;
+                break;
+            }
+        }
+        duct_proto_release(r.fallback);
+        r.fallback = nullptr;
+        r.disp = ans.disp;
+        r.proto = target;
+        r.tok = ans.tok;
+        r.conn_id = ans.conn_id;
+        r.user_ctx = ans.user_ctx;
+        r.lead = ans.lead;
+        break;
     }
     return r;
 }
 
-/** @brief Second stage: has-async check, then preparse==NULL fallback —
- *  a no-op passthrough unless @p r is still @c resolve_not_me.
- *
- *  Has-async wins outright where both apply, so @c want_async and a
- *  fallback match are mutually exclusive on return.
- */
-static resolve_result_t
-s_resolve_tail(duct_listener_t *listener, resolve_result_t r)
+static inline resolve_result_t s_resolve_finish(resolve_result_t r)
 {
-    if (r.disp != resolve_not_me)
-        return r;
-    for (unsigned i = 0u; i < listener->n_protos; ++i) {
-        auto cfg = &listener->protos[i]->cfg;
-        if (cfg->preparse && cfg->preparse_mode == resolve_async) {
-            r.want_async = true;
-            return r;
-        }
-    }
-    for (unsigned i = 0u; i < listener->n_protos; ++i) {
-        auto proto = listener->protos[i];
-        if (!proto->cfg.preparse) {
-            r.proto = proto;
+    if (r.fallback) {
+        if (r.disp == resolve_not_me && !r.want_async) {
             r.disp = resolve_new;
-            r.user_ctx = proto->cfg.user_ctx;
-            break;
+            r.proto = r.fallback;
+            r.user_ctx = r.fallback->cfg.user_ctx;
+        } else {
+            duct_proto_release(r.fallback);
         }
+        r.fallback = nullptr;
     }
     return r;
 }
@@ -1507,7 +1545,8 @@ static bool s_classify_stream(const duct_wfq_route_t *route, duct_listener_t *li
     auto r = s_resolve_lead(listener, n, (const uint8_t *)peek.data);
     if (r.disp == resolve_not_me)
         r = s_resolve_sync(listener, peer, &peek);
-    if (r.disp == resolve_hold) {
+    switch (r.disp) {
+    case resolve_hold:
         /* A wait is granted only while more bytes can still arrive and the probe
          * read span still has room for them: the span's last byte ends the hold,
          * and so does a peer whose FIN sent its last. A deadline cuts the rest.
@@ -1522,60 +1561,74 @@ static bool s_classify_stream(const duct_wfq_route_t *route, duct_listener_t *li
         bool room = more && n < duct_listener_peek_span(listener->peek_cap);
         if (room && probe && probe->timeout != timer_handle_null) {
             s_preparse_reply_write(r.proto, fd, listener->xport_type, peer);
+            duct_proto_release(r.proto);
             return false;
         }
         if (room && allow_wait && listener->probe_wait_ms
             && s_probe_wait_begin(listener, fd, peer, peek)) {
             s_preparse_reply_write(r.proto, fd, listener->xport_type, peer);
+            duct_proto_release(r.proto);
             return true;
         }
+        duct_proto_release(r.proto);
         /* @p more rides the deadline's own fire: its cut closes abortively,
          * the peer reading a reset as a reference idle bound leaves one. A
          * peer whose FIN ended the hold closes gently, its side already gone. */
         s_close_fd(fd, more);
         return true;
-    }
-
-    if (r.disp == resolve_reject || r.disp == resolve_retry) {
-        if (r.disp == resolve_retry) {
-            /* A stranger's stream is answered on its own connection, as a datagram
-             * one is off the listener: the reply the protocol's preparse_reply builds
-             * goes out ahead of the close, costing no conn and no session. */
-            s_preparse_reply_write(r.proto, fd, listener->xport_type, peer);
+    case resolve_retry:
+        /* A stranger's stream is answered on its own connection, as a datagram
+         * one is off the listener: the reply the protocol's preparse_reply builds
+         * goes out ahead of the close, costing no conn and no session. */
+        s_preparse_reply_write(r.proto, fd, listener->xport_type, peer);
+        [[fallthrough]];
+    case resolve_reject:
+        duct_proto_release(r.proto);
+        s_close_fd(fd, false);
+        return true;
+    case resolve_not_me:
+        /* On empty reads, waits once for initial peer bytes when @p allow_wait is
+         *  set before falling back to async/fallback/reject. */
+        if (n == 0u && allow_wait && listener->probe_wait_ms
+            && s_probe_wait_begin(listener, fd, peer, peek)) {
+            duct_proto_release(r.fallback);
+            return true;
         }
-        s_close_fd(fd, false);
-        return true;
+        break;
+    case resolve_new:
+    case resolve_join:
+        break;
+    case resolve_count:
+        duct_unreachable();
     }
 
-    /* On empty reads, waits once for initial peer bytes when @p allow_wait is
-     *  set before falling back to async/fallback/reject. */
-    if (r.disp == resolve_not_me && n == 0u && allow_wait && listener->probe_wait_ms
-        && s_probe_wait_begin(listener, fd, peer, peek))
-        return true;
-
-    r = s_resolve_tail(listener, r);
-
-    /* No sync match, an async proto exists: hand the fd + peek to the
-     * listener's home worker for classification. A probe-wait retry
-     * drops its io_tag_pre_conn watch outright first, since the caller
-     * frees that pre_conn the instant this function returns. */
-    if (r.disp == resolve_not_me && r.want_async) {
-        if (!allow_wait)
-            duct_events_unwatch(s_io_this->trunk.events, fd, nullptr);
-        if (!s_preparse_post(listener, fd, peer, nullptr, peek, false))
-            s_close_fd(fd, false);
-        return true;
-    }
-
-    if (r.disp == resolve_not_me || !r.proto) {
-        s_close_fd(fd, false);
-        return true;
-    }
-
+    r = s_resolve_finish(r);
     duct_view_u8 peek_buf = n > r.lead
         ? (duct_view_u8){ .data = (uint8_t *)peek.data + r.lead, .size = n - r.lead }
         : (duct_view_u8){};
-    if (r.disp == resolve_join) {
+    switch (r.disp) {
+    case resolve_not_me:
+        /* No sync match, an async proto exists: hand the fd + peek to the
+         * listener's home worker for classification. A probe-wait retry
+         * drops its io_tag_pre_conn watch outright first, since the caller
+         * frees that pre_conn the instant this function returns. */
+        if (r.want_async) {
+            if (!allow_wait)
+                duct_events_unwatch(s_io_this->trunk.events, fd, nullptr);
+            if (!s_preparse_post(listener, fd, peer, nullptr, peek, false))
+                s_close_fd(fd, false);
+            return true;
+        }
+        [[fallthrough]];
+    default:
+        duct_proto_release(r.proto);
+        s_close_fd(fd, false);
+        return true;
+    case resolve_join:
+        if (!r.proto) {
+            s_close_fd(fd, false);
+            return true;
+        }
         auto tok = (duct_session_handle_t){ .word = r.tok };
         auto target = duct_session_by_handle(tok);
         /* Occupancy is authoritative on the worker, which refuses an occupied
@@ -1583,45 +1636,52 @@ static bool s_classify_stream(const duct_wfq_route_t *route, duct_listener_t *li
          * spending a socket, a conn slot and a reactor registration on its
          * way to that refusal. */
         if (!target || duct_session_conn_at(target, r.conn_id).word) {
+            duct_proto_release(r.proto);
             s_close_fd(fd, false);
             return true;
         }
-        if (r.proto) {
-            /* resolve_new's shape: the joined leg's reply leaves ahead of its first byte. */
-            s_preparse_reply_write(r.proto, fd, listener->xport_type, peer);
-        }
+        /* resolve_new's shape: the joined leg's reply leaves ahead of its first byte. */
+        s_preparse_reply_write(r.proto, fd, listener->xport_type, peer);
         /* Occupancy is authoritative on the worker; the I/O thread only
          * routes, so a stale conn_id here creates and tears down a conn.
          * A probe-wait retry arrives with its fd already watched, which
          * !allow_wait hands over as the promotion. */
-        auto conn = s_conn_prepare(listener, peer, peek_buf, r.proto, listener->xport_type, fd,
-                                   !allow_wait,
-                                   (uint32_t)target->worker_id,
-                                   nullptr);
-        if (!conn)
+        auto join_conn = s_conn_prepare(listener, peer, peek_buf, r.proto, listener->xport_type, fd,
+                                        !allow_wait, (uint32_t)target->worker_id, nullptr);
+        if (!join_conn) {
+            duct_proto_release(r.proto);
             return true;
+        }
         /* Join ctrl runs before any frame reaches the WFQ lane. */
-        if (!duct_sessions_post_conn_join(conn, tok, r.conn_id, peer, (duct_seal_prefix_t){}))
-            duct_io_conn_close(conn, close_internal_error);
+        if (!duct_sessions_post_conn_join(join_conn, tok, r.conn_id, peer, (duct_seal_prefix_t){}))
+            duct_io_conn_close(join_conn, close_internal_error);
         else if (peek_buf.size)
-            duct_frame_rx_post(route, &s_io_this->frame_rx, conn);
+            duct_frame_rx_post(route, &s_io_this->frame_rx, join_conn);
+        duct_proto_release(r.proto);
+        return true;
+    case resolve_new:
+        if (!r.proto) {
+            s_close_fd(fd, false);
+            return true;
+        }
+        /* resolve_new — resolve_join's shape without a session to join. The reply
+         * leaves ahead of the conn's first egress, so the peer reads it exactly
+         * where a retry's answer stands: before any session byte. */
+        s_preparse_reply_write(r.proto, fd, listener->xport_type, peer);
+        auto new_conn = s_conn_prepare(listener, peer, peek_buf, r.proto, listener->xport_type, fd,
+                                       !allow_wait, conn_worker_none, nullptr);
+        if (!new_conn) {
+            duct_proto_release(r.proto);
+            return true;
+        }
+        /* session_open runs before any frame. */
+        if (!duct_sessions_post_session_open(new_conn, r.proto, r.user_ctx, (duct_seal_prefix_t){}, false)) {
+            duct_proto_release(r.proto);
+            duct_io_conn_close(new_conn, close_internal_error);
+        } else if (peek_buf.size)
+            duct_frame_rx_post(route, &s_io_this->frame_rx, new_conn);
         return true;
     }
-
-    /* resolve_new — resolve_join's shape without a session to join. The reply
-     * leaves ahead of the conn's first egress, so the peer reads it exactly
-     * where a retry's answer stands: before any session byte. */
-    s_preparse_reply_write(r.proto, fd, listener->xport_type, peer);
-    auto conn = s_conn_prepare(listener, peer, peek_buf, r.proto, listener->xport_type, fd,
-                               !allow_wait, conn_worker_none, nullptr);
-    if (!conn)
-        return true;
-    /* session_open runs before any frame. */
-    if (!duct_sessions_post_session_open(conn, r.proto, r.user_ctx, (duct_seal_prefix_t){}, false))
-        duct_io_conn_close(conn, close_internal_error);
-    else if (peek_buf.size)
-        duct_frame_rx_post(route, &s_io_this->frame_rx, conn);
-    return true;
 }
 
 /** @brief End the pause of the path listener @p arg: clear its pace and put its read interest back. */
@@ -1672,15 +1732,27 @@ void duct_io_on_accept(duct_listener_t *listener, duct_sock_t fd, const duct_pee
 
     /* Fast path: single proto, no pre-parse, no probe wait. A declared probe
      * wait takes the first bytes, where a join lead travels. */
-    if (listener->n_protos == 1u && !listener->protos[0]->cfg.preparse
+    auto box = listener->box;
+    if (box->n == 1u && !box->protos[0]->cfg.preparse && !box->protos[0]->cfg.route_key
         && !listener->probe_wait_ms) {
+        auto p0 = box->protos[0];
+        if (!duct_proto_hold_root(p0)) {
+            duct_sock_close(fd);
+            return;
+        }
         auto conn = s_conn_prepare(listener, peer, (duct_view_u8){},
-                                   listener->protos[0], listener->xport_type, fd, false,
+                                   p0, listener->xport_type, fd, false,
                                    conn_worker_none, nullptr);
-        if (conn && !duct_sessions_post_session_open(conn, listener->protos[0],
-                                                     listener->protos[0]->cfg.user_ctx,
-                                                     (duct_seal_prefix_t){}, false))
+        if (!conn) {
+            duct_proto_release(p0);
+            return;
+        }
+        if (!duct_sessions_post_session_open(conn, p0,
+                                             p0->cfg.user_ctx,
+                                             (duct_seal_prefix_t){}, false)) {
+            duct_proto_release(p0);
             duct_io_conn_close(conn, close_internal_error);
+        }
         return;
     }
 
@@ -1880,10 +1952,11 @@ static void s_classify_dgram(const duct_wfq_route_t *route, duct_listener_t *lis
                              const duct_peer_t *peer, const duct_peer_t *local,
                              const duct_view_u8 *data)
 {
+    unsigned peer_idx = s_dgram_peer_idx(peer);
     duct_conn_t *existing = nullptr;
     bool is_candidate = false;
     uint64_t cand_seq = 0u;
-    if (s_dgram_peer_find(listener, peer, &existing, &is_candidate, &cand_seq)) {
+    if (s_dgram_peer_find_at(listener, peer_idx, peer, &existing, &is_candidate, &cand_seq)) {
         /* Dispatches datagrams from known peer addresses without re-evaluating
          * new connection classification. */
         if (existing && existing->xport_type == x_udp_shared) {
@@ -1914,26 +1987,34 @@ static void s_classify_dgram(const duct_wfq_route_t *route, duct_listener_t *lis
         r = s_resolve_sync(listener, peer, data);
     if (r.disp == resolve_hold)
         r.disp = resolve_not_me;
-    r = s_resolve_tail(listener, r);
+    r = s_resolve_finish(r);
 
-    if (r.disp == resolve_not_me && r.want_async) {
-        duct_discard s_preparse_post(listener, duct_sock_bad, peer, local, *data, false);
+    switch (r.disp) {
+    case resolve_not_me:
+        if (r.want_async) {
+            duct_discard s_preparse_post(listener, duct_sock_bad, peer, local, *data, false);
+            return;
+        }
+        [[fallthrough]];
+    case resolve_reject:
+        duct_proto_release(r.proto);
         return;
-    }
-
-    if (r.disp == resolve_retry) {
+    case resolve_retry:
         s_preparse_retry_reply(listener, r.proto, peer, local);
+        duct_proto_release(r.proto);
         return;
-    }
-
-    if (r.disp == resolve_not_me || r.disp == resolve_reject || !r.proto)
-        return;
-
-    if (r.disp == resolve_join) {
+    case resolve_hold:
+    case resolve_count:
+        duct_unreachable();
+    case resolve_join:
+        if (!r.proto)
+            return;
         auto tok = (duct_session_handle_t){ .word = r.tok };
         auto target = duct_session_by_handle(tok);
-        if (!target)
+        if (!target) {
+            duct_proto_release(r.proto);
             return;
+        }
         if (duct_has(duct_proto_cfg_of(r.proto)->flags, fl_proto_dgram_shared)) {
             /* Occupied slot: this leg's client roamed, its address changing
              * under preparse's own CID map. Registers the new peer as a
@@ -1942,13 +2023,14 @@ static void s_classify_dgram(const duct_wfq_route_t *route, duct_listener_t *lis
             auto slot = duct_session_conn_at(target, r.conn_id);
             if (slot.word) {
                 auto conn = duct_conn_by_handle(slot);
-                if (!conn || conn->xport_type != x_udp_shared)
-                    return;
-                s_dgram_shared_roam_route(listener, peer, local, data, conn);
+                if (conn && conn->xport_type == x_udp_shared)
+                    s_dgram_shared_roam_route(listener, peer, local, data, conn);
+                duct_proto_release(r.proto);
                 return;
             }
             s_dgram_shared_admit_join(route, listener, peer, local, data, r.proto,
                                       (uint32_t)target->worker_id, tok, r.conn_id);
+            duct_proto_release(r.proto);
             return;
         }
         auto held = duct_session_conn_at(target, r.conn_id);
@@ -1963,54 +2045,76 @@ static void s_classify_dgram(const duct_wfq_route_t *route, duct_listener_t *lis
             /* Cross-thread SO_REUSEPORT datagrams targeting legs assigned to
              * other I/O threads are dropped. */
             if (!roamed || roamed->xport_type != x_udp_peer
-                || roamed->io_id != s_io_this->route.thread_id)
+                || roamed->io_id != s_io_this->route.thread_id) {
+                duct_proto_release(r.proto);
                 return;
+            }
             /* Append, candidate, ack total, flag, post: the worker learns of
              * this frame only from that post and reads roam_at only under the
              * flag, so it never sees either half-set. A refused append leaves
              * the leg the candidate it already had. */
-            if (!s_dgram_rx_append_checked(roamed, data))
+            if (!s_dgram_rx_append_checked(roamed, data)) {
+                duct_proto_release(r.proto);
                 return;
+            }
             auto rx = duct_conn_rx_olb(roamed);
             s_dgram_peer_candidate_clear(roamed);
-            s_dgram_peer_add_at(listener, peer, roamed, true, 0u);
+            s_dgram_peer_add_idx(listener, peer_idx, peer, roamed, true, 0u);
             duct_atomic_store(&rx->roam_at,
                       duct_olb_rx_total_at(rx, duct_atomic_load(&rx->h.stage, relaxed)),
                       release);
             duct_conn_state_set(roamed, fl_conn_roaming);
             duct_frame_rx_post(route, &s_io_this->frame_rx, roamed);
+            duct_proto_release(r.proto);
             return;
         }
-        auto conn = s_conn_prepare(listener, peer, *data, r.proto, x_udp_peer,
-                                      duct_sock_bad, false,
-                                      (uint32_t)target->worker_id,
-                                      nullptr);
-        if (!conn)
-            return;
-        if (!duct_sessions_post_conn_join(conn, tok, r.conn_id, peer, (duct_seal_prefix_t){})) {
-            duct_io_conn_close(conn, close_internal_error);
+        auto jconn = s_conn_prepare(listener, peer, *data, r.proto, x_udp_peer,
+                                    duct_sock_bad, false, (uint32_t)target->worker_id, nullptr);
+        if (!jconn) {
+            duct_proto_release(r.proto);
             return;
         }
-        duct_frame_rx_post(route, &s_io_this->frame_rx, conn);
-        s_dgram_peer_add(listener, peer, conn);
+        if (!duct_sessions_post_conn_join(jconn, tok, r.conn_id, peer, (duct_seal_prefix_t){})) {
+            duct_io_conn_close(jconn, close_internal_error);
+            duct_proto_release(r.proto);
+            return;
+        }
+        duct_frame_rx_post(route, &s_io_this->frame_rx, jconn);
+        s_dgram_peer_add_idx(listener, peer_idx, peer, jconn, false, 0u);
+        duct_proto_release(r.proto);
+        return;
+    case resolve_new:
+        if (!r.proto)
+            return;
+        if (duct_has(duct_proto_cfg_of(r.proto)->flags, fl_proto_dgram_shared)) {
+            auto sconn = s_dgram_shared_conn_new(route, listener, peer, local, r.proto, conn_worker_none);
+            if (!sconn) {
+                duct_proto_release(r.proto);
+                return;
+            }
+            if (!duct_sessions_post_session_open(sconn, r.proto, r.user_ctx, (duct_seal_prefix_t){}, false)) {
+                duct_proto_release(r.proto);
+                duct_io_conn_close(sconn, close_internal_error);
+                return;
+            }
+            s_dgram_shared_admit_tail(listener, peer, local, data, sconn);
+            return;
+        }
+        auto nconn = s_conn_prepare(listener, peer, *data, r.proto, x_udp_peer,
+                                    duct_sock_bad, false, conn_worker_none, nullptr);
+        if (!nconn) {
+            duct_proto_release(r.proto);
+            return;
+        }
+        if (!duct_sessions_post_session_open(nconn, r.proto, r.user_ctx, (duct_seal_prefix_t){}, false)) {
+            duct_proto_release(r.proto);
+            duct_io_conn_close(nconn, close_internal_error);
+            return;
+        }
+        duct_frame_rx_post(route, &s_io_this->frame_rx, nconn);
+        s_dgram_peer_add_idx(listener, peer_idx, peer, nconn, false, 0u);
         return;
     }
-
-    /* resolve_new */
-    if (duct_has(duct_proto_cfg_of(r.proto)->flags, fl_proto_dgram_shared)) {
-        s_dgram_shared_admit_open(route, listener, peer, local, data, r.proto, conn_worker_none, r.user_ctx);
-        return;
-    }
-    auto conn = s_conn_prepare(listener, peer, *data, r.proto, x_udp_peer,
-                               duct_sock_bad, false, conn_worker_none, nullptr);
-    if (!conn)
-        return;
-    if (!duct_sessions_post_session_open(conn, r.proto, r.user_ctx, (duct_seal_prefix_t){}, false)) {
-        duct_io_conn_close(conn, close_internal_error);
-        return;
-    }
-    duct_frame_rx_post(route, &s_io_this->frame_rx, conn);
-    s_dgram_peer_add(listener, peer, conn);
 }
 
 /* Reached from a reactive backend's readiness-driven read loop, or from a
@@ -2099,7 +2203,9 @@ duct_view_u8 duct_io_dgram_rx_scratch(void)
 /** @brief Take @p listener's socket off @p t's readiness set, or put it back. */
 static void s_listener_rx_park(duct_io_t *t, duct_listener_t *listener, bool parked)
 {
-    listener->rx_parked = parked;
+    listener->flags = parked
+        ? duct_or(listener->flags, fl_listener_rx_parked)
+        : duct_and(listener->flags, duct_not(fl_listener_rx_parked));
     duct_events_listener_rx_interest(t->trunk.events, listener, !parked);
 }
 
@@ -2134,7 +2240,7 @@ static duct_exec_rc_t s_msg_exec_rx_resume(void *self)
     duct_discard duct_atomic_exchange(&m->latch, 0u, acq_rel);
     auto t = s_io_this;
     for (auto l = t->listeners; l; l = l->next) {
-        if (!l->rx_parked)
+        if (!duct_has(l->flags, fl_listener_rx_parked))
             continue;
         if (!l->rx_slots)
             duct_io_accept_unpark(l);
@@ -2221,36 +2327,55 @@ void duct_io_accept_resume(void)
  */
 static void s_preparse_end(duct_msg_pre_parse **r)
 {
-    duct_listener_release_pre_conn_ref((*r)->listener);
-    duct_del(*r);
+    auto m = *r;
+    auto l = m->listener;
+    auto b = m->box;
+    --b->inflight;
+    if (b != l->box)
+        s_retire_drain(l);
+    if (m->proto)
+        duct_proto_release(m->proto);
+    duct_listener_release_pre_conn_ref(l);
+    duct_del(m);
 }
 
-/** @brief I/O-side tail of the async pre-parse round trip, run on
- *  whichever I/O thread posted the original job once the worker-side
- *  classifier has filled in its decision and reposted the same object
- *  back.
- *
- *  Clears the pending peer marker to unblock future classifications.
- *  Successful branches re-add the active connection to @c dgram_peers for
- *  subsequent fast-path routing.
- */
 static duct_exec_rc_t s_preparse_exec_result(void *self)
 {
     [[gnu::cleanup(s_preparse_end)]] duct_msg_pre_parse *result = self;
+    auto l = result->listener;
     auto payload = s_preparse_payload(result);
     auto route = &s_io_this->route;
-    bool is_dgram = result->listener && result->listener->xport_type == x_udp;
+    bool is_dgram = l && l->xport_type == x_udp;
+    unsigned peer_idx = is_dgram ? s_dgram_peer_idx(&result->peer) : 0u;
     if (is_dgram)
-        s_dgram_peer_clear_pending(result->listener, &result->peer);
+        s_dgram_peer_clear_pending_at(l, peer_idx, &result->peer);
 
-    if (result->decision == resolve_retry && is_dgram)
-        s_preparse_retry_reply(result->listener, result->proto, &result->peer, &result->local);
+    if (result->box != l->box && result->proto && !duct_protos_box_has(l->box, result->proto))
+        result->decision = resolve_reject;
+    if (result->decision == resolve_new && result->proto
+        && duct_proto_state_of(result->proto) != proto_on)
+        result->decision = resolve_reject;
 
-    if (result->decision == resolve_reject || result->decision == resolve_not_me
-        || result->decision == resolve_retry || !result->proto) {
+    switch (result->decision) {
+    case resolve_retry:
+        if (is_dgram)
+            s_preparse_retry_reply(l, result->proto, &result->peer, &result->local);
+        [[fallthrough]];
+    case resolve_reject:
+    case resolve_not_me:
+    case resolve_hold:
+    case resolve_count:
         if (!is_dgram && result->fd != duct_sock_bad)
             s_close_fd(result->fd, false);
         return exec_done;
+    case resolve_join:
+    case resolve_new:
+        if (!result->proto) {
+            if (!is_dgram && result->fd != duct_sock_bad)
+                s_close_fd(result->fd, false);
+            return exec_done;
+        }
+        break;
     }
 
     duct_session_t *target = nullptr;
@@ -2265,25 +2390,30 @@ static duct_exec_rc_t s_preparse_exec_result(void *self)
         }
     }
 
-    /* Shared-socket protocols classify here exactly as the sync path does: an
-     * occupied slot is a migration, an empty one a new leg. A per-peer
-     * connected socket therefore only ever opens for a proto without the
-     * flag. */
     if (is_dgram && duct_has(duct_proto_cfg_of(result->proto)->flags, fl_proto_dgram_shared)) {
         if (!target) {
-            s_dgram_shared_admit_open(route, result->listener, &result->peer, &result->local,
-                                      &payload, result->proto, conn_worker_none, result->user_ctx);
+            auto conn = s_dgram_shared_conn_new(route, l, &result->peer, &result->local,
+                                                result->proto, conn_worker_none);
+            if (!conn)
+                return exec_done;
+            if (!duct_sessions_post_session_open(conn, result->proto, result->user_ctx,
+                                                 (duct_seal_prefix_t){}, false)) {
+                duct_io_conn_close(conn, close_internal_error);
+                return exec_done;
+            }
+            result->proto = nullptr;
+            s_dgram_shared_admit_tail(l, &result->peer, &result->local, &payload, conn);
             return exec_done;
         }
         auto slot = duct_session_conn_at(target, result->join_conn_id);
         if (slot.word) {
             auto held = duct_conn_by_handle(slot);
             if (held && held->xport_type == x_udp_shared)
-                s_dgram_shared_roam_route(result->listener, &result->peer, &result->local,
+                s_dgram_shared_roam_route(l, &result->peer, &result->local,
                                           &payload, held);
             return exec_done;
         }
-        s_dgram_shared_admit_join(route, result->listener, &result->peer, &result->local,
+        s_dgram_shared_admit_join(route, l, &result->peer, &result->local,
                                   &payload, result->proto, (uint32_t)target->worker_id,
                                   join_tok, result->join_conn_id);
         return exec_done;
@@ -2296,9 +2426,9 @@ static duct_exec_rc_t s_preparse_exec_result(void *self)
              ? (duct_view_u8){ .data = (uint8_t *)seed.data + result->lead,
                              .size = seed.size - result->lead }
              : (duct_view_u8){};
-    auto conn = s_conn_prepare(result->listener,
+    auto conn = s_conn_prepare(l,
                                &result->peer, seed, result->proto,
-                               is_dgram ? x_udp_peer : result->listener->xport_type,
+                               is_dgram ? x_udp_peer : l->xport_type,
                                is_dgram ? duct_sock_bad : result->fd,
                                result->fd_registered,
                                target ? (uint32_t)target->worker_id
@@ -2315,10 +2445,12 @@ static duct_exec_rc_t s_preparse_exec_result(void *self)
         duct_io_conn_close(conn, close_internal_error);
         return exec_done;
     }
+    if (!target)
+        result->proto = nullptr;
     if (seed.data)
         duct_frame_rx_post(route, &s_io_this->frame_rx, conn);
     if (is_dgram)
-        s_dgram_peer_add(result->listener, &result->peer, conn);
+        s_dgram_peer_add_idx(l, peer_idx, &result->peer, conn, false, 0u);
     return exec_done;
 }
 
@@ -2372,9 +2504,14 @@ uint64_t duct_peer_hash(const duct_peer_t *peer)
  *  a pending entry, an async pre-parse in flight with no conn yet: a live
  *  match, never pruned, since a null handle resolves to no conn either way.
  */
+static unsigned s_dgram_peer_idx(const duct_peer_t *peer)
+{
+    return duct_hash_idx(duct_peer_hash(peer), s_dgram_peer_mask);
+}
+
 static bool
-s_dgram_peer_find(duct_listener_t *listener, const duct_peer_t *peer,
-                  duct_conn_t **out_conn, bool *out_candidate, uint64_t *out_cand_seq)
+s_dgram_peer_find_at(duct_listener_t *listener, unsigned idx, const duct_peer_t *peer,
+                     duct_conn_t **out_conn, bool *out_candidate, uint64_t *out_cand_seq)
 {
     *out_conn = nullptr;
     if (out_candidate)
@@ -2384,7 +2521,6 @@ s_dgram_peer_find(duct_listener_t *listener, const duct_peer_t *peer,
     auto buckets = (duct_hash_handle_t **)listener->dgram_peers;
     if (!buckets)
         return false;
-    unsigned idx = duct_hash_idx(duct_peer_hash(peer), s_dgram_peer_mask);
     for (auto h = buckets[idx]; h; h = h->next) {
         auto node = duct_hash_entry(h, dgram_peer_node_t, hh);
         if (!duct_x_same_peer(&node->peer, peer))
@@ -2407,12 +2543,14 @@ s_dgram_peer_find(duct_listener_t *listener, const duct_peer_t *peer,
     return false;
 }
 
-/** @brief Lazily allocates @p listener's bucket array, with no sweep —
- *  just what every insert needs. A pending insert carries no conn to
- *  check, so it never benefits from reclaiming dead entries, and a full
- *  128-bucket walk for it on every fresh peer under an initiation flood
- *  buys nothing. Returns nullptr on allocation failure.
- */
+static bool
+s_dgram_peer_find(duct_listener_t *listener, const duct_peer_t *peer,
+                  duct_conn_t **out_conn, bool *out_candidate, uint64_t *out_cand_seq)
+{
+    return s_dgram_peer_find_at(listener, s_dgram_peer_idx(peer), peer,
+                                out_conn, out_candidate, out_cand_seq);
+}
+
 static duct_hash_handle_t **s_dgram_peer_ensure_buckets(duct_listener_t *listener)
 {
     auto buckets = (duct_hash_handle_t **)listener->dgram_peers;
@@ -2425,42 +2563,29 @@ static duct_hash_handle_t **s_dgram_peer_ensure_buckets(duct_listener_t *listene
     return buckets;
 }
 
-/** @brief Shared prefix for a real-conn dgram_peers insert: the lazy
- *  bucket array plus a sweep of every entry whose conn has since been
- *  reclaimed. A lookup already prunes its own single dead match inline,
- *  so this sweep's remaining job is the entries no lookup has touched
- *  since. A pending entry, with conn.word == 0, is never live by the
- *  conn check and must not be swept as if it were a dead conn. Still a
- *  full-table walk; only the per-datagram lookup needed to stop being
- *  one. Returns nullptr on allocation failure.
- */
-static duct_hash_handle_t **s_dgram_peer_prepare(duct_listener_t *listener)
+static duct_hash_handle_t **
+s_dgram_peer_prepare_bucket(duct_listener_t *listener, unsigned idx)
 {
     auto buckets = s_dgram_peer_ensure_buckets(listener);
     if (!buckets)
         return nullptr;
-    for (unsigned i = 0u; i < s_dgram_peer_buckets; ++i) {
-        auto h = buckets[i];
-        while (h) {
-            auto next = h->next;
-            auto node = duct_hash_entry(h, dgram_peer_node_t, hh);
-            if (node->conn.word && !duct_conn_by_handle(node->conn)) {
-                duct_hash_remove(&node->hh);
-                duct_del(node);
-            }
-            h = next;
+    auto h = buckets[idx];
+    while (h) {
+        auto next = h->next;
+        auto node = duct_hash_entry(h, dgram_peer_node_t, hh);
+        if (node->conn.word && !duct_conn_by_handle(node->conn)) {
+            duct_hash_remove(&node->hh);
+            duct_del(node);
         }
+        h = next;
     }
     return buckets;
 }
 
-/** @brief Record @p conn reachability at @p peer.
- *  @p candidate marks roaming candidate addresses awaiting protocol verification.
- */
-static void s_dgram_peer_add_at(duct_listener_t *listener, const duct_peer_t *peer,
-                                duct_conn_t *conn, bool candidate, uint64_t cand_seq)
+static void s_dgram_peer_add_idx(duct_listener_t *listener, unsigned idx, const duct_peer_t *peer,
+                                 duct_conn_t *conn, bool candidate, uint64_t cand_seq)
 {
-    auto buckets = s_dgram_peer_prepare(listener);
+    auto buckets = s_dgram_peer_prepare_bucket(listener, idx);
     if (!buckets)
         return;
     auto node = duct_new(dgram_peer_node_t);
@@ -2468,13 +2593,18 @@ static void s_dgram_peer_add_at(duct_listener_t *listener, const duct_peer_t *pe
         return;
     *node = (dgram_peer_node_t){ .peer = *peer, .conn = duct_conn_handle_get(conn),
                                    .cand_seq = cand_seq, .candidate = candidate };
-    duct_hash_insert(&buckets[duct_hash_idx(duct_peer_hash(peer), s_dgram_peer_mask)], &node->hh);
+    duct_hash_insert(&buckets[idx], &node->hh);
 }
 
-/** @brief @p conn recorded as freshly spun off for @p peer. */
+static void s_dgram_peer_add_at(duct_listener_t *listener, const duct_peer_t *peer,
+                                duct_conn_t *conn, bool candidate, uint64_t cand_seq)
+{
+    s_dgram_peer_add_idx(listener, s_dgram_peer_idx(peer), peer, conn, candidate, cand_seq);
+}
+
 static void s_dgram_peer_add(duct_listener_t *listener, const duct_peer_t *peer, duct_conn_t *conn)
 {
-    s_dgram_peer_add_at(listener, peer, conn, false, 0u);
+    s_dgram_peer_add_idx(listener, s_dgram_peer_idx(peer), peer, conn, false, 0u);
 }
 
 /** @brief @p conn's candidate node, and in @p out_listener the listener holding
@@ -2652,19 +2782,14 @@ static void s_dgram_peer_add_pending(duct_listener_t *listener, const duct_peer_
     if (!node)
         return;
     *node = (dgram_peer_node_t){ .peer = *peer, .conn = conn_handle_null };
-    duct_hash_insert(&buckets[duct_hash_idx(duct_peer_hash(peer), s_dgram_peer_mask)], &node->hh);
+    duct_hash_insert(&buckets[s_dgram_peer_idx(peer)], &node->hh);
 }
 
-/** @brief Removes @p peer's pending marker if one is still there.
- *  A no-op if none: every caller clears unconditionally regardless of
- *  whether a marker was actually set.
- */
-static void s_dgram_peer_clear_pending(duct_listener_t *listener, const duct_peer_t *peer)
+static void s_dgram_peer_clear_pending_at(duct_listener_t *listener, unsigned idx, const duct_peer_t *peer)
 {
     auto buckets = (duct_hash_handle_t **)listener->dgram_peers;
     if (!buckets)
         return;
-    unsigned idx = duct_hash_idx(duct_peer_hash(peer), s_dgram_peer_mask);
     for (auto h = buckets[idx]; h; h = h->next) {
         auto node = duct_hash_entry(h, dgram_peer_node_t, hh);
         if (!node->conn.word && duct_x_same_peer(&node->peer, peer)) {
@@ -4549,7 +4674,7 @@ void duct_io_post_wire_rebind(const duct_conn_handle_t *conn, const duct_proto_t
     auto c = s_conn_ranged(*conn);
     if (!c)
         return;
-    duct_atomic_store(&c->wire_rebind_next, next, relaxed);
+    duct_atomic_store(&c->wire_rebind_next, next, release);
     duct_io_trunk_req_post(&s_imod.xports[c->io_id].trunk, *conn, fl_req_wire_rebind);
 }
 
@@ -4955,9 +5080,11 @@ bool duct_io_on_dgram_tx_writable(duct_listener_t *listener)
         return true;
     size_t peeked = 0u;
     bool want_armed = !s_dgram_tx_outbox_drain(listener, &peeked);
-    if (want_armed != duct_atomic_load(&listener->dgram_tx_write_armed, relaxed)) {
+    if (want_armed != duct_has(listener->flags, fl_listener_tx_write_armed)) {
         duct_events_dgram_tx_interest(s_io_this->trunk.events, listener, want_armed);
-        duct_atomic_store(&listener->dgram_tx_write_armed, want_armed, relaxed);
+        listener->flags = want_armed
+            ? duct_or(listener->flags, fl_listener_tx_write_armed)
+            : duct_and(listener->flags, duct_not(fl_listener_tx_write_armed));
     }
     return peeked > 0u;
 }
@@ -5235,18 +5362,58 @@ bool duct_io_post_open_packet_fd(unsigned io_id, duct_sock_t fd, duct_proto_t *p
  */
 duct_msg_chain_decl(duct_msg_listener_close,
     duct_sock_t                  fd;
+    uint64_t                     gen;
     duct_listener_sync_t        *sync;
 );
+
+duct_msg_chain_decl(duct_msg_listener_protos,
+    duct_sock_t                  fd;
+    uint64_t                     gen;
+    duct_protos_box_t           *box;
+    duct_listener_sync_t        *sync;
+);
+
+static duct_listener_t *
+s_listener_find(duct_io_t *t, duct_sock_t fd, uint64_t gen, duct_listener_t **out_prev)
+{
+    duct_listener_t *prev = nullptr, *l = t->listeners;
+    while (l && (l->listen_fd != fd || l->gen != gen)) {
+        prev = l;
+        l = l->next;
+    }
+    if (out_prev)
+        *out_prev = prev;
+    return l;
+}
+
+static void s_retire_drain(duct_listener_t *l)
+{
+    if (!l || !l->box)
+        return;
+    while (l->box->retired_next) {
+        auto b = l->box->retired_next;
+        if (b->inflight != 0u)
+            break;
+        l->box->retired_next = b->retired_next;
+        if (b->retire_sync)
+            duct_listener_sync_signal(b->retire_sync, true);
+        duct_del(b);
+    }
+}
+
+static void s_retire_append(duct_protos_box_t *head, duct_protos_box_t *old)
+{
+    auto tail = head;
+    while (tail->retired_next)
+        tail = tail->retired_next;
+    tail->retired_next = old;
+}
 
 static duct_exec_rc_t s_msg_exec_listener_close(void *self)
 {
     auto m = (duct_msg_listener_close *)self;
-    duct_listener_t *prev = nullptr,
-                     *l = s_io_this->listeners;
-    while (l && l->listen_fd != m->fd) {
-        prev = l;
-        l = l->next;
-    }
+    duct_listener_t *prev = nullptr;
+    auto l = s_listener_find(s_io_this, m->fd, m->gen, &prev);
     if (l) {
         if (prev)
             prev->next = l->next;
@@ -5259,12 +5426,12 @@ static duct_exec_rc_t s_msg_exec_listener_close(void *self)
         /* A held node is the arg of its pace timer, which must not outlive it. */
         s_listener_pace_end(s_io_this, l);
         /* A node parked for want of a descriptor leaves the count with the list. */
-        if (l->rx_parked && !l->rx_slots)
+        if (duct_has(l->flags, fl_listener_rx_parked) && !l->rx_slots)
             duct_atomic_fetch(sub, &s_imod.accept_parked, 1u, relaxed);
         if (l->pre_conn_refs == 0u)
             duct_listener_destroy(l); /* closes listen_fd itself */
         else {
-            l->closing = true;
+            l->flags = duct_or(l->flags, fl_listener_closing);
             if (l->xport_type == x_local)
                 duct_local_listener_retire(l);
         }
@@ -5273,7 +5440,8 @@ static duct_exec_rc_t s_msg_exec_listener_close(void *self)
     return duct_msg_done(m);
 }
 
-bool duct_io_post_listener_close(unsigned io_id, duct_sock_t fd, duct_listener_sync_t *sync)
+bool duct_io_post_listener_close(unsigned io_id, duct_sock_t fd, uint64_t gen,
+                                 duct_listener_sync_t *sync)
 {
     if (io_id >= s_imod.n_io)
         return false;
@@ -5281,9 +5449,58 @@ bool duct_io_post_listener_close(unsigned io_id, duct_sock_t fd, duct_listener_s
     if (!m)
         return false;
     m->fd = fd;
+    m->gen = gen;
     m->sync = duct_share(sync);
     s_msg_post(io_id, m);
     return true;
+}
+
+static duct_exec_rc_t s_msg_exec_listener_protos(void *self)
+{
+    auto m = (duct_msg_listener_protos *)self;
+    auto l = s_listener_find(s_io_this, m->fd, m->gen, nullptr);
+    bool ok = l && duct_listener_box_fits_xport(l->xport_type, m->box);
+    if (ok && l->xport_type == x_udp)
+        ok = duct_listener_protos_has_shared(m->box->protos, m->box->n)
+          == (l->dgram_tx_outbox != nullptr);
+    if (!ok) {
+        duct_del(m->box);
+        duct_listener_sync_signal(m->sync, false);
+        return duct_msg_done(m);
+    }
+    auto old = l->box;
+    m->box->retired_next = old ? old->retired_next : nullptr;
+    l->box = m->box;
+    if (old) {
+        old->retired_next = nullptr;
+        old->retire_sync = m->sync;
+        s_retire_append(l->box, old);
+        s_retire_drain(l);
+    } else {
+        duct_listener_sync_signal(m->sync, true);
+    }
+    return duct_msg_done(m);
+}
+
+bool duct_io_post_listener_protos(unsigned io_id, duct_sock_t fd, uint64_t gen,
+                                  duct_protos_box_t *box, duct_listener_sync_t *sync)
+{
+    if (io_id >= s_imod.n_io)
+        return false;
+    auto m = duct_msg_new_kind(listener_protos, s_msg_exec_listener_protos);
+    if (!m)
+        return false;
+    m->fd = fd;
+    m->gen = gen;
+    m->box = box;
+    m->sync = duct_share(sync);
+    s_msg_post(io_id, m);
+    return true;
+}
+
+bool duct_io_is_self(void)
+{
+    return s_io_this != nullptr;
 }
 
 /** @brief Host to io listener registration, the sole registration path
@@ -6240,8 +6457,10 @@ duct_listener_t *duct_io_listeners_detach(void)
  */
 static void s_dial_abandon(const duct_conn_intent_t *seed, duct_result_t rc)
 {
-    if (seed->kind == intent_session)
+    if (seed->kind == intent_session) {
         duct_session_dial_lost(duct_proto_cfg_of(seed->proto), seed->user_ctx, rc);
+        duct_proto_release(seed->proto);
+    }
 }
 
 /** @brief Call the release of the device an unrun attach carries.
@@ -6263,6 +6482,7 @@ static void s_io_abandon_open_packet_fd(duct_msg_open_packet_fd *m)
 {
     duct_sock_close(m->fd);
     duct_session_dial_lost(duct_proto_cfg_of(m->proto), m->user_ctx, rc_closed);
+    duct_proto_release(m->proto);
 }
 
 /** @brief Report a dial that never ran as lost, a session dial only.
@@ -6287,6 +6507,10 @@ static void s_io_abandon_pre_parse(duct_msg_pre_parse *m)
 {
     if (m->listener->xport_type != x_udp && m->fd != duct_sock_bad)
         duct_sock_close(m->fd);
+    if (m->box)
+        --m->box->inflight;
+    if (m->proto)
+        duct_proto_release(m->proto);
     duct_listener_release_pre_conn_ref(m->listener);
 }
 
@@ -6302,6 +6526,12 @@ static void s_io_abandon_listener_register(duct_msg_listener_register *m)
 /** @brief Signal failed the sync an unrun listener close carries. */
 static void s_io_abandon_listener_close(duct_msg_listener_close *m)
 {
+    duct_listener_sync_signal(m->sync, false);
+}
+
+static void s_io_abandon_listener_protos(duct_msg_listener_protos *m)
+{
+    duct_del(m->box);
     duct_listener_sync_signal(m->sync, false);
 }
 

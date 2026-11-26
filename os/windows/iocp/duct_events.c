@@ -743,7 +743,7 @@ static duct_result_t s_post_accept(listener_ctx_t *ctx)
  *  stack's @c WSAEMFILE / @c WSAENOBUFS — and @c rc_fatal alike leave the
  *  listener with no @c AcceptEx out, and a listener that is neither armed
  *  nor parked is engine silence nothing reports and nothing re-arms. Parked,
- *  the refusal is visible state (@c rx_parked, the @c accept_parked count)
+ *  the refusal is visible state (@c fl_listener_rx_parked, the @c accept_parked count)
  *  and @ref duct_io_accept_resume — a conn fd closed anywhere — or a slot
  *  unstall walks it back through @ref duct_events_listener_rx_interest. The
  *  post is tried once more past the park, so a socket closed in between is

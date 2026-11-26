@@ -33,13 +33,11 @@ on_dgram([[maybe_unused]] duct_session_t *s, [[maybe_unused]] duct_conn_id_t con
     return rc_ok;
 }
 
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-         [[maybe_unused]] duct_view_u8 peek, [[maybe_unused]] duct_handle_t *out_tok,
-         [[maybe_unused]] duct_conn_id_t *out_conn_id, [[maybe_unused]] void **out_user_ctx,
-         [[maybe_unused]] size_t *out_lead)
+         [[maybe_unused]] duct_view_u8 peek)
 {
-    return resolve_new;
+    return (duct_preparse_answer_t){ .disp = resolve_new };
 }
 
 static bool s_bind(duct_engine_t *io, const duct_proto_t **protos, uint16_t *out_port, const char *tag)

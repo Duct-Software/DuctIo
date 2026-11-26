@@ -185,7 +185,7 @@ int main(void)
     duct_noise_keypair_t kp_i = {}, kp_r = {};
     uint8_t psk[32] = {};
     uint16_t port_i = 0u, port_r = 0u;
-    duct_noise_transport_t t_i = {}, t_r = {};
+    duct_noise_transport_t *t_i = nullptr, *t_r = nullptr;
     static const char hello[] = "hello-noise";
 
     if (!duct_noise_keypair_generate(&kp_i) || !duct_noise_keypair_generate(&kp_r)) {
@@ -219,18 +219,19 @@ int main(void)
         char plain[32];
         int plen = snprintf(plain, sizeof plain, "ping-%u", round);
 
-        err = s_do_transport_round(&t_i, &t_r, sock_i, sock_r, plain, (size_t)plen);
+        err = s_do_transport_round(t_i, t_r, sock_i, sock_r, plain, (size_t)plen);
         if (err) goto cleanup;
-        err = s_do_transport_round(&t_r, &t_i, sock_r, sock_i, plain, (size_t)plen);
+        err = s_do_transport_round(t_r, t_i, sock_r, sock_i, plain, (size_t)plen);
         if (err) goto cleanup;
     }
 
-    if ((err = s_secret_ctx(t_i.send_ctx)) || (err = s_secret_ctx(t_i.recv_ctx)))
+    if ((err = s_secret_ctx(*(void *const *)duct_noise_transport_send_ctx(t_i)))
+        || (err = s_secret_ctx(*(void *const *)duct_noise_transport_recv_ctx(t_i))))
         goto cleanup;
 
 cleanup:
-    duct_noise_transport_destroy(&t_i);
-    duct_noise_transport_destroy(&t_r);
+    duct_noise_transport_destroy(t_i);
+    duct_noise_transport_destroy(t_r);
     duct_noise_hs_destroy(hs_i);
     duct_noise_hs_destroy(hs_r);
     if (sock_i != duct_sock_bad) duct_sock_close(sock_i);

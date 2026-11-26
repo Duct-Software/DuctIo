@@ -8,7 +8,6 @@
  */
 
 #include "duct_crypto.h"
-#include "duct_noise.h"
 
 #include <stdio.h>
 #include <string.h>

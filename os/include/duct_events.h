@@ -209,7 +209,7 @@ duct_nonnull(1) void duct_events_drive_tx(void *tag);
  *  Called on a genuine armed/disarmed transition alone: a level-triggered
  *  backend left armed spins @c epoll_wait/@c poll on an always-writable UDP
  *  socket whatever is queued. epoll and poll keep the read interest
- *  @c rx_parked leaves.
+ *  @c fl_listener_rx_parked leaves.
  *
  *  @note No-op on wsaevent, whose write readiness is already edge-triggered,
  *  and on iocp, which drives dgram TX through @ref duct_events_dgram_tx_kick.
@@ -222,7 +222,7 @@ duct_events_dgram_tx_interest(duct_events_env_t *env, duct_listener_t *listener,
  *  in the socket's kernel queue; a path listener leaves it for the pause of its accept
  *  pace, and a stream listener while parked for want of a descriptor, the clients
  *  waiting in the socket's accept queue. epoll rebuilds the whole mask, taking write
- *  interest from @c dgram_tx_write_armed; poll sets or clears @c POLLIN; kqueue adds or
+ *  interest from @c fl_listener_tx_write_armed; poll sets or clears @c POLLIN; kqueue adds or
  *  deletes @c EVFILT_READ; wsaevent toggles @c FD_READ, or @c FD_ACCEPT for a stream
  *  listener, whose return sets its event as well.
  *

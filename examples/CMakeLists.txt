@@ -7,7 +7,7 @@ target_link_libraries(ductio_example_dual_transport_echo PRIVATE DuctIo::ductio)
 target_compile_features(ductio_example_dual_transport_echo PRIVATE c_std_23)
 
 # Uses the internal Noise handshake primitives, so it includes src/include.
-if(DUCT_WITH_NOISE)
+if(DUCT_WITH_NOISE AND DUCT_WITH_OPENSSL)
     add_executable(ductio_example_noise_register noise_register_service.c)
     target_link_libraries(ductio_example_noise_register PRIVATE
         DuctIo::ductio OpenSSL::SSL OpenSSL::Crypto)

@@ -136,7 +136,7 @@ typedef struct {
     register_store_t store;
     union {
         duct_noise_hs_t        *hs;        /**< Valid while !established. */
-        duct_noise_transport_t  transport; /**< Valid once established. */
+        duct_noise_transport_t *transport; /**< Valid once established. */
     };
 } session_state_t;
 
@@ -161,7 +161,7 @@ s_destroy_state([[maybe_unused]] duct_session_t *s, [[maybe_unused]] void *ctx, 
 {
     auto st = (session_state_t *)state;
     if (st->established)
-        duct_noise_transport_destroy(&st->transport);
+        duct_noise_transport_destroy(st->transport);
     else
         duct_noise_hs_destroy(st->hs);
     duct_del(st);
@@ -204,7 +204,7 @@ s_handle_handshake(session_state_t *st, const duct_frame_t *frame, duct_response
         return rc_drop;
     }
 
-    duct_noise_transport_t transport = {};
+    duct_noise_transport_t *transport = nullptr;
     bool split_ok = duct_noise_hs_split(st->hs, &transport);
     duct_noise_hs_destroy(st->hs);
     if (!split_ok) {
@@ -227,7 +227,7 @@ s_handle_command(session_state_t *st, const duct_frame_t *frame, duct_response_t
 
     char cmd[128];
     size_t cmd_len = 0u;
-    bool opened = duct_noise_transport_unseal(&st->transport, sealed_in,
+    bool opened = duct_noise_transport_unseal(st->transport, sealed_in,
                                               sizeof cmd, (uint8_t *)cmd, &cmd_len);
     duct_do_if(!opened, return rc_drop);
 
@@ -239,7 +239,7 @@ s_handle_command(session_state_t *st, const duct_frame_t *frame, duct_response_t
     duct_do_if(!sealed, return rc_drop);
     sealed[0] = msg_type_command;
     duct_view_u8 plain = duct_view_bytes((duct_view_cc){ reply, reply_len });
-    size_t sealed_len = duct_noise_transport_seal(&st->transport, &plain, 1u,
+    size_t sealed_len = duct_noise_transport_seal(st->transport, &plain, 1u,
                                                   sealed_cap, sealed + 1u);
     if (!sealed_len) {
         duct_del(sealed);
@@ -285,7 +285,7 @@ s_client_fail(duct_noise_hs_t *hs, const char *why)
 }
 
 static bool
-s_client_handshake(duct_sock_t fd, duct_noise_hs_t *hs, duct_noise_transport_t *out_transport)
+s_client_handshake(duct_sock_t fd, duct_noise_hs_t *hs, duct_noise_transport_t **out_transport)
 {
     uint8_t msg1[256];
     msg1[0] = msg_type_handshake;
@@ -371,22 +371,22 @@ s_client_thread(void *arg)
         return nullptr;
     }
 
-    duct_noise_transport_t transport = {};
+    duct_noise_transport_t *transport = nullptr;
     if (!s_client_handshake(fd, hs, &transport)) {
         duct_sock_close(fd);
         return nullptr;
     }
     printf("client: handshake established, session secured\n");
 
-    s_client_command(fd, &transport, "PING");
-    s_client_command(fd, &transport, "SET balance 100");
-    s_client_command(fd, &transport, "GET balance");
-    s_client_command(fd, &transport, "INCR balance 25");
-    s_client_command(fd, &transport, "INCR balance");
-    s_client_command(fd, &transport, "GET missing-key");
-    s_client_command(fd, &transport, "STATUS");
+    s_client_command(fd, transport, "PING");
+    s_client_command(fd, transport, "SET balance 100");
+    s_client_command(fd, transport, "GET balance");
+    s_client_command(fd, transport, "INCR balance 25");
+    s_client_command(fd, transport, "INCR balance");
+    s_client_command(fd, transport, "GET missing-key");
+    s_client_command(fd, transport, "STATUS");
 
-    duct_noise_transport_destroy(&transport);
+    duct_noise_transport_destroy(transport);
     duct_sock_close(fd);
     return nullptr;
 }

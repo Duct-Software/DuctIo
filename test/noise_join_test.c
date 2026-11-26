@@ -59,20 +59,21 @@ static bool s_id_is(duct_view_u8 id, const uint8_t *pub)
     return id.size == duct_noise_key_size && memcmp(id.data, pub, id.size) == 0;
 }
 
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 srv_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-             duct_view_u8 peek, duct_handle_t *out_tok, duct_conn_id_t *out_conn_id,
-             [[maybe_unused]] void **out_user_ctx, size_t *out_lead)
+             duct_view_u8 peek)
 {
     if (peek.size == 0u)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     if (peek.size < sizeof foreign_lead
         || memcmp(peek.data, foreign_lead, sizeof foreign_lead) != 0)
-        return resolve_new;
-    *out_tok = duct_atomic_load(&g_first_tok, acquire);
-    *out_conn_id = foreign_leg;
-    *out_lead = sizeof foreign_lead;
-    return resolve_join;
+        return (duct_preparse_answer_t){ .disp = resolve_new };
+    return (duct_preparse_answer_t){
+        .disp    = resolve_join,
+        .lead    = (uint16_t)sizeof foreign_lead,
+        .conn_id = foreign_leg,
+        .tok     = duct_atomic_load(&g_first_tok, acquire),
+    };
 }
 
 static duct_result_t

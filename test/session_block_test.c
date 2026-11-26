@@ -16,6 +16,7 @@
 
 #include "duct_session.h"
 #include "duct_session_block.h"
+#include "duct_proto.h"
 #include "../src/pool/duct_block_pool.h"
 
 #include <stdio.h>
@@ -173,6 +174,7 @@ static void t_streams_region(void)
              "ctx table off its region offset");
 
     duct_session_streams_alloc(s);
+    s_expect(duct_proto_hold_root(proto), "proto hold root failed");
     s->proto = proto;
     s_expect(duct_has(s->flags, fl_session_multiplexed),
              "region init did not raise the multiplexed flag");

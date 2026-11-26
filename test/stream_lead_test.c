@@ -61,29 +61,32 @@ static bool s_is(const duct_frame_t *frame, const char *text, size_t size)
 /** @brief Join a dial leading with @c lead to the session conn 0 opened.
  *  An empty read answers resolve_not_me, which the listener's probe wait
  *  retries once. */
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 srv_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-             duct_view_u8 peek, duct_handle_t *out_tok, duct_conn_id_t *out_conn_id,
-             [[maybe_unused]] void **out_user_ctx, size_t *out_lead)
+             duct_view_u8 peek)
 {
     if (peek.size == 0u)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     if (peek.size >= sizeof dial_lead && memcmp(peek.data, dial_lead, sizeof dial_lead) == 0) {
         duct_atomic_fetch(add, &g_dial_leads, 1, acq_rel);
         if (peek.size > sizeof dial_lead)
             duct_atomic_store(&g_dial_whole, 1, release);
-        *out_lead = sizeof dial_lead;
-        return resolve_new;
+        return (duct_preparse_answer_t){
+            .disp = resolve_new,
+            .lead = (uint16_t)sizeof dial_lead,
+        };
     }
     if (peek.size < sizeof lead || memcmp(peek.data, lead, sizeof lead) != 0)
-        return resolve_new;
+        return (duct_preparse_answer_t){ .disp = resolve_new };
     duct_atomic_fetch(add, &g_leads, 1, acq_rel);
     if (peek.size > sizeof lead)
         duct_atomic_store(&g_lead_whole, 1, release);
-    *out_tok = duct_atomic_load(&g_srv_tok, acquire);
-    *out_conn_id = lead[sizeof lead - 1u];
-    *out_lead = sizeof lead;
-    return resolve_join;
+    return (duct_preparse_answer_t){
+        .disp    = resolve_join,
+        .lead    = (uint16_t)sizeof lead,
+        .conn_id = lead[sizeof lead - 1u],
+        .tok     = duct_atomic_load(&g_srv_tok, acquire),
+    };
 }
 
 static duct_result_t

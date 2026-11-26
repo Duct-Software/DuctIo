@@ -404,6 +404,7 @@ static void s_fixture_fini(s_fixture_t *f)
     /* Cancel live handlers while TLS worker is still set so
      * duct_stream_cancel can reach the coro runtime. */
     duct_session_streams_destroy(f->s);
+    s_retry_clear(&f->w);
     duct_timers_destroy(&f->w.timers);
     s_this_worker = nullptr;
     auto cp = (&f->w.coop);
@@ -2761,7 +2762,7 @@ static void test_conn_lost_settles_the_owed_fence(void)
     assert(next);
     auto second = s_join_second_leg(&f);
 
-    f.s->switch_next = next;
+    assert(duct_proto_switch(f.s, next, nullptr) == rc_ok);
     f.s->switch_stage = switch_fencing;
     f.s->switch_pending = 2u;
     duct_atomic_store(&f.conn->wire_rebind_next, next, relaxed);
@@ -2800,7 +2801,7 @@ static void test_conn_lost_settles_only_an_owed_fence(void)
     assert(next);
     auto second = s_join_second_leg(&f);
 
-    f.s->switch_next = next;
+    assert(duct_proto_switch(f.s, next, nullptr) == rc_ok);
     f.s->switch_stage = switch_fencing;
     f.s->switch_pending = 2u;
     assert(!duct_atomic_load(&f.conn->wire_rebind_next, relaxed));
@@ -2812,6 +2813,7 @@ static void test_conn_lost_settles_only_an_owed_fence(void)
     f.s->switch_next = nullptr;
     f.s->switch_stage = switch_none;
     f.s->switch_pending = 0u;
+    duct_proto_release(next);
     s_drop_second_leg(&f, second);
     s_fixture_fini(&f);
     duct_proto_destroy(next);
@@ -2835,6 +2837,7 @@ static void test_wire_rebind_posts_no_fence_once_closing(void)
     duct_wfq_route_t route = { .wfq = wfq, .n_workers = 1u, .n_io = 1u, .thread_id = 0u };
     auto ln = duct_mpsc_lane(wfq, duct_wfq_pri_lane(wfq_pri_norm, 0u, 1u, 0u, 1u));
 
+    assert(duct_proto_hold_root(next));
     duct_atomic_store(&f.conn->wire_rebind_next, next, relaxed);
     duct_conn_phase_t pre;
     duct_discard duct_conn_close_claim(f.conn, &pre);
@@ -2853,6 +2856,8 @@ static void test_wire_rebind_posts_no_fence_once_closing(void)
     assert(!duct_atomic_load(&f.conn->wire_rebind_next, relaxed));
 
     duct_vmq_mpsc_del(wfq);
+    duct_conn_discard(f.conn);
+    duct_proto_release(next);
     s_fixture_fini(&f);
     duct_proto_destroy(next);
     printf("  wire_rebind_posts_no_fence_once_closing OK\n");
@@ -3535,7 +3540,7 @@ static void test_engine_egress_park_is_bounded_and_ordered(void)
     auto next = s_make_proto_sl();
     assert(next);
     f.proto->cfg.wire = next->cfg.wire = wire;
-    f.s->switch_next = next;
+    assert(duct_proto_switch(f.s, next, nullptr) == rc_ok);
     s_response_switch(f.s);
     assert(f.s->proto == f.proto && f.s->switch_next == next
            && f.s->switch_stage == switch_parked_tx);

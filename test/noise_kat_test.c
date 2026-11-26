@@ -20,8 +20,8 @@
  */
 
 #include "duct_noise.h"
-
-#include <openssl/evp.h>
+#include "duct_noise_internal.h"
+#include "duct_crypto_ossl.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -33,17 +33,42 @@ static constexpr size_t   k_message_cap = 160u;
 static uint8_t g_ephemeral[k_ephemerals][duct_noise_key_size];
 static unsigned g_minted;
 
-static EVP_PKEY *s_minted([[maybe_unused]] OSSL_LIB_CTX *libctx, [[maybe_unused]] const char *propq,
-                          [[maybe_unused]] const char *type, ...)
+static bool s_kat_keygen(void *ctx, uint8_t *priv, uint8_t *pub, uint8_t *wire_pub)
 {
     if (g_minted >= k_ephemerals)
-        return nullptr;
-    return EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, g_ephemeral[g_minted++], duct_noise_key_size);
+        return false;
+    const uint8_t *raw = g_ephemeral[g_minted++];
+    memcpy(priv, raw, duct_noise_key_size);
+    if (!duct_crypto_kex_ossl_x25519()->from_priv(ctx, raw, pub, wire_pub))
+        return false;
+    return true;
 }
 
-#define EVP_PKEY_Q_keygen s_minted
-#include "../src/wire/duct_noise.c"
-#undef EVP_PKEY_Q_keygen
+static duct_noise_hs_t *s_kat_hs_create(duct_noise_pattern_t pattern,
+                                        const duct_noise_keypair_t *ls,
+                                        const uint8_t rs_pub[32],
+                                        const uint8_t psk[32],
+                                        bool is_initiator,
+                                        duct_view_u8 prologue)
+{
+    static duct_crypto_kex_t g_kat_kex;
+    if (!g_kat_kex.keygen) {
+        g_kat_kex = *duct_crypto_kex_ossl_x25519();
+        g_kat_kex.keygen = s_kat_keygen;
+    }
+    const duct_noise_suite_t suite = {
+        .pattern   = pattern,
+        .dh        = &g_kat_kex,
+        .dh_static = duct_crypto_kex_ossl_x25519(),
+    };
+    return duct_noise_hs_create_for_suite(
+        &suite,
+        (duct_view_cu8){ .data = ls->priv, .size = duct_noise_key_size },
+        (duct_view_cu8){ .data = ls->pub,  .size = duct_noise_key_size },
+        (duct_view_cu8){ .data = rs_pub,   .size = rs_pub ? duct_noise_key_size : 0u },
+        (duct_view_cu8){ .data = psk,      .size = 32u },
+        is_initiator, prologue);
+}
 
 #include "noise_kat_ikpsk2.h"
 #include "noise_kat_xkpsk3.h"
@@ -162,8 +187,8 @@ typedef struct {
     duct_view_u8              payload[3];
     duct_noise_hs_t        *hi,
                            *hr;
-    duct_noise_transport_t  ti,
-                            tr;
+    duct_noise_transport_t *ti,
+                           *tr;
     uint8_t                 msg[3][k_message_cap],
                             exporter[sizeof k_exporter],
                             sealed_i2r[sizeof k_sealed_i2r],
@@ -175,6 +200,8 @@ typedef struct {
 static bool s_psk_of(void *ctx, [[maybe_unused]] const uint8_t remote[duct_noise_key_size],
                      uint8_t out[duct_noise_key_size])
 {
+    if (!ctx)
+        return false;
     memcpy(out, ((kat_t *)ctx)->psk, duct_noise_key_size);
     return true;
 }
@@ -237,8 +264,10 @@ static const char *s_handshake(kat_t *k)
     if (!duct_noise_hs_split(k->hi, &k->ti) || !duct_noise_hs_split(k->hr, &k->tr)
         || !duct_noise_hs_exporter(k->hi, k->exporter) || !duct_noise_hs_exporter(k->hr, exporter_r)
         || memcmp(k->exporter, exporter_r, sizeof exporter_r) != 0
-        || memcmp(k->ti.send_key, k->tr.recv_key, sizeof k->ti.send_key) != 0
-        || memcmp(k->ti.recv_key, k->tr.send_key, sizeof k->ti.recv_key) != 0)
+        || memcmp(duct_noise_transport_send_key(k->ti),
+                  duct_noise_transport_recv_key(k->tr), duct_noise_key_size) != 0
+        || memcmp(duct_noise_transport_recv_key(k->ti),
+                  duct_noise_transport_send_key(k->tr), duct_noise_key_size) != 0)
         return "the two ends do not agree";
     return nullptr;
 }
@@ -256,8 +285,8 @@ static const char *s_run(kat_t *k)
     s_fill(sizeof psk, psk, 0xa1u);
     if (!duct_noise_keypair_from_priv(&k->ki, si) || !duct_noise_keypair_from_priv(&k->kr, sr))
         return "static keys failed";
-    k->hi = duct_noise_hs_create(&k->ki, k->kr.pub, psk, true);
-    k->hr = duct_noise_hs_create(&k->kr, nullptr, psk, false);
+    k->hi = s_kat_hs_create(noise_pattern_ikpsk2, &k->ki, k->kr.pub, psk, true, (duct_view_u8){});
+    k->hr = s_kat_hs_create(noise_pattern_ikpsk2, &k->kr, nullptr, psk, false, (duct_view_u8){});
     if (!k->hi || !k->hr)
         return "handshake state failed";
 
@@ -268,8 +297,8 @@ static const char *s_run(kat_t *k)
         return err;
     if (k->len[0] != sizeof k_msg1 || k->len[1] != sizeof k_msg2)
         return "a message has another size";
-    size_t n1 = duct_noise_transport_seal(&k->ti, (duct_view_u8[]){ s_text(k_plain) }, 1u, sizeof k->sealed_i2r, k->sealed_i2r);
-    size_t n2 = duct_noise_transport_seal(&k->tr, (duct_view_u8[]){ s_text(k_plain) }, 1u, sizeof k->sealed_r2i, k->sealed_r2i);
+    size_t n1 = duct_noise_transport_seal(k->ti, (duct_view_u8[]){ s_text(k_plain) }, 1u, sizeof k->sealed_i2r, k->sealed_i2r);
+    size_t n2 = duct_noise_transport_seal(k->tr, (duct_view_u8[]){ s_text(k_plain) }, 1u, sizeof k->sealed_r2i, k->sealed_r2i);
     return n1 == sizeof k->sealed_i2r && n2 == sizeof k->sealed_r2i ? nullptr : "sealing failed";
 }
 
@@ -281,8 +310,8 @@ static const char *s_transport(kat_t *k, const vector_t *v)
     for (unsigned i = v->handshake_messages; i < v->messages; ++i) {
         const vector_msg_t *m = &v->message[i];
         bool from_initiator = i % 2u == 0u;
-        auto from = from_initiator ? &k->ti : &k->tr;
-        auto to = from_initiator ? &k->tr : &k->ti;
+        auto from = from_initiator ? k->ti : k->tr;
+        auto to = from_initiator ? k->tr : k->ti;
         uint8_t counter[duct_noise_counter_size] = { (uint8_t)((i - v->handshake_messages) / 2u) },
                 wire[96],
                 plain[64];
@@ -292,7 +321,7 @@ static const char *s_transport(kat_t *k, const vector_t *v)
             return "a transport message sealed to another size";
         uint8_t covered[duct_noise_counter_size];
         memcpy(covered, counter, sizeof counter);
-        duct_noise_counter_cover(from->send_key, from->counter_size, covered,
+        duct_noise_counter_cover(duct_noise_transport_send_key(from), from->counter_size, covered,
                                  wire + sizeof counter);
         s_expect("vector transport counter", wire, covered, from->counter_size);
         s_expect("vector transport message", wire + sizeof counter, m->ct, m->ct_len);
@@ -307,7 +336,7 @@ static const char *s_transport(kat_t *k, const vector_t *v)
         }
         from->send_counter = used + 1u;
         memcpy(wire, counter, sizeof counter);
-        duct_noise_counter_cover(to->recv_key, to->counter_size, wire,
+        duct_noise_counter_cover(duct_noise_transport_recv_key(to), to->counter_size, wire,
                                  wire + sizeof counter);
         memcpy(wire + sizeof counter, m->ct, m->ct_len);
         if (!duct_noise_transport_unseal(to, s_bytes(sealed_len, wire), sizeof plain, plain, &plain_len)
@@ -332,8 +361,8 @@ static const char *s_run_vector(kat_t *k, const vector_t *v)
     duct_view_u8 prologue = s_bytes(v->prologue_len, v->prologue);
     k->pattern = v->pattern;
     k->psk = v->psk;
-    k->hi = duct_noise_hs_create_for(v->pattern, &k->ki, k->kr.pub, v->psk, true, prologue);
-    k->hr = duct_noise_hs_create_for(v->pattern, &k->kr, nullptr, v->psk, false, prologue);
+    k->hi = s_kat_hs_create(v->pattern, &k->ki, k->kr.pub, v->psk, true, prologue);
+    k->hr = s_kat_hs_create(v->pattern, &k->kr, nullptr, v->psk, false, prologue);
     if (!k->hi || !k->hr)
         return "handshake state failed";
     for (unsigned i = 0u; i < v->handshake_messages; ++i)
@@ -349,15 +378,15 @@ static const char *s_run_vector(kat_t *k, const vector_t *v)
             s_expect_message(names[i], k->msg[i], v->message[i].ct, v->masked_head[i], k->len[i]);
         else
             s_expect(names[i], k->msg[i], v->message[i].ct, k->len[i]);
-    s_expect("vector hash, initiator", k->hi->h, v->handshake_hash, duct_noise_key_size);
-    s_expect("vector hash, responder", k->hr->h, v->handshake_hash, duct_noise_key_size);
+    s_expect("vector hash, initiator", duct_noise_hs_hash(k->hi).data, v->handshake_hash, duct_noise_key_size);
+    s_expect("vector hash, responder", duct_noise_hs_hash(k->hr).data, v->handshake_hash, duct_noise_key_size);
     return s_transport(k, v);
 }
 
 static void s_release(kat_t *k)
 {
-    duct_noise_transport_destroy(&k->ti);
-    duct_noise_transport_destroy(&k->tr);
+    duct_noise_transport_destroy(k->ti);
+    duct_noise_transport_destroy(k->tr);
     duct_noise_hs_destroy(k->hi);
     duct_noise_hs_destroy(k->hr);
 }
@@ -382,17 +411,17 @@ int main(void)
     else {
         s_expect_message("k_msg1", k.msg[0], k_msg1, k_msg1_masked_head, sizeof k_msg1);
         s_expect_message("k_msg2", k.msg[1], k_msg2, k_msg2_masked_head, sizeof k_msg2);
-        s_expect("k_initiator_send", k.ti.send_key, k_initiator_send, sizeof k_initiator_send);
-        s_expect("k_initiator_recv", k.ti.recv_key, k_initiator_recv, sizeof k_initiator_recv);
+        s_expect("k_initiator_send", duct_noise_transport_send_key(k.ti), k_initiator_send, sizeof k_initiator_send);
+        s_expect("k_initiator_recv", duct_noise_transport_recv_key(k.ti), k_initiator_recv, sizeof k_initiator_recv);
         s_expect("k_exporter", k.exporter, k_exporter, sizeof k_exporter);
         uint8_t want_i2r[sizeof k_sealed_i2r], want_r2i[sizeof k_sealed_r2i];
         memcpy(want_i2r, k_sealed_i2r, sizeof want_i2r);
-        duct_noise_counter_cover(k.ti.send_key, k.ti.counter_size, want_i2r,
-                                     want_i2r + 8u);
+        duct_noise_counter_cover(duct_noise_transport_send_key(k.ti), k.ti->counter_size, want_i2r,
+                                 want_i2r + 8u);
         s_expect("k_sealed_i2r", k.sealed_i2r, want_i2r, sizeof k.sealed_i2r);
         memcpy(want_r2i, k_sealed_r2i, sizeof want_r2i);
-        duct_noise_counter_cover(k.tr.send_key, k.tr.counter_size, want_r2i,
-                                     want_r2i + 8u);
+        duct_noise_counter_cover(duct_noise_transport_send_key(k.tr), k.tr->counter_size, want_r2i,
+                                 want_r2i + 8u);
         s_expect("k_sealed_r2i", k.sealed_r2i, want_r2i, sizeof k.sealed_r2i);
     }
     s_release(&k);

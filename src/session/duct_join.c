@@ -190,12 +190,15 @@ duct_zero_regs bool duct_join_match(const uint8_t lead[duct_join_lead_size],
 {
     auto index = duct_session_join_index();
     uint64_t mac = duct_sip_le64(sizeof mac, lead + s_mac_input);
+    const uint8_t *last_cover = nullptr;
     for (unsigned k = 0u; k < n_protos; ++k) {
-        /* Each protocol's wire names its own cover key, so the bytes come off
-         * once per candidate. */
+        const uint8_t *cover = s_cover_key(protos[k]);
+        if (last_cover && memcmp(last_cover, cover, duct_siphash_key_size) == 0)
+            continue;
+        last_cover = cover;
         uint8_t plain[s_mac_input];
         memcpy(plain, lead, sizeof plain);
-        duct_siphash_cover(sizeof plain, plain, s_cover_key(protos[k]), mac);
+        duct_siphash_cover(sizeof plain, plain, cover, mac);
         auto name = (uint16_t)s_get_be(2u, plain);
         uint32_t ctr = s_get_be(4u, plain + 2u);
         duct_conn_id_t cid = plain[6];
@@ -204,8 +207,16 @@ duct_zero_regs bool duct_join_match(const uint8_t lead[duct_join_lead_size],
         for (unsigned i = 0u; i < s_index_probe; ++i) {
             auto h = (duct_session_handle_t){ .word = duct_atomic_load(s_slot(index, name, i), acquire) };
             auto s = h.word != handle_null ? duct_session_attached_by_handle(h) : nullptr;
-            if (!s || s->join.name != name || s->join.proto != protos[k]
-                || duct_siphash24(s->join.key, plain, s_mac_input) != mac)
+            if (!s || s->join.name != name)
+                continue;
+            bool served = false;
+            for (unsigned j = k; j < n_protos; ++j) {
+                if (s->join.proto == protos[j]) {
+                    served = true;
+                    break;
+                }
+            }
+            if (!served || duct_siphash24(s->join.key, plain, s_mac_input) != mac)
                 continue;
             bool fresh = s_window_admit(&s->join.window, ctr)
                       && duct_atomic_load(&s->generation, acquire) == h.gen;
@@ -213,34 +224,62 @@ duct_zero_regs bool duct_join_match(const uint8_t lead[duct_join_lead_size],
                 return false;
             *tok = h;
             *conn_id = cid;
-            *proto = protos[k];
+            *proto = s->join.proto;
             return true;
         }
     }
     return false;
 }
 
-duct_zero_regs duct_session_handle_t duct_join_dgram_match(size_t len, const uint8_t dgram[static len],
-                                            const duct_proto_t *proto)
+duct_zero_regs duct_session_handle_t
+duct_join_dgram_match(size_t len, const uint8_t dgram[static len],
+                      const duct_proto_t *const *protos, unsigned n_protos,
+                      const duct_proto_t **out_proto)
 {
-    size_t pdu_off = proto->cfg.wire->rx_prefix_len;
-    duct_session_handle_t none = { .word = handle_null };
-    if (!duct_dgram_lead_fits(pdu_off, len))
-        return none;
     auto index = duct_session_join_index();
+    duct_session_handle_t none = { .word = handle_null };
+    *out_proto = nullptr;
     uint64_t mac = duct_sip_le64(sizeof mac, dgram + 2u);
-    uint8_t bytes[2] = { dgram[0], dgram[1] };
-    duct_dgram_lead_cover(bytes, s_cover_key(proto), mac);
-    auto name = (uint16_t)s_get_be(2u, bytes);
-    for (unsigned i = 0u; i < s_index_probe; ++i) {
-        auto h = (duct_session_handle_t){ .word = duct_atomic_load(s_slot(index, name, i), acquire) };
-        auto s = h.word != handle_null ? duct_session_attached_by_handle(h) : nullptr;
-        if (!s || s->join.name != name || s->join.proto != proto
-            || duct_dgram_lead_mac(s->join.key, bytes, dgram + pdu_off) != mac)
+    const uint8_t *last_cover = nullptr;
+    size_t last_off = SIZE_MAX;
+    for (unsigned k = 0u; k < n_protos; ++k) {
+        auto wire = protos[k]->cfg.wire;
+        if (!wire || !duct_has(wire->flags, fl_wire_join_lead))
             continue;
-        /* The key and name were read from a slot the pool may be recycling; the
-         * generation read after the MAC refuses a handle that no longer names it. */
-        return duct_atomic_load(&s->generation, acquire) == h.gen ? h : none;
+        size_t pdu_off = wire->rx_prefix_len;
+        if (!duct_dgram_lead_fits(pdu_off, len))
+            continue;
+        const uint8_t *cover = s_cover_key(protos[k]);
+        if (last_cover && pdu_off == last_off
+            && memcmp(last_cover, cover, duct_siphash_key_size) == 0)
+            continue;
+        last_cover = cover;
+        last_off = pdu_off;
+        uint8_t bytes[2] = { dgram[0], dgram[1] };
+        duct_dgram_lead_cover(bytes, cover, mac);
+        auto name = (uint16_t)s_get_be(2u, bytes);
+        for (unsigned i = 0u; i < s_index_probe; ++i) {
+            auto h = (duct_session_handle_t){ .word = duct_atomic_load(s_slot(index, name, i), acquire) };
+            auto s = h.word != handle_null ? duct_session_attached_by_handle(h) : nullptr;
+            if (!s || s->join.name != name)
+                continue;
+            bool served = false;
+            for (unsigned j = k; j < n_protos; ++j) {
+                auto wj = protos[j]->cfg.wire;
+                if (wj && duct_has(wj->flags, fl_wire_join_lead) && wj->rx_prefix_len == pdu_off
+                    && s->join.proto == protos[j]) {
+                    served = true;
+                    break;
+                }
+            }
+            if (!served || duct_dgram_lead_mac(s->join.key, bytes, dgram + pdu_off) != mac)
+                continue;
+            if (duct_atomic_load(&s->generation, acquire) == h.gen) {
+                *out_proto = s->join.proto;
+                return h;
+            }
+            return none;
+        }
     }
     return none;
 }

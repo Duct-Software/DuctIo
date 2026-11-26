@@ -99,6 +99,7 @@ typedef enum duct_session_flags : uint8_t {
 
     /** @brief The session block's streams region is initialized. */
     fl_session_multiplexed = 1u << 0,
+    fl_session_shutdown_sent = 1u << 1,
 } duct_session_flags_t;
 
 static_assert(sizeof(duct_session_flags_t) == sizeof(uint8_t),
@@ -353,6 +354,12 @@ duct_nonnull(1) bool duct_session_dead_tick(duct_session_t *s);
  *  never reaches any other reclaim.
  */
 void duct_sessions_reclaim_shutdown(void);
+
+typedef void (*duct_session_walk_fn)(duct_session_t *s, void *ctx);
+
+void duct_sessions_for_each_worker_proto(unsigned worker_id, const duct_proto_t *proto,
+                                         duct_session_state_t max_state, duct_session_walk_fn fn,
+                                         void *ctx);
 
 /** @brief Take a session block and publish it attached to @p worker_id.
  *  The owner's id is stored ahead of the @c sess_attached release, so a

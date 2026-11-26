@@ -288,9 +288,11 @@ duct_nonnull(1) void duct_logger_fini(const duct_logger_t *logger);
  */
 #if duct_has_include(<stdbit.h>)
     #include <stdbit.h>
-    #define duct_ctz_ull(v) stdc_trailing_zeros_ull(v)
+    #define duct_ctz_ull(v)     stdc_trailing_zeros_ull(v)
+    #define duct_popcount_u32(v) ((unsigned)stdc_count_ones((uint32_t)(v)))
 #else
-    #define duct_ctz_ull(v) ((unsigned)__builtin_ctzll(v))
+    #define duct_ctz_ull(v)     ((unsigned)__builtin_ctzll(v))
+    #define duct_popcount_u32(v) ((unsigned)__builtin_popcount((uint32_t)(v)))
 #endif
 
 /** @brief Hint the CPU to prefetch @p p for a future read. */
@@ -693,18 +695,21 @@ void duct_secure_zero(void *p, size_t n);
  */
 #define duct_new(T, ...)                                                                    \
     ({                                                                                      \
-        size_t _va[] = { 0 __VA_OPT__(, __VA_ARGS__), 0, 0 };                               \
-        constexpr size_t _vc = sizeof(_va) / sizeof(size_t) - 3u;                           \
-        static_assert(_vc <= 2u, "duct_new takes a type, a count and an alignment");        \
+        size_t _va[] = { 0 __VA_OPT__(, __VA_ARGS__), 0, 0, 0 };                            \
+        constexpr size_t _vc = sizeof(_va) / sizeof(size_t) - 4u;                           \
+        static_assert(_vc <= 3u, "duct_new takes a type, count, alignment and tail bytes"); \
         size_t _n    = _vc == 0u ? 1u : _va[1],                                             \
                _req  = _vc > 1u ? _va[2] : 0u,                                              \
+               _tail = _vc > 2u ? _va[3] : 0u,                                              \
                _al   = duct_max(_req ? _req : alignof(T), sizeof(duct_alloc_hdr_t)),        \
+               _mul  = 0u,                                                                  \
                _total = 0u;                                                                 \
         uint32_t _bytes = 0u;                                                               \
         unsigned char *_p = nullptr;                                                        \
         if (_n != 0u && (_req & (_req - 1u)) == 0u && _al <= duct_alloc_align_max           \
-            && !duct_ckd_mul(&_bytes, _n, sizeof(T)) && _bytes < (1u << alloc_size_bits)   \
-            && !duct_ckd_add(&_total, _bytes, _al)) {                                       \
+            && !duct_ckd_mul(&_mul, _n, sizeof(T))                                          \
+            && !duct_ckd_add(&_bytes, _mul, _tail)                                          \
+            && _bytes < (1u << alloc_size_bits) && !duct_ckd_add(&_total, _bytes, _al)) {   \
             auto _raw = (unsigned char *)calloc(1u, _total);                                \
             if (_raw) {                                                                     \
                 /* _al is a power of two: the round-up is a mask. */                        \

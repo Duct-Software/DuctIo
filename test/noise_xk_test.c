@@ -181,8 +181,8 @@ static const char *sc_roundtrip(void)
     if (!run_open(&r, (duct_view_u8){}))
         return "the exchange did not open";
     const char *err = drive(&r, 6u);
-    duct_noise_transport_t ti = {},
-                           tr = {};
+    duct_noise_transport_t *ti = nullptr,
+                           *tr = nullptr;
     uint8_t exporter_i[duct_noise_key_size],
             exporter_r[duct_noise_key_size],
             sealed[64],
@@ -203,20 +203,22 @@ static const char *sc_roundtrip(void)
                       || !duct_noise_hs_exporter(r.hi, exporter_i) || !duct_noise_hs_exporter(r.hr, exporter_r)))
         err = "the ends did not split";
     else if (!err && (memcmp(exporter_i, exporter_r, sizeof exporter_i) != 0
-                      || memcmp(ti.send_key, tr.recv_key, sizeof ti.send_key) != 0
-                      || memcmp(ti.recv_key, tr.send_key, sizeof ti.recv_key) != 0))
+                      || memcmp(duct_noise_transport_send_key(ti),
+                                duct_noise_transport_recv_key(tr), duct_noise_key_size) != 0
+                      || memcmp(duct_noise_transport_recv_key(ti),
+                                duct_noise_transport_send_key(tr), duct_noise_key_size) != 0))
         err = "the ends did not agree";
     else if (!err) {
-        size_t n = duct_noise_transport_seal(&ti, (duct_view_u8[]){ s_text(k_hello) }, 1u, sizeof sealed, sealed);
-        if (!n || !duct_noise_transport_unseal(&tr, s_bytes(sealed, n), sizeof opened, opened, &opened_len)
+        size_t n = duct_noise_transport_seal(ti, (duct_view_u8[]){ s_text(k_hello) }, 1u, sizeof sealed, sealed);
+        if (!n || !duct_noise_transport_unseal(tr, s_bytes(sealed, n), sizeof opened, opened, &opened_len)
             || opened_len != strlen(k_hello) || memcmp(opened, k_hello, opened_len) != 0)
             err = "the transport did not carry a message to the responder";
-        n = duct_noise_transport_seal(&tr, (duct_view_u8[]){ s_text(k_hello) }, 1u, sizeof sealed, sealed);
-        if (!err && (!n || !duct_noise_transport_unseal(&ti, s_bytes(sealed, n), sizeof opened, opened, &opened_len)))
+        n = duct_noise_transport_seal(tr, (duct_view_u8[]){ s_text(k_hello) }, 1u, sizeof sealed, sealed);
+        if (!err && (!n || !duct_noise_transport_unseal(ti, s_bytes(sealed, n), sizeof opened, opened, &opened_len)))
             err = "the transport did not carry a message to the initiator";
     }
-    duct_noise_transport_destroy(&ti);
-    duct_noise_transport_destroy(&tr);
+    duct_noise_transport_destroy(ti);
+    duct_noise_transport_destroy(tr);
     run_close(&r);
     return err;
 }
@@ -433,7 +435,7 @@ static const char *sc_order(void)
     uint8_t out[k_cap],
             junk[k_cap] = {};
     size_t n = 0u;
-    duct_noise_transport_t t = {};
+    duct_noise_transport_t *t = nullptr;
     if (w2(&r) || w3(&r) || r2(&r, junk, 64u) || r3(&r, junk, 80u))
         err = "a call was taken ahead of its turn";
     else if (duct_noise_hs_write_msg1_xk(r.hr, r.p1, sizeof out, out, &n)
@@ -459,7 +461,7 @@ static const char *sc_order(void)
         err = "message 3 did not complete the exchange";
     if (!err && (!duct_noise_hs_split(r.hi, &t) || !duct_noise_hs_exporter(r.hr, out)))
         err = "the ends did not split after message 3";
-    duct_noise_transport_destroy(&t);
+    duct_noise_transport_destroy(t);
     run_close(&r);
     if (err)
         return err;

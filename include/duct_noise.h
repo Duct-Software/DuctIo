@@ -24,6 +24,8 @@
 #ifndef DUCT_NOISE_H
 #define DUCT_NOISE_H
 
+#include "duct_crypto.h"
+#include "duct_crypto_suite.h"
 #include "duct_seal_engine.h"
 #include "duct_types.h"
 
@@ -37,9 +39,6 @@ extern "C" {
 
 /** @brief X25519 key length, both halves. */
 static constexpr size_t duct_noise_key_size = 32u;
-
-/** @brief HMAC-SHA256 output, bytes. */
-static constexpr size_t duct_hmac_sha256_size = 32u;
 
 /** @brief X25519 keypair, raw 32-byte encoding both ends. */
 typedef struct duct_noise_keypair {
@@ -60,15 +59,84 @@ duct_nonnull(1, 2) duct_zero_regs bool
 duct_noise_keypair_from_priv(duct_noise_keypair_t *out,
                              const uint8_t priv[duct_noise_key_size]);
 
-/** @brief HMAC-SHA256 of @p data under @p key, written to @p out.
- *  A key up to @c INT_MAX bytes is valid, one longer than the hash's 64-byte
- *  block being hashed first, and a length of 0 is valid for the key and for the
- *  data, their pointers still non-null.
- *  @return false when @p key_len exceeds @c INT_MAX or OpenSSL fails.
- */
-[[nodiscard]] duct_nonnull(1, 3, 5) duct_zero_regs bool
-duct_hmac_sha256(const void *key, size_t key_len, const void *data, size_t data_len,
-                 uint8_t out[duct_hmac_sha256_size]);
+duct_nonnull(1, 2, 3, 4) duct_zero_regs bool
+duct_noise_keypair_generate_for(const duct_crypto_kex_t *kex,
+                                uint8_t *priv, uint8_t *pub, uint8_t *wire_pub);
+
+duct_nonnull(1, 2, 3, 4) duct_zero_regs bool
+duct_noise_keypair_from_priv_for(const duct_crypto_kex_t *kex,
+                                 const uint8_t *priv, uint8_t *pub, uint8_t *wire_pub);
+
+typedef enum duct_noise_tok : uint8_t {
+    tok_pat_end = 0,
+    tok_msg_end,
+    tok_e,
+    tok_s,
+    tok_es,
+    tok_se,
+    tok_ee,
+    tok_ss,
+    tok_psk,
+    tok_ekem,
+    tok_skem,
+    tok_ek,
+    tok_count,
+} duct_noise_tok_t;
+
+static_assert(sizeof(duct_noise_tok_t) == sizeof(uint8_t),
+    "duct_noise_tok_t width");
+
+typedef struct duct_noise_pattern_desc {
+    const char    *name;
+    uint8_t        pre_init;
+    uint8_t        pre_resp;
+    uint8_t        n_msgs;
+    bool           has_psk;
+    const uint8_t *tokens;
+} duct_noise_pattern_desc_t;
+
+typedef enum duct_noise_hs_fmt : uint8_t {
+    noise_hs_len2_be = 0,
+    noise_hs_raw,
+    noise_hs_dgram_frag,
+    noise_hs_fmt_count,
+} duct_noise_hs_fmt_t;
+
+static_assert(sizeof(duct_noise_hs_fmt_t) == sizeof(uint8_t),
+    "duct_noise_hs_fmt_t width");
+
+typedef enum duct_noise_tp_fmt : uint8_t {
+    noise_tp_len2_be_ctr8 = 0,
+    noise_tp_dgram_ctr4,
+    noise_tp_enc_len2_le,
+    noise_tp_fmt_count,
+} duct_noise_tp_fmt_t;
+
+static_assert(sizeof(duct_noise_tp_fmt_t) == sizeof(uint8_t),
+    "duct_noise_tp_fmt_t width");
+
+typedef enum duct_noise_mask_mode : uint8_t {
+    noise_mask_ephemeral = 0,
+    noise_mask_none,
+    noise_mask_mode_count,
+} duct_noise_mask_mode_t;
+
+static_assert(sizeof(duct_noise_mask_mode_t) == sizeof(uint8_t),
+    "duct_noise_mask_mode_t width");
+
+typedef struct duct_noise_wire_fmt {
+    duct_noise_hs_fmt_t    hs_fmt;
+    duct_noise_tp_fmt_t    tp_fmt;
+    duct_noise_mask_mode_t mask_mode;
+} duct_noise_wire_fmt_t;
+
+const duct_noise_pattern_desc_t *duct_noise_pattern_ikpsk2(void);
+const duct_noise_pattern_desc_t *duct_noise_pattern_xkpsk3(void);
+const duct_noise_pattern_desc_t *duct_noise_pattern_nx(void);
+const duct_noise_pattern_desc_t *duct_noise_pattern_xx(void);
+const duct_noise_pattern_desc_t *duct_noise_pattern_nn(void);
+const duct_noise_pattern_desc_t *duct_noise_pattern_ikhfspsk2(void);
+const duct_noise_pattern_desc_t *duct_noise_pattern_kem_ikpsk2(void);
 
 /** @brief Noise handshake pattern.
  *  The transcript starts from the pattern's full protocol name, so two ends
@@ -92,6 +160,15 @@ typedef struct duct_noise_suite {
     duct_noise_pattern_t pattern; /**< Pattern of a conn's first exchange.
                                     *  Zero is @c noise_pattern_ikpsk2; a rekey runs
                                     *  IKpsk2 under any value. */
+    const duct_noise_pattern_desc_t *pattern_desc;
+    const duct_crypto_hash_t        *hash;
+    const duct_crypto_aead_t        *aead;
+    const duct_crypto_kex_t         *dh;
+    const duct_crypto_kex_t         *dh_static;
+    const duct_crypto_kex_t         *kem;
+    duct_noise_wire_fmt_t            fmt;
+    uint16_t                         id;
+    const duct_noise_pattern_desc_t *rekey_pattern_desc;
 } duct_noise_suite_t;
 
 /** @brief Static keys, pre-shared key, admitted peers, opening packets and
@@ -234,6 +311,13 @@ typedef struct duct_noise_cfg {
      *  as first sent; a responder that holds it already takes it as a repeat.
      */
     uint16_t             hs_rto_ms;
+    duct_view_cu8        local_static_priv_ex;
+    duct_view_cu8        local_static_pub_ex;
+    duct_view_cu8        remote_static_pub_ex;
+    size_t               allowed_stride;
+    bool               (*verify_peer_ex)(void *ctx, duct_view_cu8 peer_pub);
+    bool               (*peer_psk_ex)(void *ctx, duct_view_cu8 peer_pub,
+                                      duct_view_u8 hello, uint8_t out_psk[duct_noise_key_size]);
 } duct_noise_cfg_t;
 
 /** @brief Noise engine vtbl whose PDUs lead with a 2-byte big-endian length.
@@ -269,6 +353,62 @@ const duct_seal_engine_vtbl_t *duct_noise_vtbl_dgram(void);
  *  0 keeps the default. No-op on @c nullptr @p out.
  */
 void duct_noise_vtbl_make(duct_seal_engine_vtbl_t *out, size_t hs_budget);
+
+[[nodiscard]] bool
+duct_noise_vtbl_for_suite(duct_seal_engine_vtbl_t *out, const duct_noise_suite_t *suite,
+                          bool dgram, size_t hs_budget);
+
+static constexpr size_t duct_noise_mux_key_size        = 16u;
+static constexpr size_t duct_noise_mux_plain_hdr_size  = 2u;
+static constexpr size_t duct_noise_mux_masked_hdr_size = 10u;
+
+typedef struct duct_noise_suite_entry {
+    duct_noise_suite_t suite;
+    duct_view_cu8      local_static_priv;
+    duct_view_cu8      local_static_pub;
+} duct_noise_suite_entry_t;
+
+typedef struct duct_noise_suite_table duct_noise_suite_table_t;
+typedef struct duct_noise_suite_hub   duct_noise_suite_hub_t;
+
+duct_noise_suite_table_t *
+duct_noise_suite_table_create(const duct_noise_suite_entry_t *entries, size_t count);
+
+void duct_noise_suite_table_destroy(duct_noise_suite_table_t *tbl);
+
+bool duct_noise_suite_table_retire(duct_noise_suite_table_t *tbl, uint16_t id);
+
+const duct_noise_suite_entry_t *
+duct_noise_suite_table_find(const duct_noise_suite_table_t *tbl, uint16_t id);
+
+duct_noise_suite_hub_t *duct_noise_suite_hub_create(duct_noise_suite_table_t *initial);
+
+bool duct_noise_suite_hub_swap(duct_noise_suite_hub_t *hub, duct_noise_suite_table_t *fresh);
+
+void duct_noise_suite_hub_destroy(duct_noise_suite_hub_t *hub);
+
+typedef struct duct_noise_mux_cfg {
+    const duct_noise_cfg_t   *base;
+    duct_noise_suite_table_t *table;
+    duct_noise_suite_hub_t   *hub;
+    uint16_t                  client_suite_id;
+    uint8_t                   mux_key[duct_noise_mux_key_size];
+    bool                      mask_suite_id;
+} duct_noise_mux_cfg_t;
+
+const duct_seal_engine_vtbl_t *duct_noise_mux_vtbl(void);
+const duct_seal_engine_vtbl_t *duct_noise_mux_vtbl_dgram(void);
+const duct_seal_engine_vtbl_t *duct_noise_mux_vtbl_stream_self_frame(void);
+
+void duct_noise_mux_vtbl_make(duct_seal_engine_vtbl_t *out,
+                              bool dgram, bool self_frame,
+                              size_t hs_budget, size_t pdu_overhead);
+
+[[nodiscard]] bool
+duct_noise_mux_vtbl_for_table(duct_seal_engine_vtbl_t *out,
+                              const duct_noise_suite_table_t *tbl,
+                              bool dgram, bool self_frame, bool masked,
+                              size_t hs_budget);
 
 #ifdef __cplusplus
 }

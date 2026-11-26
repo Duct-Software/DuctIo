@@ -28,8 +28,8 @@
 #include <string.h>
 
 typedef struct {
-    duct_noise_transport_t cli,
-                           srv;
+    duct_noise_transport_t *cli,
+                           *srv;
 } pair_t;
 
 /** @brief Run IKpsk2 in memory and split both ends, compact or not. */
@@ -53,15 +53,16 @@ static bool pair_open(pair_t *p, bool compact)
            && duct_noise_hs_split(hr, &p->srv);
     duct_noise_hs_destroy(hi);
     duct_noise_hs_destroy(hr);
-    if (compact)
-        p->cli.counter_size = p->srv.counter_size = duct_noise_counter_compact_size;
+    if (ok && compact)
+        p->cli->counter_size = p->srv->counter_size = duct_noise_counter_compact_size;
     return ok;
 }
 
 static void pair_close(pair_t *p)
 {
-    duct_noise_transport_destroy(&p->cli);
-    duct_noise_transport_destroy(&p->srv);
+    duct_noise_transport_destroy(p->cli);
+    duct_noise_transport_destroy(p->srv);
+    *p = (pair_t){};
 }
 
 /** @brief Seal the pattern for message @p i on @p from. */
@@ -101,23 +102,23 @@ static const char *sc_size(void)
         return "the handshake did not run";
     const char *err = nullptr;
     uint8_t a[64], b[64];
-    compact.cli.send_counter = UINT64_C(0xAABBCCDD11223344);
-    full.cli.send_counter = UINT64_C(0xAABBCCDD11223344);
-    size_t lc = seal_msg(&compact.cli, 1u, a, sizeof a),
-           lf = seal_msg(&full.cli, 1u, b, sizeof b);
+    compact.cli->send_counter = UINT64_C(0xAABBCCDD11223344);
+    full.cli->send_counter = UINT64_C(0xAABBCCDD11223344);
+    size_t lc = seal_msg(compact.cli, 1u, a, sizeof a),
+           lf = seal_msg(full.cli, 1u, b, sizeof b);
     if (lf != 8u + 24u + duct_noise_tag_size || lc != 4u + 24u + duct_noise_tag_size)
         err = "a compact message does not cost 4 counter bytes against the full 8";
-    else if (duct_noise_transport_seal_size_of(&compact.cli, 24u) != lc
-             || duct_noise_transport_seal_size_of(&full.cli, 24u) != lf)
+    else if (duct_noise_transport_seal_size_of(compact.cli, 24u) != lc
+             || duct_noise_transport_seal_size_of(full.cli, 24u) != lf)
         err = "the sealed size a transport reports is not the one it writes";
     else if (a[0] == 0x44u && a[1] == 0x33u && a[2] == 0x22u && a[3] == 0x11u)
         err = "the compact counter rode the wire uncovered";
     else if (b[4] == 0xDDu && b[5] == 0xCCu && b[6] == 0xBBu && b[7] == 0xAAu)
         err = "the full counter's high half rode the wire uncovered";
     uint8_t tiny[4 + duct_noise_tag_size];
-    if (!err && duct_noise_transport_seal(&compact.cli, nullptr, 0u, sizeof tiny - 1u, tiny))
+    if (!err && duct_noise_transport_seal(compact.cli, nullptr, 0u, sizeof tiny - 1u, tiny))
         err = "a compact seal wrote into a buffer a byte short of its own size";
-    if (!err && !duct_noise_transport_seal(&compact.cli, nullptr, 0u, sizeof tiny, tiny))
+    if (!err && !duct_noise_transport_seal(compact.cli, nullptr, 0u, sizeof tiny, tiny))
         err = "a compact empty message did not fit the size it reports";
     pair_close(&full);
     pair_close(&compact);
@@ -133,15 +134,15 @@ static const char *sc_order(void)
     uint8_t m[10][64];
     size_t len[10];
     for (unsigned i = 0u; i < 10u; ++i)
-        len[i] = seal_msg(&p.cli, i, m[i], sizeof m[i]);
+        len[i] = seal_msg(p.cli, i, m[i], sizeof m[i]);
     for (unsigned i = 10u; i-- > 0u;) {
-        if (!takes(&p.srv, m[i], len[i], i)) {
+        if (!takes(p.srv, m[i], len[i], i)) {
             err = "a message arriving out of order was refused";
             break;
         }
     }
     for (unsigned i = 0u; !err && i < 10u; ++i)
-        if (!refuses(&p.srv, m[i], len[i]))
+        if (!refuses(p.srv, m[i], len[i]))
             err = "a replay of a compact message was accepted";
     pair_close(&p);
     return err;
@@ -155,8 +156,8 @@ static const char *sc_loss(void)
     const char *err = nullptr;
     uint8_t m[64];
     for (unsigned i = 0u; !err && i < 3000u; ++i) {
-        size_t n = seal_msg(&p.cli, i, m, sizeof m);
-        if (i % 7u == 3u && !takes(&p.srv, m, n, i))
+        size_t n = seal_msg(p.cli, i, m, sizeof m);
+        if (i % 7u == 3u && !takes(p.srv, m, n, i))
             err = "a message behind a gap of lost ones was refused";
     }
     pair_close(&p);
@@ -171,18 +172,18 @@ static const char *sc_wrap(void)
     const char *err = nullptr;
     uint8_t m[8][64];
     size_t len[8];
-    p.cli.send_counter = UINT64_C(0xFFFFFFFE);
+    p.cli->send_counter = UINT64_C(0xFFFFFFFE);
     for (unsigned i = 0u; i < 8u; ++i)
-        len[i] = seal_msg(&p.cli, i, m[i], sizeof m[i]);
+        len[i] = seal_msg(p.cli, i, m[i], sizeof m[i]);
     /* Counters 0xFFFFFFFE, 0xFFFFFFFF, then 0x100000000 up to 0x100000005. */
     for (unsigned i = 0u; !err && i < 6u; ++i)
-        if (!takes(&p.srv, m[i], len[i], i))
+        if (!takes(p.srv, m[i], len[i], i))
             err = "the counter was lost crossing 2^32";
-    if (!err && p.srv.replay_top != UINT64_C(0x100000003))
+    if (!err && p.srv->replay_top != UINT64_C(0x100000003))
         err = "the receiver's top did not follow the counter past 2^32";
-    if (!err && !refuses(&p.srv, m[0], len[0]))
+    if (!err && !refuses(p.srv, m[0], len[0]))
         err = "a replay of a message from before the wrap was taken";
-    if (!err && !takes(&p.srv, m[7], len[7], 7u))
+    if (!err && !takes(p.srv, m[7], len[7], 7u))
         err = "a message ahead of the receiver's top was refused";
     pair_close(&p);
     if (err)
@@ -190,13 +191,13 @@ static const char *sc_wrap(void)
 
     if (!pair_open(&p, true))
         return "the handshake did not run";
-    p.cli.send_counter = UINT64_C(0xFFFFFFFD);
+    p.cli->send_counter = UINT64_C(0xFFFFFFFD);
     for (unsigned i = 0u; i < 5u; ++i)
-        len[i] = seal_msg(&p.cli, i, m[i], sizeof m[i]);
+        len[i] = seal_msg(p.cli, i, m[i], sizeof m[i]);
     /* 0xFFFFFFFD, 0xFFFFFFFE, 0xFFFFFFFF, 0x100000000, 0x100000001. */
-    if (!takes(&p.srv, m[2], len[2], 2u) || !takes(&p.srv, m[4], len[4], 4u)
-        || !takes(&p.srv, m[3], len[3], 3u) || !takes(&p.srv, m[1], len[1], 1u)
-        || !takes(&p.srv, m[0], len[0], 0u))
+    if (!takes(p.srv, m[2], len[2], 2u) || !takes(p.srv, m[4], len[4], 4u)
+        || !takes(p.srv, m[3], len[3], 3u) || !takes(p.srv, m[1], len[1], 1u)
+        || !takes(p.srv, m[0], len[0], 0u))
         err = "a late message was not placed on its own side of the wrap";
     pair_close(&p);
     return err;
@@ -209,35 +210,35 @@ static const char *sc_far(void)
         return "the handshake did not run";
     const char *err = nullptr;
     uint8_t m[64], jumped[64];
-    size_t n = seal_msg(&p.cli, 0u, m, sizeof m);
-    if (!takes(&p.srv, m, n, 0u)) {
+    size_t n = seal_msg(p.cli, 0u, m, sizeof m);
+    if (!takes(p.srv, m, n, 0u)) {
         pair_close(&p);
         return "the first message was refused";
     }
-    uint64_t top = p.srv.replay_top,
-             resume = p.cli.send_counter;
+    uint64_t top = p.srv->replay_top,
+             resume = p.cli->send_counter;
     static const uint64_t beyond[] = {
         UINT64_C(0x80000000), UINT64_C(0x80000005), UINT64_C(0xC0000000),
         UINT64_C(0xFFFFFFFF), UINT64_C(0x100000000), UINT64_C(0x100000007),
     };
     for (size_t i = 0u; !err && i < sizeof beyond / sizeof beyond[0]; ++i) {
-        p.cli.send_counter = top + beyond[i];
-        size_t nf = seal_msg(&p.cli, 1u, jumped, sizeof jumped);
-        if (takes(&p.srv, jumped, nf, 1u))
+        p.cli->send_counter = top + beyond[i];
+        size_t nf = seal_msg(p.cli, 1u, jumped, sizeof jumped);
+        if (takes(p.srv, jumped, nf, 1u))
             err = "a message 2^31 counters or more ahead of the top was taken under a counter the sender never used";
-        else if (p.srv.replay_top != top)
+        else if (p.srv->replay_top != top)
             err = "a refused far message moved the receiver's window";
     }
     if (!err) {
-        p.cli.send_counter = resume;
-        n = seal_msg(&p.cli, 2u, m, sizeof m);
-        if (!takes(&p.srv, m, n, 2u))
+        p.cli->send_counter = resume;
+        n = seal_msg(p.cli, 2u, m, sizeof m);
+        if (!takes(p.srv, m, n, 2u))
             err = "the stream behind a refused far message was refused too";
     }
     if (!err) {
-        p.cli.send_counter = p.srv.replay_top + UINT64_C(0x7FFFFFFF);
-        n = seal_msg(&p.cli, 3u, m, sizeof m);
-        if (!takes(&p.srv, m, n, 3u))
+        p.cli->send_counter = p.srv->replay_top + UINT64_C(0x7FFFFFFF);
+        n = seal_msg(p.cli, 3u, m, sizeof m);
+        if (!takes(p.srv, m, n, 3u))
             err = "a message just under 2^31 counters ahead of the top was refused";
     }
     pair_close(&p);
@@ -251,27 +252,27 @@ static const char *sc_forged(void)
         return "the handshake did not run";
     const char *err = nullptr;
     uint8_t m[64], bad[64];
-    size_t n = seal_msg(&p.cli, 0u, m, sizeof m);
-    if (!takes(&p.srv, m, n, 0u)) {
+    size_t n = seal_msg(p.cli, 0u, m, sizeof m);
+    if (!takes(p.srv, m, n, 0u)) {
         pair_close(&p);
         return "the first message was refused";
     }
-    n = seal_msg(&p.cli, 1u, m, sizeof m);
-    uint64_t top = p.srv.replay_top;
+    n = seal_msg(p.cli, 1u, m, sizeof m);
+    uint64_t top = p.srv->replay_top;
     for (size_t at = 0u; at < n && !err; ++at) {
         memcpy(bad, m, n);
         bad[at] ^= 0x01u;
-        if (!refuses(&p.srv, bad, n))
+        if (!refuses(p.srv, bad, n))
             err = "a message with one bit changed was accepted";
-        else if (p.srv.replay_top != top)
+        else if (p.srv->replay_top != top)
             err = "a forged message moved the receiver's window";
     }
-    if (!err && !takes(&p.srv, m, n, 1u))
+    if (!err && !takes(p.srv, m, n, 1u))
         err = "the genuine message was refused after the forged ones";
-    if (!err && !refuses(&p.srv, m, n - 1u))
+    if (!err && !refuses(p.srv, m, n - 1u))
         err = "a truncated message was accepted";
     uint8_t shorty[3] = {};
-    if (!err && !refuses(&p.srv, shorty, sizeof shorty))
+    if (!err && !refuses(p.srv, shorty, sizeof shorty))
         err = "a message shorter than the counter and the tag was accepted";
     pair_close(&p);
     return err;
@@ -283,19 +284,19 @@ static const char *sc_mixed(void)
     if (!pair_open(&p, true))
         return "the handshake did not run";
     uint8_t m[64];
-    p.srv.counter_size = duct_noise_counter_size;
-    size_t n = seal_msg(&p.cli, 0u, m, sizeof m);
+    p.srv->counter_size = duct_noise_counter_size;
+    size_t n = seal_msg(p.cli, 0u, m, sizeof m);
     const char *err = nullptr;
-    if (!refuses(&p.srv, m, n))
+    if (!refuses(p.srv, m, n))
         err = "a full end took a compact end's message";
     pair_close(&p);
     if (err)
         return err;
     if (!pair_open(&p, false))
         return "the handshake did not run";
-    p.srv.counter_size = duct_noise_counter_compact_size;
-    n = seal_msg(&p.cli, 0u, m, sizeof m);
-    if (!refuses(&p.srv, m, n))
+    p.srv->counter_size = duct_noise_counter_compact_size;
+    n = seal_msg(p.cli, 0u, m, sizeof m);
+    if (!refuses(p.srv, m, n))
         err = "a compact end took a full end's message";
     pair_close(&p);
     return err;

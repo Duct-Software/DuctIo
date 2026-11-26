@@ -61,11 +61,9 @@ static const char ping[] = "seal-prefix-ping";
 
 static uint8_t g_bulk[16384];
 
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 srv_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-             duct_view_u8 peek, [[maybe_unused]] duct_handle_t *out_tok,
-             [[maybe_unused]] duct_conn_id_t *out_conn_id,
-             void **out_user_ctx, [[maybe_unused]] size_t *out_lead)
+             duct_view_u8 peek)
 {
     if (peek.size >= sizeof probe_prefix) {
         auto at = (const uint8_t *)peek.data;
@@ -77,8 +75,7 @@ srv_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *pee
         if (memcmp(at, dial_prefix, sizeof dial_prefix) == 0)
             duct_atomic_store(&g_dial_seen, 1, release);
     }
-    *out_user_ctx = nullptr;
-    return resolve_new;
+    return (duct_preparse_answer_t){ .disp = resolve_new };
 }
 
 static duct_result_t

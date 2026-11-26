@@ -48,10 +48,13 @@ typedef struct duct_span          duct_span_t;
 /** @brief Kinds the io sweep gives back, each also the kind @c msg_kind_NAME. */
 #define duct_msg_sweep_io(X)                                              \
     X(attach_device) X(attach_fd) X(open_packet_fd) X(io_connect)         \
-    X(dgram_hop) X(pre_parse) X(listener_register) X(listener_close)
+    X(dgram_hop) X(pre_parse) X(listener_register) X(listener_close)      \
+    X(listener_protos)
 
 /** @brief Kinds the worker sweep gives back, each also the kind @c msg_kind_NAME. */
-#define duct_msg_sweep_ctrl(X) X(session_open) X(session_invoke) X(proto_post)
+#define duct_msg_sweep_ctrl(X)                                            \
+    X(session_open) X(session_invoke) X(proto_post)                       \
+    X(proto_disable) X(timer_start) X(connect_error)
 
 /** @brief Types an io trunk accepts: its sweep kinds, the plain @c attach_inter and the embedded
  *  @c dgram_tx_kick and @c rx_resume.
@@ -62,8 +65,8 @@ typedef struct duct_span          duct_span_t;
  *  to the trunk, and the plain @c conn_join, @c connect_error, @c leg_error and @c timer_start.
  */
 #define duct_msg_post_ctrl(X)                                             \
-    duct_msg_sweep_ctrl(X) X(pre_parse) X(conn_join) X(connect_error)     \
-    X(leg_error) X(timer_start) X(worker_post)
+    duct_msg_sweep_ctrl(X) X(pre_parse) X(conn_join)                      \
+    X(leg_error) X(worker_post)
 /** @} */
 
 /** @brief Kind of a message on an io trunk or worker ctrl stack, stored in @c duct_msg_t::arg.
@@ -661,8 +664,9 @@ duct_io_post_listener_register(duct_listener_t *listener, duct_listener_sync_t *
  *
  *  @return false on error — caller retains sole hold on @p sync.
  */
-duct_nonnull(3) bool
-duct_io_post_listener_close(unsigned io_id, duct_sock_t fd, duct_listener_sync_t *sync);
+duct_nonnull(4) bool
+duct_io_post_listener_close(unsigned io_id, duct_sock_t fd, uint64_t gen,
+                            duct_listener_sync_t *sync);
 
 /** @brief Send @p n already wire-packed @c x_udp_shared datagrams to
  *  @p listener's socket in as few syscalls as the platform allows.

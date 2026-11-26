@@ -528,8 +528,10 @@ duct_zero_regs duct_wire_t *duct_wire_create_sealed(const duct_sealed_wire_cfg_t
      * datagram-only engine carries none. pdu_hdr_size stays meaningful there:
      * s_tls_tx_bound budgets those bytes on either framing, the engine parsing
      * them itself inside unseal. */
-    duct_do_if(!dgram && (!engine->pdu_len || engine->pdu_hdr_size == 0u),
-              return nullptr);
+    bool self_frame = duct_has(engine->flags, fl_seal_stream_self_frame);
+    duct_do_if(self_frame && dgram, return nullptr);
+    duct_do_if(!dgram && !self_frame && (!engine->pdu_len || engine->pdu_hdr_size == 0u),
+               return nullptr);
     /* The lead opens the prefix of the side that writes it, the initiator's, or
      * reads it, the responder's, so that prefix has to hold a lead; an engine
      * without derive has no key to build one from. */
@@ -609,7 +611,7 @@ duct_zero_regs duct_wire_t *duct_wire_create_sealed(const duct_sealed_wire_cfg_t
             .inner = inner,
             .tx_bound = s_tls_tx_bound,
             .destroy = s_tls_wire_destroy,
-            .on_parse = s_tls_on_parse,
+            .on_parse = (!dgram && self_frame) ? nullptr : s_tls_on_parse,
             .on_pack = s_tls_on_pack,
             .parser_max = 0u,
             .codec_max = sizeof(duct_wire_codec_t),

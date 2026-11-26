@@ -284,6 +284,8 @@ typedef struct duct_unseal_ctx {
      */
     duct_result_t (*arm)(struct duct_unseal_ctx *self, uint32_t delay_ms);
 
+    size_t stream_consumed;
+
     /** @brief Set by @c unseal when an authenticated datagram arrived out of
      *  order (behind the engine's highest accepted sequence number). Cleared at
      *  the start of every @c unseal call. */

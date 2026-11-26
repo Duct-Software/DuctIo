@@ -299,7 +299,7 @@ typedef struct {
                                  * until that attempt fully succeeds. */
     union {
         duct_noise_hs_t        *hs;        /* valid while !established */
-        duct_noise_transport_t  transport; /* valid once established */
+        duct_noise_transport_t *transport; /* valid once established */
     };
 } vpn_session_state_t;
 
@@ -336,7 +336,7 @@ vpn_destroy_state([[maybe_unused]] duct_session_t *s, void *ctx, void *state)
     auto vst = (vpn_session_state_t *)state;
     duct_noise_hs_destroy(vst->rehandshake_hs);
     if (vst->established)
-        duct_noise_transport_destroy(&vst->transport);
+        duct_noise_transport_destroy(vst->transport);
     else
         duct_noise_hs_destroy(vst->hs);
     vpn_index_free(pctx->idx_table, vst->recv_index);
@@ -354,33 +354,34 @@ vpn_destroy_state([[maybe_unused]] duct_session_t *s, void *ctx, void *state)
  * saw — this is the whole roaming mechanism, already built, not something
  * this file adds to.
  */
-static duct_resolve_disposition_t
-vpn_preparse(void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek,
-            duct_handle_t *out_tok, duct_conn_id_t *out_conn_id,
-            [[maybe_unused]] void **out_user_ctx, [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+vpn_preparse(void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     auto pctx = (const vpn_proto_ctx_t *)ctx;
     auto p = (const uint8_t *)peek.data;
     if (peek.size < 1u)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     if (p[0] == vpn_type_handshake) {
         /* mac1 anti-DoS pre-check (W-4, see @file) — before any session,
          * index slot, or duct_noise_hs_t is allocated for this frame. */
-        duct_do_if(peek.size < 1u + vpn_mac1_size, return resolve_not_me);
+        duct_do_if(peek.size < 1u + vpn_mac1_size,
+                   return (duct_preparse_answer_t){ .disp = resolve_not_me });
         uint8_t expect[vpn_mac1_size];
         vpn_mac1_compute(pctx->mac1_key, p, peek.size - vpn_mac1_size, expect);
         duct_do_if(memcmp(expect, p + peek.size - vpn_mac1_size, vpn_mac1_size) != 0,
-                  return resolve_not_me);
-        return resolve_new;
+                  return (duct_preparse_answer_t){ .disp = resolve_not_me });
+        return (duct_preparse_answer_t){ .disp = resolve_new };
     }
     if (p[0] != vpn_type_transport || peek.size < 1u + vpn_index_size)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
 
     auto tok = vpn_index_lookup(pctx->idx_table, vpn_get_index(p + 1u));
-    duct_do_if(!tok, return resolve_not_me);
-    *out_tok = tok;
-    *out_conn_id = duct_conn_id_primary;
-    return resolve_join;
+    duct_do_if(!tok, return (duct_preparse_answer_t){ .disp = resolve_not_me });
+    return (duct_preparse_answer_t){
+        .disp    = resolve_join,
+        .conn_id = duct_conn_id_primary,
+        .tok     = tok,
+    };
 }
 
 /**
@@ -422,7 +423,7 @@ static void vpn_respond_owned(duct_response_t *out, void *buf, size_t len)
  * or failure means for session state. */
 static bool
 vpn_run_handshake(duct_noise_hs_t *hs, duct_view_u8 msg1, uint32_t recv_index,
-                  duct_noise_transport_t *out_transport, duct_response_t *out)
+                  duct_noise_transport_t **out_transport, duct_response_t *out)
 {
     /* remote_static/payload: required output params, deliberately unused
      * past this call — no allowlist/replay policy in this minimal pass (see
@@ -500,7 +501,7 @@ vpn_handle_handshake(vpn_session_state_t *vst, const duct_frame_t *frame, duct_r
 
     if (!vst->established) {
         duct_do_if(!vst->hs, return rc_drop);
-        duct_noise_transport_t t = {};
+        duct_noise_transport_t *t = nullptr;
         if (vpn_run_handshake(vst->hs, msg1, vst->recv_index, &t, out)) {
             vst->transport = t;
             vst->established = true;
@@ -516,12 +517,12 @@ vpn_handle_handshake(vpn_session_state_t *vst, const duct_frame_t *frame, duct_r
     vst->rehandshake_hs = duct_noise_hs_create(vst->server_kp, nullptr, vst->psk, false);
     duct_do_if(!vst->rehandshake_hs, return rc_drop);
 
-    duct_noise_transport_t t = {};
+    duct_noise_transport_t *t = nullptr;
     bool ok = vpn_run_handshake(vst->rehandshake_hs, msg1, vst->recv_index, &t, out);
     vst->rehandshake_hs = nullptr; /* vpn_run_handshake already destroyed it, success or not */
     duct_do_if(!ok, return rc_drop);
 
-    duct_noise_transport_destroy(&vst->transport);
+    duct_noise_transport_destroy(vst->transport);
     vst->transport = t;
     vpn_arm_reject_timer(vst, out);
     return rc_ok;
@@ -541,14 +542,14 @@ vpn_handle_transport(vpn_session_state_t *vst, const duct_frame_t *frame, duct_r
 
     uint8_t plain[512];
     size_t plain_len = 0u;
-    duct_do_if(!duct_noise_transport_unseal(&vst->transport, sealed_in,
+    duct_do_if(!duct_noise_transport_unseal(vst->transport, sealed_in,
                                             sizeof plain, plain, &plain_len),
               return rc_drop);
 
     size_t sealed_cap = duct_noise_transport_seal_size(plain_len);
     auto sealed = duct_at(duct_new(uint8_t, sealed_cap));
     duct_do_if(!sealed, return rc_drop);
-    size_t sealed_len = duct_noise_transport_seal(&vst->transport,
+    size_t sealed_len = duct_noise_transport_seal(vst->transport,
                                                   &(duct_view_u8){ plain, plain_len }, 1u,
                                                   sealed_cap, sealed);
     if (!sealed_len) {
@@ -681,7 +682,7 @@ int main(void)
                                  * a real deployment, from the server's public
                                  * key alone; one local suffices in this
                                  * single-process test. */
-    duct_noise_transport_t t_client = {}, t_client_rekeyed = {};
+    duct_noise_transport_t *t_client = nullptr, *t_client_rekeyed = nullptr;
     vpn_index_table_t idx_table = {};
     vpn_proto_ctx_t pctx = {};
     uint32_t recv_index = 0u, recv_index_rekeyed = 0u;
@@ -769,7 +770,7 @@ int main(void)
     for (unsigned round = 0u; round < 4u; ++round) {
         char plain[32];
         int plen = snprintf(plain, sizeof plain, "payload-%u", round);
-        err = s_client_round(fd, &t_client, recv_index, plain, (size_t)plen);
+        err = s_client_round(fd, t_client, recv_index, plain, (size_t)plen);
         if (err) goto cleanup;
     }
 
@@ -780,7 +781,7 @@ int main(void)
     close(fd);
     fd = uc_connect(th_port);
     if (fd == duct_sock_bad) { err = "roamed client reconnect failed"; goto cleanup; }
-    err = s_client_round(fd, &t_client, recv_index, "payload-roamed", 14u);
+    err = s_client_round(fd, t_client, recv_index, "payload-roamed", 14u);
     if (err) goto cleanup;
     printf("noise_tunnel: roamed to a new local port, session continued\n");
 
@@ -798,7 +799,7 @@ int main(void)
     if (!duct_noise_hs_split(hs_i, &t_client_rekeyed)) { err = "re-handshake client split failed"; goto cleanup; }
     duct_noise_hs_destroy(hs_i);
     hs_i = nullptr;
-    err = s_client_round(fd, &t_client_rekeyed, recv_index, "payload-rekeyed", 15u);
+    err = s_client_round(fd, t_client_rekeyed, recv_index, "payload-rekeyed", 15u);
     if (err) goto cleanup;
     printf("noise_tunnel: re-handshake after established succeeded, fresh keys work\n");
 
@@ -854,7 +855,7 @@ int main(void)
         probe[0] = vpn_type_transport;
         vpn_put_index(probe + 1u, recv_index);
         static const char msg[] = "probe";
-        size_t sealed_len = duct_noise_transport_seal(&t_client_rekeyed,
+        size_t sealed_len = duct_noise_transport_seal(t_client_rekeyed,
             &(duct_view_u8){ (void *)msg, sizeof(msg) - 1u }, 1u, 64u, probe + 1u + vpn_index_size);
         if (!sealed_len) { err = "post-reject-timeout probe seal failed"; goto cleanup; }
         if (uc_send(fd, probe, 1u + vpn_index_size + sealed_len) != 0) {
@@ -869,8 +870,8 @@ int main(void)
     printf("noise_tunnel: session closed on Reject-After-Time with no rekey, as expected\n");
 
 cleanup:
-    duct_noise_transport_destroy(&t_client);
-    duct_noise_transport_destroy(&t_client_rekeyed);
+    duct_noise_transport_destroy(t_client);
+    duct_noise_transport_destroy(t_client_rekeyed);
     duct_noise_hs_destroy(hs_i);
     if (fd != duct_sock_bad) close(fd);
     if (spoof_fd != duct_sock_bad) close(spoof_fd);

@@ -109,8 +109,9 @@ s_tier(const char *path)
     if (s_under(path, "src/session/") || s_base_is(path, "duct_session") ||
         s_base_is(path, "duct_stream") || s_base_is(path, "duct_join"))
         return tier_session;
-    if (s_under(path, "src/wire/") || s_base_is(path, "duct_wire") ||
-        s_base_is(path, "duct_tls") || s_base_is(path, "duct_noise"))
+    if (s_under(path, "src/wire/") || s_under(path, "src/ossl/") ||
+        s_base_is(path, "duct_wire") || s_base_is(path, "duct_tls") ||
+        s_base_is(path, "duct_noise"))
         return tier_wire;
     if (s_base_is(path, "duct_io") || s_base_is(path, "duct_frame_rx") ||
         s_base_is(path, "duct_listener") || s_base_is(path, "duct_pre_conn"))

@@ -153,7 +153,7 @@ static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
 
     const char *err = nullptr;
     duct_noise_hs_t *hs = nullptr;
-    duct_noise_transport_t tp = {};
+    duct_noise_transport_t *tp = nullptr;
     uint8_t buf[2048],
             out[2048],
             learned[duct_noise_key_size],
@@ -230,12 +230,12 @@ static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
         err = "the client's key confirmation never arrived";
         goto done;
     }
-    if (!duct_noise_transport_unseal(&tp, (duct_view_u8){ buf, len }, sizeof out, out, &plen))
+    if (!duct_noise_transport_unseal(tp, (duct_view_u8){ buf, len }, sizeof out, out, &plen))
         err = "the key confirmation did not unseal";
 
 done:
     duct_noise_hs_destroy(hs);
-    duct_noise_transport_destroy(&tp);
+    duct_noise_transport_destroy(tp);
     duct_sock_close(fd);
     return err;
 }

@@ -20,7 +20,8 @@ if(NOT DUCT_WITH_NOISE)
 endif()
 if(NOT DUCT_WITH_OPENSSL)
     list(REMOVE_ITEM _ductio_public_headers
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/duct_tls_openssl.h")
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/duct_tls_openssl.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/duct_crypto_ossl.h")
 endif()
 if(NOT _ductio_public_headers)
     message(FATAL_ERROR

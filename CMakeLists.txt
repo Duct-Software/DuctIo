@@ -57,7 +57,8 @@ duct_collect_src_sources(
 
 if(NOT DUCT_WITH_OPENSSL)
     list(REMOVE_ITEM DUCTIO_SRC
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/wire/duct_tls_openssl.c")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ossl/duct_tls_openssl.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ossl/duct_crypto_ossl.c")
 endif()
 
 if(NOT DUCT_WITH_NOISE)
@@ -122,10 +123,13 @@ else()
     target_compile_definitions(ductio PRIVATE DUCT_RIO_FORCE_DISABLE=0)
 endif()
 
-if(DUCT_WITH_OPENSSL OR DUCT_WITH_NOISE)
+if(DUCT_WITH_OPENSSL)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(ductio PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-endif()    
+    target_compile_definitions(ductio PRIVATE DUCT_BUILD_WITH_OPENSSL=1)
+else()
+    target_compile_definitions(ductio PRIVATE DUCT_BUILD_WITH_OPENSSL=0)
+endif()
 
 target_include_directories(ductio
     PUBLIC

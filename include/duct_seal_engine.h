@@ -37,6 +37,7 @@ typedef enum duct_seal_flags : uint8_t {
     fl_seal_dgram_ok = 1u << 1, /**< Engine supports out-of-order and lossy
                                   *  datagram delivery via per-PDU sequence numbers
                                   *  and anti-replay checks. */
+    fl_seal_stream_self_frame = 1u << 2,
 } duct_seal_flags_t;
 
 static_assert(sizeof(duct_seal_flags_t) == sizeof(uint8_t),

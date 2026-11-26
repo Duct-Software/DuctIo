@@ -442,7 +442,7 @@ static const char *nd_forgery(duct_engine_t *io, const duct_noise_keypair_t *srv
 
     const char *err = nullptr;
     duct_proto_t *proto = nullptr;
-    duct_noise_transport_t tp = {};
+    duct_noise_transport_t *tp = nullptr;
     duct_noise_hs_t *hs = nullptr;
     uint8_t buf[512];
     struct sockaddr_in peer = {};
@@ -522,7 +522,7 @@ static const char *nd_forgery(duct_engine_t *io, const duct_noise_keypair_t *srv
     }
 
     {
-        size_t sealed = duct_noise_transport_seal(&tp,
+        size_t sealed = duct_noise_transport_seal(tp,
             &(duct_view_u8){ (void *)probe, sizeof probe - 1u }, 1u,
             sizeof buf - 1u - nd_prefix, buf + 1u + nd_prefix);
         if (!sealed) { err = "probe seal failed"; goto done; }
@@ -541,7 +541,7 @@ static const char *nd_forgery(duct_engine_t *io, const duct_noise_keypair_t *srv
 
 done:
     duct_noise_hs_destroy(hs);
-    duct_noise_transport_destroy(&tp);
+    duct_noise_transport_destroy(tp);
     duct_sock_close(fd);
     return err;
 }
@@ -897,7 +897,7 @@ static const char *nd_open_from(duct_engine_t *io, duct_proto_t *cli,
 
     const char *err = nullptr;
     duct_noise_hs_t *hs = nullptr;
-    duct_noise_transport_t tp = {};
+    duct_noise_transport_t *tp = nullptr;
     struct sockaddr_in peer = {};
     uint8_t buf[2048];
     ssize_t got = 0;
@@ -950,11 +950,11 @@ static const char *nd_open_from(duct_engine_t *io, duct_proto_t *cli,
         err = "responder connect failed";
         goto done;
     }
-    err = nd_open_recv(fd, &tp);
+    err = nd_open_recv(fd, tp);
 
 done:
     duct_noise_hs_destroy(hs);
-    duct_noise_transport_destroy(&tp);
+    duct_noise_transport_destroy(tp);
     duct_sock_close(fd);
     return err;
 }
@@ -995,7 +995,7 @@ static const char *nd_run(uint16_t port,
         return "client socket failed";
 
     const char *err = nullptr;
-    duct_noise_transport_t tp = {};
+    duct_noise_transport_t *tp = nullptr;
     uint8_t buf[512];
     ssize_t got = 0;
     size_t len = 0u;
@@ -1043,7 +1043,7 @@ static const char *nd_run(uint16_t port,
     for (unsigned round = 0u; round < 3u; ++round) {
         char plain[32];
         int plen = snprintf(plain, sizeof plain, "dgram-round-%u", round);
-        size_t sealed = duct_noise_transport_seal(&tp,
+        size_t sealed = duct_noise_transport_seal(tp,
             &(duct_view_u8){ plain, (size_t)plen }, 1u, sizeof buf - nd_prefix,
             buf + nd_prefix);
         if (!sealed) { err = "seal failed"; goto done; }
@@ -1060,7 +1060,7 @@ static const char *nd_run(uint16_t port,
         }
         char back[64];
         size_t back_len = 0u;
-        if (!duct_noise_transport_unseal(&tp,
+        if (!duct_noise_transport_unseal(tp,
                 (duct_view_u8){ buf + nd_prefix, (size_t)got - nd_prefix },
                 sizeof back, (uint8_t *)back, &back_len)) {
             err = "echo unseal failed";
@@ -1103,7 +1103,7 @@ static const char *nd_run(uint16_t port,
 
     {
         static const char after[] = "after-oversize";
-        size_t sealed = duct_noise_transport_seal(&tp,
+        size_t sealed = duct_noise_transport_seal(tp,
             &(duct_view_u8){ (void *)after, sizeof after - 1u }, 1u,
             sizeof buf - nd_prefix, buf + nd_prefix);
         if (!sealed) { err = "post-oversize seal failed"; goto done; }
@@ -1120,7 +1120,7 @@ static const char *nd_run(uint16_t port,
 
 done:
     duct_noise_hs_destroy(hs);
-    duct_noise_transport_destroy(&tp);
+    duct_noise_transport_destroy(tp);
     duct_sock_close(fd);
     return err;
 }
@@ -1196,7 +1196,7 @@ static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_keypair_t *
 
     const char *err = nullptr;
     duct_noise_hs_t *hs = nullptr;
-    duct_noise_transport_t tp = {};
+    duct_noise_transport_t *tp = nullptr;
     struct sockaddr_in peer = {};
     uint8_t buf[512],
             plain[512];
@@ -1233,12 +1233,12 @@ static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_keypair_t *
     if (err) goto done;
     if (!duct_noise_hs_split(hs, &tp)) { err = "responder split failed"; goto done; }
     /* The datagram form leads its PDU with the counter's low four bytes. */
-    tp.counter_size = duct_noise_counter_compact_size;
+    tp->counter_size = duct_noise_counter_compact_size;
 
     do {
         got = nd_peer_recv(fd, buf, sizeof buf, &peer);
         if (got <= 0
-            || !duct_noise_transport_unseal(&tp, (duct_view_u8){ buf, (size_t)got },
+            || !duct_noise_transport_unseal(tp, (duct_view_u8){ buf, (size_t)got },
                                             sizeof plain, plain, &plen)) {
             err = "a datagram did not unseal as one bare PDU";
             goto done;
@@ -1248,7 +1248,7 @@ static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_keypair_t *
         err = "the client's first payload came out altered";
         goto done;
     }
-    len = duct_noise_transport_seal(&tp, &(duct_view_u8){ plain, plen }, 1u, sizeof buf, buf);
+    len = duct_noise_transport_seal(tp, &(duct_view_u8){ plain, plen }, 1u, sizeof buf, buf);
     if (!len || sendto(fd, (char *)buf, (int)len, 0, (struct sockaddr *)&peer,
                        sizeof peer) < 0) {
         err = "echo send failed";
@@ -1259,7 +1259,7 @@ static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_keypair_t *
 
 done:
     duct_noise_hs_destroy(hs);
-    duct_noise_transport_destroy(&tp);
+    duct_noise_transport_destroy(tp);
     duct_sock_close(fd);
     return err;
 }

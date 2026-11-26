@@ -158,11 +158,9 @@ static duct_result_t on_timer([[maybe_unused]] duct_session_t *s,
 }
 
 /** @brief Write the shard of the I/O thread that classifies a connection. */
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 on_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-            [[maybe_unused]] duct_view_u8 peek, [[maybe_unused]] duct_handle_t *out_tok,
-            [[maybe_unused]] duct_conn_id_t *out_conn_id, [[maybe_unused]] void **out_user_ctx,
-            [[maybe_unused]] size_t *out_lead)
+            [[maybe_unused]] duct_view_u8 peek)
 {
     tally_t *shard = duct_stats_shard(g_st);
     if (shard) {
@@ -170,7 +168,7 @@ on_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer
         duct_stat_add(shard, up, 100u);
     }
     duct_atomic_fetch(add, &g_io_calls, 1, release);
-    return resolve_reject;
+    return (duct_preparse_answer_t){ .disp = resolve_reject };
 }
 
 static const duct_stat_field_t tally_fields[] = {

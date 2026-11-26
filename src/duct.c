@@ -14,6 +14,7 @@
 #include "duct_dgram_rec.h"
 #include "duct_xport.h"
 #include "duct_worker.h"
+#include "duct_proto.h"
 #include "duct_relay.h"
 #include "duct_host.h"
 #include "duct_listener.h"
@@ -268,8 +269,11 @@ duct_engine_t *duct_engine_launch(const duct_engine_cfg_t *cfg)
     atomic_init(&e->wait_inflight, 0u);
     atomic_init(&e->stats, nullptr);
     duct_atomic_store(&s_stop_requested, 0u, release);
-    for (unsigned i = 0u; i < duct_runtime_max_listeners; ++i)
+    for (unsigned i = 0u; i < duct_runtime_max_listeners; ++i) {
         atomic_init(&e->listener_regs[i].fd, duct_sock_bad);
+        atomic_init(&e->listener_regs[i].io_id, 0u);
+        atomic_init(&e->listener_regs[i].gen, 0u);
+    }
     e->n_io = cfg->io_threads;
     e->n_workers = cfg->workers;
     duct_host_init(&cfg->host);
@@ -425,6 +429,20 @@ duct_result_t duct_listener_close(duct_engine_t *e, duct_sock_t fd)
     duct_do_if(!e, return rc_invalid_arg);
     duct_listener_route_t route = { .regs = e->listener_regs };
     return duct_listener_route_close(&route, fd);
+}
+
+duct_result_t duct_listener_protos_set(duct_engine_t *e, duct_sock_t fd,
+                                       const duct_proto_t *const *protos, unsigned n)
+{
+    duct_do_if(!e || !protos || n == 0u || fd == duct_sock_bad, return rc_invalid_arg);
+    bool on_engine = duct_worker_self() != conn_worker_none || duct_io_is_self();
+    duct_do_if(on_engine, return rc_invalid_order);
+    bool acquired = s_sync_inflight_acquire(e);
+    duct_do_if(!acquired, return rc_invalid_order);
+    duct_listener_route_t route = { .regs = e->listener_regs };
+    duct_result_t rc = duct_listener_route_protos_set(&route, fd, protos, n);
+    s_sync_inflight_release(e);
+    return rc;
 }
 
 /** @brief Trampoline that closes a session from an invoke.
@@ -625,9 +643,15 @@ duct_result_t duct_io_connect_worker(duct_engine_t *e, const char *addr, duct_pr
         return rc_invalid_arg;
     if (duct_atomic_load(&e->state, acquire) != engine_state_running)
         return rc_invalid_order;
+    if (!duct_proto_hold_root(proto))
+        return rc_invalid_order;
     unsigned io_id = duct_atomic_fetch(add, &e->connect_rr, 1u, relaxed)
                    % e->n_io;
-    return duct_connect_start(io_id, addr, &seed, duct_proto_cfg_of(proto)->connect_timeout_ms);
+    duct_result_t rc = duct_connect_start(io_id, addr, &seed,
+                                          duct_proto_cfg_of(proto)->connect_timeout_ms);
+    if (rc != rc_ok)
+        duct_proto_release(proto);
+    return rc;
 }
 
 /** @brief Judge an attach over a packet fd: @c rc_ok, or the refusal the entry returns. */
@@ -649,8 +673,15 @@ duct_result_t duct_io_attach_packet_fd(duct_engine_t *e, duct_sock_t fd, duct_pr
         duct_sock_close(fd);
         return refusal;
     }
+    if (!duct_proto_hold_root(proto)) {
+        duct_sock_close(fd);
+        return rc_invalid_order;
+    }
     unsigned io_id = duct_atomic_fetch(add, &e->connect_rr, 1u, relaxed) % e->n_io;
-    return duct_io_post_open_packet_fd(io_id, fd, proto, user_ctx) ? rc_ok : rc_no_memory;
+    if (duct_io_post_open_packet_fd(io_id, fd, proto, user_ctx))
+        return rc_ok;
+    duct_proto_release(proto);
+    return rc_no_memory;
 }
 
 static bool s_pick_worker(duct_engine_t *e, unsigned worker, unsigned *out)
@@ -676,10 +707,15 @@ duct_result_t duct_timer_start(duct_engine_t *e, duct_proto_t *proto, void *user
     duct_do_if(!cfg->on_timer || of, return rc_invalid_arg);
     if (duct_atomic_load(&e->state, acquire) != engine_state_running)
         return rc_invalid_order;
+    if (!duct_proto_hold_root(proto))
+        return rc_invalid_order;
     /* No session ties the timer to a worker, so workers take them in turn. */
     unsigned worker_id = 0u;
     s_pick_worker(e, duct_worker_any, &worker_id);
-    return duct_worker_post_timer_start(worker_id, proto, user_ctx, delay_us, arg);
+    duct_result_t rc = duct_worker_post_timer_start(worker_id, proto, user_ctx, delay_us, arg);
+    if (rc != rc_ok)
+        duct_proto_release(proto);
+    return rc;
 }
 
 duct_result_t duct_worker_post(duct_engine_t *e, unsigned worker,
@@ -713,6 +749,33 @@ duct_result_t duct_proto_post(duct_engine_t *e, unsigned worker,
                 duct_proto_release(proto);
         }
     }
+    s_sync_inflight_release(e);
+    return rc;
+}
+
+duct_result_t duct_proto_disable(duct_engine_t *e, duct_proto_t *proto,
+                                 duct_close_reason_t reason,
+                                 duct_proto_off_fn done, void *ctx)
+{
+    duct_do_if(!e || !proto, return rc_invalid_arg);
+    if (!s_sync_inflight_acquire(e))
+        return rc_invalid_order;
+    bool entered = false;
+    duct_result_t rc = duct_proto_disable_begin(proto, done, ctx, &entered);
+    if (rc != rc_ok || !entered) {
+        s_sync_inflight_release(e);
+        return rc;
+    }
+    for (unsigned w = 0u; w < e->n_workers; ++w) {
+        duct_proto_hold(proto);
+        duct_result_t post_rc = duct_worker_post_proto_disable(w, proto, reason);
+        if (post_rc != rc_ok) {
+            duct_proto_release(proto);
+            if (rc == rc_ok)
+                rc = post_rc;
+        }
+    }
+    duct_proto_release(proto);
     s_sync_inflight_release(e);
     return rc;
 }

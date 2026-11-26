@@ -29,6 +29,7 @@
 #include "duct_relay.h"
 #include "duct_dgram_out.h"
 #include "duct_protocol.h"
+#include "duct_proto.h"
 #include "duct_session.h"
 #include "duct_stats.h"
 #include "duct_span.h"
@@ -2147,6 +2148,23 @@ static duct_exec_rc_t s_dispatch_one_frame(duct_worker_t *w, duct_conn_t *conn,
 static duct_exec_rc_t s_dispatch_sealed_frame(duct_worker_t *w, duct_conn_t *conn,
     duct_session_t *s, duct_conn_handle_t handle, const duct_msg_frame_t *task);
 
+static void s_sealed_stale_ack(duct_conn_t *conn, const duct_msg_frame_t *task)
+{
+    auto sc = duct_conn_sealed_ctx(conn);
+    uint32_t unacked = task->len;
+    if (sc && sc->codec && sc->codec->task_off > 0u) {
+        unacked = sc->codec->task_off < task->len ? task->len - sc->codec->task_off : 0u;
+        sc->codec->task_off = 0u;
+    }
+    if (sc && sc->head_unsealed) {
+        sc->head_unsealed = false;
+        if (!sc->codec || unacked == task->len)
+            unacked = 0u;
+    }
+    if (unacked > 0u)
+        s_rx_ack(conn, unacked, task->offset + task->len);
+}
+
 static duct_exec_rc_t s_dispatch_frame(duct_worker_t *w, duct_conn_handle_t handle,
                                         const duct_msg_frame_t *task)
 {
@@ -2174,9 +2192,8 @@ static duct_exec_rc_t s_dispatch_frame(duct_worker_t *w, duct_conn_handle_t hand
             && (duct_conn_phase(conn) == conn_bound
                 || duct_atomic_load(&conn->session_token, acquire) != handle_null)
             && duct_conn_rx_olb(conn)) {
-            auto sc = duct_conn_sealed_ctx(conn);
-            if (task->sealed_epoch && sc && sc->head_unsealed)
-                sc->head_unsealed = false;
+            if (task->sealed_epoch)
+                s_sealed_stale_ack(conn, task);
             else
                 s_rx_ack(conn, task->len, task->offset + task->len);
         }
@@ -2833,10 +2850,10 @@ uint64_t _Atomic duct_timer_global_id = 0;
  */
 static duct_timer_handle_t
 s_timer_arm(duct_worker_t *w, duct_timer_ctx_t ctx, uint64_t delay_us, uint64_t interval_us,
-            duct_exec_fn exec)
+            duct_exec_fn exec, void (*arg_free)(void *))
 {
-    return duct_timer_add_ctx(&w->timers, w->worker_id, 0u, delay_us, interval_us,
-                              interval_us ? 0u : 1u, exec, &ctx);
+    return duct_timer_add_ctx_owned(&w->timers, w->worker_id, 0u, delay_us, interval_us,
+                                    interval_us ? 0u : 1u, exec, &ctx, arg_free);
 }
 
 /** @brief Arm a one-shot timer running @p exec after @p delay_us, its payload
@@ -2848,7 +2865,7 @@ s_timer_arm_once(duct_worker_t *w, duct_handle_t session_tok, uint64_t token, ui
                  duct_exec_fn exec)
 {
     duct_timer_ctx_t ctx = { .session_tok = session_tok, .token = token };
-    return s_timer_arm(w, ctx, delay_us, 0u, exec);
+    return s_timer_arm(w, ctx, delay_us, 0u, exec, nullptr);
 }
 
 /** @brief Find the slot of @p tk holding @p key, @c session_timer_keys for none.
@@ -3151,6 +3168,15 @@ static duct_x_slot_pool_t *s_ct_chunks(duct_worker_t *w)
  *  @return The codec, or @c nullptr without a chunk pool or when the wire
  *          refuses the build.
  */
+static void s_codec_proto_pin(const duct_conn_t *conn, duct_wire_codec_t *codec)
+{
+    auto p = duct_atomic_load(&duct_conn_ctx(conn)->proto, acquire);
+    if (p) {
+        duct_proto_hold(p);
+        codec->proto = p;
+    }
+}
+
 duct_zero_regs static duct_wire_codec_t *s_codec_carve(duct_conn_t *conn, duct_x_slot_pool_t *chunks)
 {
     auto codec = duct_conn_codec_slot(conn);
@@ -3191,6 +3217,7 @@ static duct_wire_codec_t *s_tls_codec_open(duct_conn_t *conn, duct_view_u8 tx_pr
         }
     }
     sc->codec = codec;
+    s_codec_proto_pin(conn, codec);
     s_rekey_arm(conn, codec);
     auto tx = duct_conn_tx_olb(conn);
     if (!tx)
@@ -3331,16 +3358,7 @@ static duct_exec_rc_t s_dispatch_sealed_frame(duct_worker_t *w, duct_conn_t *con
     auto cfg = duct_proto_cfg_of(s->proto);
     auto cid = duct_session_conn_id_by_handle(s, handle);
     if (task->sealed_epoch != conn->wire_epoch || cid == duct_session_max_legs) {
-        /* Stale: wire_epoch bumps on every rebind, so any mismatch proves
-         * this task predates conn's current generation. If ack-at-unseal
-         * already ran for it, its ring bytes are already accounted for:
-         * clears the bit without double-acknowledgement; otherwise acknowledges
-         * immediately. */
-        auto sc = duct_conn_sealed_ctx(conn);
-        if (sc && sc->head_unsealed)
-            sc->head_unsealed = false;
-        else
-            s_rx_ack(conn, task->len, task->offset + task->len);
+        s_sealed_stale_ack(conn, task);
         return exec_done;
     }
     auto sc = duct_conn_sealed_ctx(conn);
@@ -3356,130 +3374,157 @@ static duct_exec_rc_t s_dispatch_sealed_frame(duct_worker_t *w, duct_conn_t *con
             return exec_done;
         }
         sc->codec = codec;
+        s_codec_proto_pin(conn, codec);
     }
+    bool self_frame = duct_has(codec->engine->vtbl->flags, fl_seal_stream_self_frame);
     [[gnu::cleanup(s_redirect_release)]] redirect_t redirect;
     redirect.span = nullptr;
     redirect.ct = nullptr;
-    if (!sc->head_unsealed) {
-        auto vt = codec->engine->vtbl;
-        if (duct_x_slot_obj_cap(duct_at(codec->ct_buf)) - codec->ct_len < vt->pdu_ct_max) {
-            s_codec_compact(codec);
-            if (duct_x_slot_obj_cap(duct_at(codec->ct_buf)) - codec->ct_len < vt->pdu_ct_max
-                && !s_codec_spill(codec, s_ct_chunks(s_this_worker), vt->pdu_ct_max)) {
-                return exec_defer;
-            }
-        }
-        if (codec->engine_park_len
-            && duct_conn_park_cap - codec->engine_park_len < s_hs_need(conn, codec)
-            && !s_engine_park_flush(conn)) {
-            return exec_defer;
-        }
-        /* task->header_size specifies the frame slice for rebind-replay
-         * safety. Zero indicates datagram transports that carry no record
-         * header. */
-        size_t hdr = task->header_size;
-        duct_view_u8 pdu = { .data = duct_conn_rx_data(conn) + task->offset + hdr,
-                           .size = task->len - hdr };
-        if (duct_conn_record_framed(conn) && !s_tx_held(s, s_conn_tx_hold(conn), conn))
-            redirect_take(s, cfg, cid, 0u, codec, pdu, &redirect);
-        auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_ring, .ring = { .tx = duct_conn_tx_olb(conn) } };
-        redirect.at = redirect.span;
-        redirect.base = (duct_unseal_ctx_t){
-            .handle = handle.word,
-            .codec = codec, .tx_buf = &tx_stage,
-            .peer = s_conn_peer(conn),
-            .reserve = redirect.span ? s_redirect_reserve : s_unseal_reserve,
-            .commit = redirect.span ? s_redirect_commit : s_unseal_commit,
-            .tx_append = s_unseal_tx_append,
-        };
-        auto ct_was = codec->ct_len;
-        s_rekey_take(conn, codec, &redirect.base);
-        auto rc = conn->wire->unseal(conn->wire, codec, pdu, &redirect.base);
-        /* rc_again leaves the PDU to replay whole, as the deferred task replays
-         * it; the run after the arm is the room check the arm pairs with. */
-        if (rc == rc_again) {
-            s_tx_wait_arm(conn, 0u);
-            rc = conn->wire->unseal(conn->wire, codec, pdu, &redirect.base);
-            if (rc == rc_again) {
-                return exec_defer;
-            }
-        }
-        /* On datagram transports with independent records, unseal failures are
-         * acknowledged and dropped while preserving the session. On stream
-         * transports, unseal failures terminate the connection. */
-        if (rc != rc_ok) {
-            if (duct_conn_record_framed(conn)) {
-                s_fire_error(s, cfg, rc);
-                s_rx_ack(conn, task->len, task->offset + task->len);
-            } else {
-                s_sealed_fatal(handle, s, cfg, rc);
-            }
-            return exec_done;
-        }
-        sc->head_unsealed = true;
-        s_rx_ack(conn, task->len, task->offset + task->len); /* ack-at-unseal */
-        if (!s_peer_auth_fire(s, cfg, cid, codec)) {
-            /* The refused PDU's cleartext alone goes: a leg commits none
-             * before its peer is named. */
-            codec->ct_len = ct_was;
-            sc->head_unsealed = false;
-            return exec_done;
-        }
-    }
-    if (!codec->inner) {
-        /* inner == nullptr: "raw bytes over TLS" — the whole
-         * record's cleartext is one frame; no inner wire to drain through,
-         * so no loop, no on_parse call. A record that yields no cleartext
-         * at all (a handshake-only record — the null engine's own hello
-         * exchange never calls commit) has nothing to dispatch: a
-         * zero-size phantom frame is not a real application message. */
-        bool redir = redirect.span != nullptr;
-        uint32_t consumed = redir ? (uint32_t)redirect.len
-                                  : (codec->ct_len - codec->ct_parse_off);
-        if (consumed > 0u) {
-            void *src = redir ? redirect.span
-                              : (void *)(duct_at(codec->ct_buf) + codec->ct_parse_off);
-            duct_frame_t frame = { .payload = { .data = src, .size = consumed } };
-            duct_span_t span = redir ? (duct_span_t){}
-                                     : duct_span_of_ptr(duct_at(codec->ct_buf), 0u, consumed);
-            if (s_dispatch_one_frame(w, conn, s, cid, frame, span,
-                                     redir ? &redirect : nullptr) == exec_defer) {
-                if (redir) {
-                    memcpy(duct_at(codec->ct_buf) + codec->ct_len, redirect.span, consumed);
-                    codec->ct_len += consumed;
-                }
-                return exec_defer; /* ct_parse_off not advanced: replayed next pass */
-            }
-            if (!redir)
-                codec->ct_parse_off += consumed;
-        }
-        sc->head_unsealed = false;
-        s_codec_compact(codec);
-        return exec_done;
-    }
     for (;;) {
-        duct_frame_t frame = {};
-        size_t consumed = 0u;
-        [[maybe_unused]] size_t needed = 0u;
-        duct_view_u8 avail = { .data = duct_at(codec->ct_buf) + codec->ct_parse_off,
-                             .size = codec->ct_len - codec->ct_parse_off };
-        auto rc = codec->inner->on_parse(codec->inner, avail, &frame,
-                                         codec->inner_parser, &consumed, &needed);
-        if (rc == rc_again) {
+        if (!sc->head_unsealed) {
+            auto vt = codec->engine->vtbl;
+            if (duct_x_slot_obj_cap(duct_at(codec->ct_buf)) - codec->ct_len < vt->pdu_ct_max) {
+                s_codec_compact(codec);
+                if (duct_x_slot_obj_cap(duct_at(codec->ct_buf)) - codec->ct_len < vt->pdu_ct_max
+                    && !s_codec_spill(codec, s_ct_chunks(s_this_worker), vt->pdu_ct_max)) {
+                    return exec_defer;
+                }
+            }
+            if (codec->engine_park_len
+                && duct_conn_park_cap - codec->engine_park_len < s_hs_need(conn, codec)
+                && !s_engine_park_flush(conn)) {
+                return exec_defer;
+            }
+            size_t hdr = self_frame ? 0u : task->header_size;
+            size_t skip = codec->task_off + hdr;
+            duct_view_u8 pdu = { .data = duct_conn_rx_data(conn) + task->offset + skip,
+                               .size = task->len - skip };
+            redirect.span = nullptr;
+            redirect.ct = nullptr;
+            redirect.len = 0u;
+            redirect.cap = 0u;
+            if (duct_conn_record_framed(conn) && !s_tx_held(s, s_conn_tx_hold(conn), conn))
+                redirect_take(s, cfg, cid, 0u, codec, pdu, &redirect);
+            auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_ring, .ring = { .tx = duct_conn_tx_olb(conn) } };
+            redirect.at = redirect.span;
+            redirect.base = (duct_unseal_ctx_t){
+                .handle = handle.word,
+                .codec = codec, .tx_buf = &tx_stage,
+                .peer = s_conn_peer(conn),
+                .reserve = redirect.span ? s_redirect_reserve : s_unseal_reserve,
+                .commit = redirect.span ? s_redirect_commit : s_unseal_commit,
+                .tx_append = s_unseal_tx_append,
+                .stream_consumed = 0u,
+            };
+            auto ct_was = codec->ct_len;
+            s_rekey_take(conn, codec, &redirect.base);
+            auto rc = conn->wire->unseal(conn->wire, codec, pdu, &redirect.base);
+            if (rc == rc_again) {
+                s_tx_wait_arm(conn, 0u);
+                rc = conn->wire->unseal(conn->wire, codec, pdu, &redirect.base);
+                if (rc == rc_again) {
+                    return exec_defer;
+                }
+            }
+            if (rc != rc_ok) {
+                uint32_t unacked = task->len - codec->task_off;
+                codec->task_off = 0u;
+                if (duct_conn_record_framed(conn)) {
+                    s_fire_error(s, cfg, rc);
+                    s_rx_ack(conn, unacked, task->offset + task->len);
+                } else {
+                    s_sealed_fatal(handle, s, cfg, rc);
+                }
+                return exec_done;
+            }
+            if (self_frame) {
+                uint32_t step = (uint32_t)redirect.base.stream_consumed;
+                if (step == 0u || step > task->len - codec->task_off) {
+                    codec->task_off = 0u;
+                    s_sealed_fatal(handle, s, cfg, rc_invalid_arg);
+                    return exec_done;
+                }
+                codec->task_off += step;
+                s_rx_ack(conn, step, task->offset + codec->task_off);
+            } else {
+                s_rx_ack(conn, task->len, task->offset + task->len);
+            }
+            sc->head_unsealed = true;
+            if (!s_peer_auth_fire(s, cfg, cid, codec)) {
+                codec->ct_len = ct_was;
+                sc->head_unsealed = false;
+                if (self_frame) {
+                    uint32_t rem = task->len - codec->task_off;
+                    codec->task_off = 0u;
+                    if (rem)
+                        s_rx_ack(conn, rem, task->offset + task->len);
+                }
+                return exec_done;
+            }
+        }
+        if (!codec->inner) {
+            bool redir = redirect.span != nullptr;
+            uint32_t consumed = redir ? (uint32_t)redirect.len
+                                      : (codec->ct_len - codec->ct_parse_off);
+            if (consumed > 0u) {
+                void *src = redir ? redirect.span
+                                  : (void *)(duct_at(codec->ct_buf) + codec->ct_parse_off);
+                duct_frame_t frame = { .payload = { .data = src, .size = consumed } };
+                duct_span_t span = redir ? (duct_span_t){}
+                                         : duct_span_of_ptr(duct_at(codec->ct_buf), 0u, consumed);
+                if (s_dispatch_one_frame(w, conn, s, cid, frame, span,
+                                         redir ? &redirect : nullptr) == exec_defer) {
+                    if (redir) {
+                        memcpy(duct_at(codec->ct_buf) + codec->ct_len, redirect.span, consumed);
+                        codec->ct_len += consumed;
+                    }
+                    return exec_defer;
+                }
+                if (!redir)
+                    codec->ct_parse_off += consumed;
+            }
             sc->head_unsealed = false;
             s_codec_compact(codec);
+        } else {
+            bool need_more = false;
+            for (;;) {
+                duct_frame_t frame = {};
+                size_t consumed = 0u;
+                [[maybe_unused]] size_t needed = 0u;
+                duct_view_u8 avail = { .data = duct_at(codec->ct_buf) + codec->ct_parse_off,
+                                     .size = codec->ct_len - codec->ct_parse_off };
+                auto rc = codec->inner->on_parse(codec->inner, avail, &frame,
+                                                 codec->inner_parser, &consumed, &needed);
+                if (rc == rc_again) {
+                    sc->head_unsealed = false;
+                    s_codec_compact(codec);
+                    need_more = true;
+                    break;
+                }
+                if (rc != rc_ok || consumed == 0u) {
+                    codec->task_off = 0u;
+                    s_sealed_fatal(handle, s, cfg, rc == rc_ok ? rc_invalid_arg : rc);
+                    return exec_done;
+                }
+                auto span = duct_span_of_ptr(duct_at(codec->ct_buf), 0u, consumed);
+                if (s_dispatch_one_frame(w, conn, s, cid, frame, span, nullptr) == exec_defer)
+                    return exec_defer;
+                codec->ct_parse_off += (uint32_t)consumed;
+            }
+            if (!need_more) {
+                codec->task_off = 0u;
+                return exec_done;
+            }
+        }
+        if (redirect.span) {
+            duct_x_slot_release_obj(redirect.ct);
+            redirect.span = nullptr;
+            redirect.ct = nullptr;
+        }
+        if (!self_frame || codec->task_off >= task->len) {
+            codec->task_off = 0u;
             return exec_done;
         }
-        /* Zero consumption with rc_ok violates the parser contract;
-         * terminates the connection with rc_invalid_arg. */
-        if (rc != rc_ok || consumed == 0u) {
-            s_sealed_fatal(handle, s, cfg, rc == rc_ok ? rc_invalid_arg : rc);
-            return exec_done;
-        }
-        auto span = duct_span_of_ptr(duct_at(codec->ct_buf), 0u, consumed);
-        if (s_dispatch_one_frame(w, conn, s, cid, frame, span, nullptr) == exec_defer)
-            return exec_defer; /* ct_parse_off not advanced: replayed next pass */
-        codec->ct_parse_off += (uint32_t)consumed;
     }
 }
 
@@ -4572,9 +4617,9 @@ static_assert(span_mat == 0u, "the parked substrate kind keeps the none slot");
  *  skipped the discard empties the node in place instead of faulting.
  */
 typedef struct retry_node {
-    struct retry_node *next;
-    retry_kind_t       kind;
-    uint32_t             attempt_epoch; /* s_retry_lap of the epoch of its last
+    struct retry_node  *next;
+    retry_kind_t        kind;
+    uint32_t            attempt_epoch; /* s_retry_lap of the epoch of its last
                                          * attempt, 0 before the first. */
     union {
         /* A copy-mode payload is the node's own copy; a static or owned one
@@ -4585,10 +4630,11 @@ typedef struct retry_node {
          * safely across teardown for ticket pass and slot drop. The ticket
          * stays for the drain to resolve at its turn.
          * See s_retry_emit_save. */
-        struct { duct_stream_ctx_t *hctx;
-                 duct_handle_t     tok;
-                 duct_response_t out;
-                 uint32_t ticket; } emit;
+        struct { duct_stream_ctx_t  *hctx;
+                 duct_handle_t       tok;
+                 const duct_proto_t *proto;
+                 duct_response_t     out;
+                 uint32_t            ticket; } emit;
         /* pin: the inbound buffer the payload, uncopied, points into, for an
          * answer carrying its frame's ack or one s_retry_copy_own left in
          * place. ack_len is a carried ack's length, 0 for none; ack_end is its
@@ -4600,20 +4646,24 @@ typedef struct retry_node {
          * owner; rx_handle is the inbound leg the payload was read from,
          * meaningful only while pinned or carrying an ack. hold_of is the conn
          * whose dispatch parked the node, 0 for none. */
-        struct { duct_conn_handle_t handle, rx_handle, hold_of; duct_stream_id_t sid;
-                 duct_frame_flags_t flags; duct_response_t out; alias_t pin;
-                 uint32_t ack_len,
-                          ticket;
+        struct { duct_response_t           out;
+                 const duct_proto_t       *proto;
+                 duct_conn_handle_t        handle, rx_handle, hold_of;
+                 struct duct_x_slot_pool  *slot_pool;
                  union { uint32_t ack_end; void *ct_block; };
-                 struct duct_x_slot_pool *slot_pool; uint32_t slot_idx; } frame;
+                 duct_stream_id_t          sid;
+                 uint32_t                  ack_len,
+                                           ticket,
+                                           slot_idx;
+                 duct_frame_flags_t        flags;
+                 alias_t                   pin; } frame;
         struct { duct_handle_t tok; uint64_t token; duct_timer_handle_t self; uint32_t key; } timer;
         /* Bare control frame: no payload, so no ring pin and no ownership
          * to settle. Carries a handle and re-resolves like frame does, for
          * the same reason — no per-stream owner discards it on teardown —
          * and a hold_of as frame's. */
         struct { duct_conn_handle_t handle, hold_of; duct_stream_id_t sid;
-                 duct_frame_flags_t flags; duct_stream_error_t err;
-                 uint32_t ticket; } fin;
+                 duct_stream_error_t err; uint32_t ticket; duct_frame_flags_t flags; } fin;
         /* The parked datagram's own descriptor — the entry's span taken over
          * whole, pin and inline header included (§2.1): the payload stays
          * where its author built it and the node holds its reference until
@@ -4621,10 +4671,15 @@ typedef struct retry_node {
          * re-resolution. No subsequent worker datagram leaves ahead of a
          * parked one; dgram_parked gates flush and commits while any is
          * parked. */
-        struct { duct_conn_handle_t handle; duct_listener_t *listener;
-                 duct_peer_t peer; duct_peer_t local; duct_span_t span;
-                 uint8_t hdr[wire_tx_hdr_max]; uint8_t hdr_len;
-                 bool send_done; } dgram_tx;
+        struct { duct_conn_handle_t  handle;
+                 duct_listener_t    *listener;
+                 const duct_proto_t *proto;
+                 duct_span_t         span;
+                 duct_peer_t         peer;
+                 duct_peer_t         local;
+                 uint8_t             hdr[wire_tx_hdr_max];
+                 uint8_t             hdr_len;
+                 bool                send_done; } dgram_tx;
         /* The conn whose codec's engine park holds bytes, and the wire
          * binding they were staged under: a rebind since drops the node. */
         struct { duct_conn_handle_t handle; uint8_t wire_epoch; } engine;
@@ -4763,27 +4818,47 @@ static retry_node_t *s_retry_sess_node_take(duct_session_t *s, retry_kind_t kind
  *  dropped every such node off this list ahead of the block's release, so a
  *  straggler here means the block is already past reuse — its maps were
  *  zeroed at the next acquire, and the stale slot dies with the block. */
+static void s_retry_conn_node_release(retry_node_t *node)
+{
+    auto conn = s_retry_node_owner(node);
+    if (conn)
+        s_retry_node_release(conn, node);
+}
+
 static void s_retry_node_drop(retry_node_t *node)
 {
+    const duct_proto_t *proto = nullptr;
     switch (node->kind) {
-    case retry_emit: {
-        auto h = (duct_session_handle_t){ .word = node->emit.tok };
-        auto s = duct_session_by_handle(h);
-        if (s)
-            s_retry_sess_node_release(s, node);
-        return;
-    }
+    case retry_emit:
+        proto = node->emit.proto;
+        node->emit.proto = nullptr;
+        auto eh = (duct_session_handle_t){ .word = node->emit.tok };
+        auto es = duct_session_by_handle(eh);
+        if (es)
+            s_retry_sess_node_release(es, node);
+        break;
     case retry_timer:
-        auto h = (duct_session_handle_t){ .word = node->timer.tok };
-        if (duct_session_block_live(h.id))
-            s_retry_sess_node_release(duct_session_block_at(h.id), node);
-        return;
-    default:
-        auto conn = s_retry_node_owner(node);
-        if (conn)
-            s_retry_node_release(conn, node);
-        return;
+        auto th = (duct_session_handle_t){ .word = node->timer.tok };
+        if (duct_session_block_live(th.id))
+            s_retry_sess_node_release(duct_session_block_at(th.id), node);
+        break;
+    case retry_frame:
+        proto = node->frame.proto;
+        node->frame.proto = nullptr;
+        s_retry_conn_node_release(node);
+        break;
+    case retry_dgram_tx:
+        proto = node->dgram_tx.proto;
+        node->dgram_tx.proto = nullptr;
+        s_retry_conn_node_release(node);
+        break;
+    case retry_fin:
+    case retry_engine:
+    case retry_close:
+        s_retry_conn_node_release(node);
+        break;
     }
+    duct_proto_release(proto);
 }
 
 static uint32_t s_retry_copy_units(size_t len)
@@ -5082,6 +5157,10 @@ static bool s_retry_dgram_tx_save(duct_worker_t *w, const duct_worker_dgram_batc
     auto node = s_retry_node_take(conn);
     duct_do_if(!node, return false);
     node->kind = retry_dgram_tx;
+    auto dgram_proto = duct_atomic_load(&duct_conn_ctx(conn)->proto, acquire);
+    if (dgram_proto)
+        duct_proto_hold(dgram_proto);
+    node->dgram_tx.proto = dgram_proto;
     node->dgram_tx.handle = e->handle;
     node->dgram_tx.listener = listener;
     node->dgram_tx.peer = e->peer;
@@ -5256,8 +5335,12 @@ static bool s_retry_emit_save(duct_worker_t *w, duct_stream_ctx_t *hctx, uint32_
     *node = (retry_node_t){
         .kind = retry_emit,
         .emit = { .hctx = hctx, .tok = duct_session_handle_from_live(s).word,
-                  .out = hctx->out, .ticket = ticket },
+                  .proto = nullptr, .out = hctx->out, .ticket = ticket },
     };
+    if ((hctx->out.release || duct_has(hctx->out.flags, fl_send_done)) && s->proto) {
+        duct_proto_hold(s->proto);
+        node->emit.proto = s->proto;
+    }
     s_retry_enqueue(w, node);
     auto rx_conn = duct_conn_by_handle(duct_session_conn_at(s, hctx->conn_id));
     if (rx_conn)
@@ -5419,11 +5502,19 @@ static bool s_retry_frame_save(duct_worker_t *w, duct_session_t *s, duct_conn_id
     alias_t pin = owned == own_copied ? span_mat : alias;
     *node = (retry_node_t){
         .kind = retry_frame,
-        .frame = { .handle = handle, .rx_handle = duct_conn_handle_get(rx_conn),
+        .frame = { .out = *out, .proto = nullptr, .handle = handle,
+                   .rx_handle = duct_conn_handle_get(rx_conn),
                    .hold_of = w->hold_conn ? duct_conn_handle_get(w->hold_conn) : conn_handle_null,
-                   .sid = stream_id, .flags = frame_flags,
-                   .out = *out, .pin = pin, .ticket = ticket },
+                   .sid = stream_id, .ticket = ticket, .flags = frame_flags, .pin = pin },
     };
+    if (out->release || duct_has(out->flags, fl_send_done)) {
+        auto hold_p = s && s->proto ? s->proto
+                    : duct_atomic_load(&duct_conn_ctx(conn)->proto, acquire);
+        if (hold_p) {
+            duct_proto_hold(hold_p);
+            node->frame.proto = hold_p;
+        }
+    }
     if (slot_pinned) {
         node->frame.slot_pool = pin_pool;
         node->frame.slot_idx = pin_idx;
@@ -7223,7 +7314,8 @@ static void s_ctl_apply_now(duct_session_t *s, const duct_response_t *out)
         duct_timer_ctx_t ctx = { .session_tok = duct_session_handle_from_live(s).word,
                                  .token = tm->arg, .key = tm->key };
         duct_timer_handle_t h = of ? timer_handle_null
-                                   : s_timer_arm(w, ctx, delay_us, interval_us, s_timer_fire);
+                                   : s_timer_arm(w, ctx, delay_us, interval_us, s_timer_fire,
+                                                 nullptr);
         if (tm->id_out)
             *tm->id_out = h != timer_handle_null ? duct_timer_handle_id(h) : 0u;
         if (tm->key && h != timer_handle_null)
@@ -7682,18 +7774,24 @@ static duct_exec_rc_t s_timer_fire(void *arg)
     return exec_done;
 }
 
-void duct_worker_session_timers_cancel(const duct_session_handle_t *h)
+typedef bool (*timer_pred_fn)(const duct_timer_t *t, const void *key);
+
+static bool s_timer_is_session(const duct_timer_t *t, const void *key)
 {
-    auto w = s_this_worker;
-    if (!w)
-        return;
+    return t->exec != s_timer_fire_free
+        && t->ctx.session_tok == ((const duct_session_handle_t *)key)->word;
+}
+
+static bool s_timer_is_proto_free(const duct_timer_t *t, const void *key)
+{
+    return t->exec == s_timer_fire_free && t->ctx.proto == (const duct_proto_t *)key;
+}
+
+static void s_timers_cancel_where(duct_worker_t *w, timer_pred_fn pred, const void *key)
+{
     auto sen = &w->timers.sentinel;
     for (auto t = sen->next; t != sen; t = t->next) {
-        /* A free timer holds no session handle to match; a cancelled node has
-         * already released its hash link. */
-        if (!t->arg || t->exec == s_timer_fire_free)
-            continue;
-        if (t->ctx.session_tok != h->word)
+        if (!t->arg || !pred(t, key))
             continue;
         if (t->arg_free)
             t->arg_free(t->arg);
@@ -7701,7 +7799,20 @@ void duct_worker_session_timers_cancel(const duct_session_handle_t *h)
         t->arg_free = nullptr;
         duct_hash_remove(&t->hh);
     }
+}
+
+void duct_worker_session_timers_cancel(const duct_session_handle_t *h)
+{
+    auto w = s_this_worker;
+    if (!w)
+        return;
+    s_timers_cancel_where(w, s_timer_is_session, h);
     s_retry_timer_discard(w, h->word);
+}
+
+static void s_worker_proto_timers_cancel(duct_worker_t *w, const duct_proto_t *proto)
+{
+    s_timers_cancel_where(w, s_timer_is_proto_free, proto);
 }
 
 /** @brief Push the freshly dead @p s onto this worker's reclaim list, its
@@ -8172,20 +8283,31 @@ static duct_exec_rc_t s_msg_exec_connect_error(void *self)
 {
     auto m = (duct_msg_connect_error *)self;
     duct_session_dial_lost(duct_proto_cfg_of(m->proto), m->user_ctx, m->err);
+    duct_proto_release(m->proto);
     return duct_msg_done(m);
+}
+
+static void s_ctrl_abandon_connect_error(duct_msg_connect_error *m)
+{
+    duct_session_dial_lost(duct_proto_cfg_of(m->proto), m->user_ctx, rc_closed);
+    duct_proto_release(m->proto);
 }
 
 void duct_worker_post_connect_error(unsigned worker_id, const duct_proto_t *proto,
                                     void *user_ctx, duct_result_t err)
 {
-    auto m = duct_msg_new(duct_msg_connect_error, s_msg_exec_connect_error, nullptr);
-    if (!m)
+    auto m = duct_msg_new_kind(connect_error, s_msg_exec_connect_error);
+    if (!m) {
+        duct_proto_release(proto);
         return;
+    }
     m->proto = proto;
     m->user_ctx = user_ctx;
     m->err = err;
-    if (!duct_worker_post_ctrl(worker_id, m))
+    if (!duct_worker_post_ctrl(worker_id, m)) {
+        duct_proto_release(proto);
         duct_msg_done(m);
+    }
 }
 
 /** @brief Live-session leg error payload: a leg dial's failure, or a standing
@@ -8233,21 +8355,36 @@ duct_msg_chain_decl(duct_msg_timer_start,
     uintptr_t           arg;
 );
 
-/** @brief Arm the timer a start message carries on this worker.
- *  A start that finds no memory for its timer is dropped without a report.
- */
+static void s_free_timer_arg_free(void *arg)
+{
+    auto t = (const duct_timer_t *)arg;
+    duct_proto_release(t->ctx.proto);
+}
+
 static duct_exec_rc_t s_msg_exec_timer_start(void *self)
 {
     auto m = (duct_msg_timer_start *)self;
+    if (duct_proto_state_of(m->proto) >= proto_closing) {
+        duct_proto_release(m->proto);
+        return duct_msg_done(m);
+    }
     duct_timer_ctx_t ctx = { .proto = m->proto, .user_ctx = m->user_ctx, .arg = m->arg };
-    duct_discard s_timer_arm(s_this_worker, ctx, m->delay_us, 0u, s_timer_fire_free);
+    auto h = s_timer_arm(s_this_worker, ctx, m->delay_us, 0u, s_timer_fire_free,
+                         s_free_timer_arg_free);
+    if (h == timer_handle_null)
+        duct_proto_release(m->proto);
     return duct_msg_done(m);
+}
+
+static void s_ctrl_abandon_timer_start(duct_msg_timer_start *m)
+{
+    duct_proto_release(m->proto);
 }
 
 duct_result_t duct_worker_post_timer_start(unsigned worker_id, const duct_proto_t *proto,
                                            void *user_ctx, uint64_t delay_us, uintptr_t arg)
 {
-    auto m = duct_msg_new(duct_msg_timer_start, s_msg_exec_timer_start, nullptr);
+    auto m = duct_msg_new_kind(timer_start, s_msg_exec_timer_start);
     duct_do_if(!m, return rc_no_memory);
     m->proto = proto;
     m->user_ctx = user_ctx;
@@ -8308,6 +8445,91 @@ static void s_ctrl_abandon_proto_post(duct_msg_proto_post *m)
     duct_proto_release(m->proto);
 }
 
+typedef struct proto_disable_ctx {
+    duct_worker_t      *w;
+    duct_close_reason_t reason;
+    bool                wait_runnable;
+} proto_disable_ctx_t;
+
+static bool s_session_has_runnable_coro(duct_session_t *s)
+{
+    bool runnable = false;
+    if (!duct_has(s->flags, fl_session_multiplexed))
+        return false;
+    auto streams = duct_session_streams(s);
+    for (uint32_t i = 0u; i < duct_session_max_streams; ++i) {
+        auto h = streams[i].handler_ctx;
+        if (h && !s_hctx_parked(h)) {
+            runnable = true;
+            break;
+        }
+    }
+    return runnable;
+}
+
+static void s_proto_disable_session(duct_session_t *s, void *ctx)
+{
+    auto d = (proto_disable_ctx_t *)ctx;
+    auto cfg = s->proto ? duct_proto_cfg_of(s->proto) : nullptr;
+    if (cfg && cfg->on_shutdown && !duct_has(s->flags, fl_session_shutdown_sent)) {
+        s->flags = duct_or(s->flags, fl_session_shutdown_sent);
+        duct_response_t out;
+        duct_response_reset(&out);
+        cfg->on_shutdown(s, &out, s->proto_state);
+        duct_response_commit(s, duct_conn_id_primary, duct_stream_id_default, &out);
+    }
+    auto st = duct_atomic_load(&s->state, acquire);
+    if (st > sess_closing || (st == sess_closing && d->reason != close_timeout))
+        return;
+    if (d->reason != close_timeout
+        && !duct_atomic_load(&d->w->shutdown, acquire)
+        && s_session_has_runnable_coro(s)) {
+        d->wait_runnable = true;
+        return;
+    }
+    duct_session_close_walk(s, d->reason);
+}
+
+duct_msg_chain_decl(duct_msg_proto_disable,
+    const duct_proto_t *proto;
+    duct_close_reason_t reason;
+);
+
+static duct_exec_rc_t s_msg_exec_proto_disable(void *self)
+{
+    auto m = (duct_msg_proto_disable *)self;
+    auto w = s_this_worker;
+    s_worker_proto_timers_cancel(w, m->proto);
+    proto_disable_ctx_t d = { .w = w, .reason = m->reason };
+    duct_sessions_for_each_worker_proto(w->worker_id, m->proto,
+                                        m->reason == close_timeout ? sess_closing : sess_attached,
+                                        s_proto_disable_session, &d);
+    if (d.wait_runnable && !duct_atomic_load(&w->shutdown, acquire)) {
+        duct_discard duct_worker_post_ctrl(w->worker_id, m);
+        return exec_done;
+    }
+    duct_proto_release(m->proto);
+    return duct_msg_done(m);
+}
+
+static void s_ctrl_abandon_proto_disable(duct_msg_proto_disable *m)
+{
+    duct_proto_release(m->proto);
+}
+
+duct_result_t duct_worker_post_proto_disable(unsigned worker_id, const duct_proto_t *proto,
+                                             duct_close_reason_t reason)
+{
+    auto m = duct_msg_new_kind(proto_disable, s_msg_exec_proto_disable);
+    duct_do_if(!m, return rc_no_memory);
+    m->proto = proto;
+    m->reason = reason;
+    if (duct_worker_post_ctrl(worker_id, m))
+        return rc_ok;
+    duct_msg_done(m);
+    return rc_invalid_order;
+}
+
 duct_result_t duct_worker_post_proto(unsigned worker_id, duct_engine_t *e,
                                      duct_proto_t *proto, void *user_ctx, uintptr_t arg)
 {
@@ -8357,6 +8579,7 @@ static void s_ctrl_abandon_session_open(duct_msg_session_open *m)
 {
     if (m->dialed)
         duct_session_dial_lost(duct_proto_cfg_of(m->proto), m->user_ctx, rc_closed);
+    duct_proto_release(m->proto);
 }
 
 /** @brief Complete an invoke that never ran with @c rc_closed. */
@@ -8372,12 +8595,9 @@ static void s_ctrl_abandon_session_invoke(duct_msg_session_invoke *m)
     case msg_kind_##name: s_ctrl_abandon_##name((duct_msg_##name *)msg); break;
 #define s_ctrl_abandon_other(name) case msg_kind_##name:
 
-/** @brief Complete what a ctrl message that will never run still owes, by its kind.
- *  A dialed open reaches its protocol's @c on_error and an invoke its @c on_done,
- *  both with @c rc_closed, without running the author's @c fn or opening a
- *  session. The io kinds owe nothing here: the io threads are joined before any
- *  worker shuts down, so none is posted after a worker's last harvest.
- */
+/* The io kinds stay bare because s_engine_halt_threads joins io threads before workers finish
+ * draining ctrl_stack; pre_parse holds fd, box->inflight, listener pre_conn_refs, and possibly
+ * proto, so it must drain before duct_listener_destroy_chain runs ahead of worker cleanup. */
 static void s_ctrl_msg_abandon(duct_msg_t *msg)
 {
     duct_fatal((uintptr_t)msg->arg >= msg_kind_count);
