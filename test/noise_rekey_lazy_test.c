@@ -140,16 +140,28 @@ int main(int argc, char **argv)
     duct_noise_pattern_t pattern = argc > 1 && strcmp(argv[1], "xk") == 0 ? noise_pattern_xkpsk3
                                                                           : noise_pattern_ikpsk2;
 
-    duct_noise_keypair_t srv_kp, cli_kp;
-    if (!duct_noise_keypair_generate(&srv_kp) || !duct_noise_keypair_generate(&cli_kp)) {
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "noise_rekey_lazy: keypair generation failed\n");
         return 1;
     }
-    duct_noise_cfg_t srv_cfg = {}, cli_cfg = {};
-    srv_cfg.suite.pattern = cli_cfg.suite.pattern = pattern;
-    srv_cfg.local_static = srv_kp;
-    cli_cfg.local_static = cli_kp;
-    memcpy(cli_cfg.remote_static_pub, srv_kp.pub, duct_noise_key_size);
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = &srv_slot, .suite.pattern = pattern },
+                     cli_cfg = { .n_static_slots = 1u, .static_slots = &cli_slot, .suite.pattern = pattern };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){
         .io_threads = 1, .workers = 1, .seal_key_lifetime_ms = s_lifetime_ms });

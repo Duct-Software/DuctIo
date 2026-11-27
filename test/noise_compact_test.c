@@ -35,20 +35,40 @@ typedef struct {
 /** @brief Run IKpsk2 in memory and split both ends, compact or not. */
 static bool pair_open(pair_t *p, bool compact)
 {
-    duct_noise_keypair_t kc, ks;
+    uint8_t kc_priv[duct_noise_key_size], kc_pub[duct_noise_key_size];
+    uint8_t ks_priv[duct_noise_key_size], ks_pub[duct_noise_key_size];
     uint8_t psk[duct_noise_key_size] = { 7u };
-    if (!duct_noise_keypair_generate(&kc) || !duct_noise_keypair_generate(&ks))
+    if (!duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ kc_priv, sizeof kc_priv }, (duct_view_u8){ kc_pub, sizeof kc_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ ks_priv, sizeof ks_priv }, (duct_view_u8){ ks_pub, sizeof ks_pub }, (duct_view_u8){}))
         return false;
-    auto hi = duct_noise_hs_create(&kc, ks.pub, psk, true);
-    auto hr = duct_noise_hs_create(&ks, nullptr, psk, false);
+    const duct_noise_static_slot_t sc = {
+        .priv = { kc_priv, sizeof kc_priv }, .pub = { kc_pub, sizeof kc_pub },
+        .remote_pub = { ks_pub, sizeof ks_pub },
+    };
+    const duct_noise_static_slot_t ss = {
+        .priv = { ks_priv, sizeof ks_priv }, .pub = { ks_pub, sizeof ks_pub },
+    };
+    const duct_view_cu8 psk_v = { psk, sizeof psk };
+    auto hi = duct_noise_hs_create(nullptr, seal_framing_stream, 1u, &sc, 1u, &psk_v,
+                                   (duct_view_cu8){}, true, (duct_view_cu8){});
+    auto hr = duct_noise_hs_create(nullptr, seal_framing_stream, 1u, &ss, 1u, &psk_v,
+                                   (duct_view_cu8){}, false, (duct_view_cu8){});
     uint8_t m1[256], m2[256], learned[duct_noise_key_size], pay[64];
     size_t n1 = 0u, n2 = 0u, pn = 0u;
     *p = (pair_t){};
     bool ok = hi && hr
-           && duct_noise_hs_write_msg1(hi, (duct_view_u8){}, sizeof m1, m1, &n1)
-           && duct_noise_hs_read_msg1(hr, (duct_view_u8){ m1, n1 }, learned, sizeof pay, pay, &pn)
-           && duct_noise_hs_write_msg2(hr, (duct_view_u8){}, sizeof m2, m2, &n2)
-           && duct_noise_hs_read_msg2(hi, (duct_view_u8){ m2, n2 })
+           && duct_noise_hs_write_step(hi, (duct_view_cu8){},
+                                       (duct_view_u8){ m1, sizeof m1 }, &n1)
+           && duct_noise_hs_read_step(hr, (duct_view_cu8){ m1, n1 }, nullptr,
+                                      (duct_view_u8){ learned, sizeof learned }, nullptr,
+                                      (duct_view_u8){ pay, sizeof pay }, &pn)
+           && duct_noise_hs_write_step(hr, (duct_view_cu8){},
+                                       (duct_view_u8){ m2, sizeof m2 }, &n2)
+           && duct_noise_hs_read_step(hi, (duct_view_cu8){ m2, n2 }, nullptr,
+                                      (duct_view_u8){}, nullptr,
+                                      (duct_view_u8){ pay, sizeof pay }, &pn)
            && duct_noise_hs_split(hi, &p->cli)
            && duct_noise_hs_split(hr, &p->srv);
     duct_noise_hs_destroy(hi);
@@ -71,7 +91,8 @@ static size_t seal_msg(duct_noise_transport_t *from, unsigned i, uint8_t *out, s
     uint8_t plain[24];
     for (unsigned k = 0u; k < sizeof plain; ++k)
         plain[k] = (uint8_t)(i * 13u + k);
-    return duct_noise_transport_seal(from, &(duct_view_u8){ plain, sizeof plain }, 1u, cap, out);
+    return duct_noise_transport_seal(from, &(duct_view_u8){ plain, sizeof plain }, 1u,
+                                     (duct_view_u8){ out, cap });
 }
 
 /** @brief Check that @p sealed unseals on @p to as message @p i. */
@@ -81,8 +102,8 @@ static bool takes(duct_noise_transport_t *to, const uint8_t *sealed, size_t len,
     size_t n = 0u;
     for (unsigned k = 0u; k < sizeof want; ++k)
         want[k] = (uint8_t)(i * 13u + k);
-    return duct_noise_transport_unseal(to, (duct_view_u8){ (void *)sealed, len }, sizeof plain,
-                                       plain, &n)
+    return duct_noise_transport_unseal(to, (duct_view_cu8){ sealed, len },
+                                       (duct_view_u8){ plain, sizeof plain }, &n)
         && n == sizeof want && memcmp(plain, want, n) == 0;
 }
 
@@ -91,8 +112,8 @@ static bool refuses(duct_noise_transport_t *to, const uint8_t *sealed, size_t le
 {
     uint8_t plain[64];
     size_t n = 0u;
-    return !duct_noise_transport_unseal(to, (duct_view_u8){ (void *)sealed, len }, sizeof plain,
-                                        plain, &n);
+    return !duct_noise_transport_unseal(to, (duct_view_cu8){ sealed, len },
+                                        (duct_view_u8){ plain, sizeof plain }, &n);
 }
 
 static const char *sc_size(void)
@@ -108,17 +129,19 @@ static const char *sc_size(void)
            lf = seal_msg(full.cli, 1u, b, sizeof b);
     if (lf != 8u + 24u + duct_noise_tag_size || lc != 4u + 24u + duct_noise_tag_size)
         err = "a compact message does not cost 4 counter bytes against the full 8";
-    else if (duct_noise_transport_seal_size_of(compact.cli, 24u) != lc
-             || duct_noise_transport_seal_size_of(full.cli, 24u) != lf)
+    else if (duct_noise_transport_seal_size(compact.cli, 24u) != lc
+             || duct_noise_transport_seal_size(full.cli, 24u) != lf)
         err = "the sealed size a transport reports is not the one it writes";
     else if (a[0] == 0x44u && a[1] == 0x33u && a[2] == 0x22u && a[3] == 0x11u)
         err = "the compact counter rode the wire uncovered";
     else if (b[4] == 0xDDu && b[5] == 0xCCu && b[6] == 0xBBu && b[7] == 0xAAu)
         err = "the full counter's high half rode the wire uncovered";
     uint8_t tiny[4 + duct_noise_tag_size];
-    if (!err && duct_noise_transport_seal(compact.cli, nullptr, 0u, sizeof tiny - 1u, tiny))
+    if (!err && duct_noise_transport_seal(compact.cli, nullptr, 0u,
+                                          (duct_view_u8){ tiny, sizeof tiny - 1u }))
         err = "a compact seal wrote into a buffer a byte short of its own size";
-    if (!err && !duct_noise_transport_seal(compact.cli, nullptr, 0u, sizeof tiny, tiny))
+    if (!err && !duct_noise_transport_seal(compact.cli, nullptr, 0u,
+                                           (duct_view_u8){ tiny, sizeof tiny }))
         err = "a compact empty message did not fit the size it reports";
     pair_close(&full);
     pair_close(&compact);

@@ -62,22 +62,23 @@ static duct_proto_off_waiter_t *s_off_waiter_reverse(duct_proto_off_waiter_t *he
     return prev;
 }
 
-/* Sanctioned const-strip for the inline atomic lifecycle/waiter words on borrowed handles. */
-static duct_proto_t *s_proto_mut(const duct_proto_t *p)
-{
-    return (duct_proto_t *)p;
-}
+/* Protocol handle and its lifecycle node in one allocation: the handle is
+ * handed out alone, its rt tail behind the pointer. */
+typedef struct {
+    duct_proto_t    p;
+    duct_proto_rt_t rt;
+} duct_proto_box_t;
 
 duct_proto_state_t duct_proto_state_of(const duct_proto_t *p)
 {
     duct_do_if(!p, return proto_off);
-    return (duct_proto_state_t)(duct_atomic_load(&s_proto_mut(p)->life, acquire) >> proto_state_shift);
+    return (duct_proto_state_t)(duct_atomic_load(&p->rt->life, acquire) >> proto_state_shift);
 }
 
 bool duct_proto_hold_root(const duct_proto_t *p)
 {
     duct_do_if(!p, return false);
-    auto m = s_proto_mut(p);
+    auto m = p->rt;
     uint64_t cur = duct_atomic_load(&m->life, acquire);
     for (;;) {
         duct_do_if((cur >> proto_state_shift) != proto_on, return false);
@@ -90,7 +91,7 @@ bool duct_proto_hold_root(const duct_proto_t *p)
 bool duct_proto_hold_classify(const duct_proto_t *p)
 {
     duct_do_if(!p, return false);
-    auto m = s_proto_mut(p);
+    auto m = p->rt;
     uint64_t cur = duct_atomic_load(&m->life, acquire);
     for (;;) {
         uint64_t holds = cur & proto_hold_mask;
@@ -116,18 +117,17 @@ bool duct_proto_hold_classify(const duct_proto_t *p)
 void duct_proto_hold(const duct_proto_t *p)
 {
     duct_do_if(!p, return);
-    auto m = s_proto_mut(p);
-    uint64_t prev = duct_atomic_fetch(add, &m->life, 1ull, relaxed);
+    uint64_t prev = duct_atomic_fetch(add, &p->rt->life, 1ull, relaxed);
     assert((prev & proto_hold_mask) > 0u);
     duct_discard prev;
 }
 
-static void s_off_waiters_fire(duct_proto_t *p)
+static void s_off_waiters_fire(duct_proto_rt_t *m)
 {
-    auto head = s_off_waiter_reverse(duct_atomic_exchange(&p->off_waiters, nullptr, acquire));
+    auto head = s_off_waiter_reverse(duct_atomic_exchange(&m->off_waiters, nullptr, acquire));
     for (auto w = head; w; ) {
         auto next = w->next;
-        w->done(p, w->ctx);
+        w->done(m->owner, w->ctx);
         duct_del(w);
         w = next;
     }
@@ -136,7 +136,7 @@ static void s_off_waiters_fire(duct_proto_t *p)
 void duct_proto_release(const duct_proto_t *p)
 {
     duct_do_if(!p, return);
-    auto m = s_proto_mut(p);
+    auto m = p->rt;
     uint64_t prev = duct_atomic_fetch(sub, &m->life, 1ull, acq_rel);
     uint64_t holds_before = prev & proto_hold_mask;
     assert(holds_before > 0u);
@@ -242,12 +242,15 @@ duct_proto_t *duct_proto_create(const duct_proto_cfg_t *cfg)
 {
     if (!s_proto_cfg_valid(cfg))
         return nullptr;
-    auto p = duct_new(duct_proto_t);
-    duct_do_if(!p, return nullptr);
+    auto box = duct_new(duct_proto_box_t);
+    duct_do_if(!box, return nullptr);
+    auto p = &box->p;
     p->cfg = *cfg;
     p->owned_wire = nullptr;
-    atomic_init(&p->life, (uint64_t)proto_on << proto_state_shift);
-    atomic_init(&p->off_waiters, nullptr);
+    p->rt = &box->rt;
+    box->rt.owner = p;
+    atomic_init(&box->rt.life, (uint64_t)proto_on << proto_state_shift);
+    atomic_init(&box->rt.off_waiters, nullptr);
     s_proto_admit_fill(p);
     return p;
 }
@@ -271,10 +274,11 @@ void duct_proto_destroy(duct_proto_t *proto)
 {
     if (!proto)
         return;
-    assert((duct_atomic_load(&proto->life, acquire) & proto_hold_mask) == 0u);
+    assert((duct_atomic_load(&proto->rt->life, acquire) & proto_hold_mask) == 0u);
     if (proto->owned_wire)
         duct_wire_destroy(proto->owned_wire);
-    duct_del(proto);
+    auto box = DUCT_CAST(duct_proto_box_t, p, proto);
+    duct_del(box);
 }
 
 static bool s_off_waiter_prep(duct_proto_off_fn done, void *ctx, duct_proto_off_waiter_t **out)
@@ -286,7 +290,7 @@ static bool s_off_waiter_prep(duct_proto_off_fn done, void *ctx, duct_proto_off_
 static void s_off_waiter_arm(duct_proto_t *p, duct_proto_off_waiter_t *waiter)
 {
     if (waiter)
-        s_off_waiter_push(&p->off_waiters, waiter);
+        s_off_waiter_push(&p->rt->off_waiters, waiter);
 }
 
 duct_result_t duct_proto_drain(duct_engine_t *e, duct_proto_t *p,
@@ -314,7 +318,7 @@ duct_result_t duct_proto_drain(duct_engine_t *e, duct_proto_t *p,
             duct_unreachable();
         }
     }
-    uint64_t cur = duct_atomic_load(&p->life, acquire);
+    uint64_t cur = duct_atomic_load(&p->rt->life, acquire);
     for (;;) {
         switch ((duct_proto_state_t)(cur >> proto_state_shift)) {
         case proto_on:
@@ -330,7 +334,7 @@ duct_result_t duct_proto_drain(duct_engine_t *e, duct_proto_t *p,
             duct_unreachable();
         }
         uint64_t next = ((uint64_t)proto_draining << proto_state_shift) | (cur & proto_hold_mask);
-        if (duct_atomic_cas(weak, &p->life, &cur, next, acq_rel, acquire))
+        if (duct_atomic_cas(weak, &p->rt->life, &cur, next, acq_rel, acquire))
             break;
     }
     s_off_waiter_arm(p, waiter);
@@ -347,7 +351,7 @@ duct_result_t duct_proto_disable_begin(duct_proto_t *p, duct_proto_off_fn done, 
     bool prepped = s_off_waiter_prep(done, ctx, &waiter);
     duct_do_if(!prepped, return rc_no_memory);
 
-    uint64_t cur = duct_atomic_load(&p->life, acquire);
+    uint64_t cur = duct_atomic_load(&p->rt->life, acquire);
     for (;;) {
         uint64_t holds = cur & proto_hold_mask;
         switch ((duct_proto_state_t)(cur >> proto_state_shift)) {
@@ -369,12 +373,12 @@ duct_result_t duct_proto_disable_begin(duct_proto_t *p, duct_proto_off_fn done, 
             duct_unreachable();
         }
         duct_do_if(holds == proto_hold_mask, duct_del(waiter); return rc_no_memory);
-        if (duct_atomic_cas(weak, &p->life, &cur, cur + 1ull, acq_rel, acquire))
+        if (duct_atomic_cas(weak, &p->rt->life, &cur, cur + 1ull, acq_rel, acquire))
             break;
     }
     s_off_waiter_arm(p, waiter);
 
-    cur = duct_atomic_load(&p->life, acquire);
+    cur = duct_atomic_load(&p->rt->life, acquire);
     for (;;) {
         switch ((duct_proto_state_t)(cur >> proto_state_shift)) {
         case proto_off:
@@ -391,7 +395,7 @@ duct_result_t duct_proto_disable_begin(duct_proto_t *p, duct_proto_off_fn done, 
             duct_unreachable();
         }
         uint64_t next = ((uint64_t)proto_closing << proto_state_shift) | (cur & proto_hold_mask);
-        if (duct_atomic_cas(weak, &p->life, &cur, next, acq_rel, acquire))
+        if (duct_atomic_cas(weak, &p->rt->life, &cur, next, acq_rel, acquire))
             break;
     }
     *out_entered = true;
@@ -407,13 +411,13 @@ duct_result_t duct_proto_enable(duct_engine_t *e, duct_proto_t *p,
 
     uint64_t expected = (uint64_t)proto_off << proto_state_shift;
     uint64_t enabling = (uint64_t)proto_enabling << proto_state_shift;
-    if (!duct_atomic_cas(strong, &p->life, &expected, enabling, acq_rel, acquire))
+    if (!duct_atomic_cas(strong, &p->rt->life, &expected, enabling, acq_rel, acquire))
         return rc_invalid_order;
     if (cfg) {
         p->cfg = *cfg;
         s_proto_admit_fill(p);
     }
-    duct_atomic_store(&p->life, (uint64_t)proto_on << proto_state_shift, release);
+    duct_atomic_store(&p->rt->life, (uint64_t)proto_on << proto_state_shift, release);
     return rc_ok;
 }
 

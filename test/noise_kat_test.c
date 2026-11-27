@@ -33,41 +33,52 @@ static constexpr size_t   k_message_cap = 160u;
 static uint8_t g_ephemeral[k_ephemerals][duct_noise_key_size];
 static unsigned g_minted;
 
-static bool s_kat_keygen(void *ctx, uint8_t *priv, uint8_t *pub, uint8_t *wire_pub)
+static bool s_kat_keygen(void *ctx, duct_view_u8 priv, duct_view_u8 pub, duct_view_u8 wire_pub)
 {
-    if (g_minted >= k_ephemerals)
+    if (g_minted >= k_ephemerals || !priv.data || priv.size < duct_noise_key_size)
         return false;
     const uint8_t *raw = g_ephemeral[g_minted++];
-    memcpy(priv, raw, duct_noise_key_size);
-    if (!duct_crypto_kex_ossl_x25519()->from_priv(ctx, raw, pub, wire_pub))
-        return false;
-    return true;
+    memcpy(priv.data, raw, duct_noise_key_size);
+    return duct_crypto_kex_ossl_x25519()->from_priv(
+        ctx, (duct_view_cu8){ raw, duct_noise_key_size }, pub, wire_pub);
 }
 
+typedef struct {
+    uint8_t priv[duct_noise_key_size];
+    uint8_t pub[duct_noise_key_size];
+} kat_keypair_t;
+
 static duct_noise_hs_t *s_kat_hs_create(duct_noise_pattern_t pattern,
-                                        const duct_noise_keypair_t *ls,
+                                        const kat_keypair_t *ls,
                                         const uint8_t rs_pub[32],
                                         const uint8_t psk[32],
                                         bool is_initiator,
-                                        duct_view_u8 prologue)
+                                        duct_view_cu8 prologue)
 {
     static duct_crypto_kex_t g_kat_kex;
     if (!g_kat_kex.keygen) {
         g_kat_kex = *duct_crypto_kex_ossl_x25519();
         g_kat_kex.keygen = s_kat_keygen;
     }
-    const duct_noise_suite_t suite = {
-        .pattern   = pattern,
-        .dh        = &g_kat_kex,
-        .dh_static = duct_crypto_kex_ossl_x25519(),
+    const duct_noise_slot_spec_t slots[2] = {
+        duct_noise_slot(&g_kat_kex, fl_nslot_none),
+        duct_noise_slot(duct_crypto_kex_ossl_x25519(), fl_nslot_static | fl_nslot_pre_resp),
     };
-    return duct_noise_hs_create_for_suite(
-        &suite,
-        (duct_view_cu8){ .data = ls->priv, .size = duct_noise_key_size },
-        (duct_view_cu8){ .data = ls->pub,  .size = duct_noise_key_size },
-        (duct_view_cu8){ .data = rs_pub,   .size = rs_pub ? duct_noise_key_size : 0u },
-        (duct_view_cu8){ .data = psk,      .size = 32u },
-        is_initiator, prologue);
+    const duct_noise_suite_t suite = {
+        .pattern = pattern,
+        .n_slots = 2u,
+        .slots   = slots,
+        .prog    = pattern == noise_pattern_xkpsk3 ? duct_noise_prog_xkpsk3() : duct_noise_prog_ikpsk2(),
+    };
+    const duct_noise_static_slot_t st = {
+        .priv       = { .data = ls->priv, .size = duct_noise_key_size },
+        .pub        = { .data = ls->pub,  .size = duct_noise_key_size },
+        .remote_pub = { .data = rs_pub,   .size = rs_pub ? duct_noise_key_size : 0u },
+    };
+    const duct_view_cu8 psk_v = { .data = psk, .size = 32u };
+    return duct_noise_hs_create(&suite, seal_framing_stream, 1u, &st,
+                                1u, &psk_v, (duct_view_cu8){},
+                                is_initiator, prologue);
 }
 
 #include "noise_kat_ikpsk2.h"
@@ -140,17 +151,17 @@ static void s_fill(size_t n, uint8_t p[static n], uint8_t first)
         p[i] = (uint8_t)(first + i);
 }
 
-static duct_view_u8 s_bytes(size_t n, const uint8_t p[static n])
+static duct_view_cu8 s_cbytes(size_t n, const uint8_t p[static n])
 {
-    return duct_view(duct_view_u8, (void *)p, n);
+    return (duct_view_cu8){ p, n };
 }
 
-static duct_view_u8 s_text(const char *s)
+static duct_view_cu8 s_ctext(const char *s)
 {
-    return s_bytes(strlen(s), (const uint8_t *)s);
+    return s_cbytes(strlen(s), (const uint8_t *)s);
 }
 
-static bool s_same(size_t n, const uint8_t got[static n], duct_view_u8 want)
+static bool s_same(size_t n, const uint8_t got[static n], duct_view_cu8 want)
 {
     return n == want.size && memcmp(got, want.data, n) == 0;
 }
@@ -181,10 +192,10 @@ static void s_expect_message(const char *name, const uint8_t *got, const uint8_t
 /** @brief The two ends of a run: what they are given, and the bytes they write. */
 typedef struct {
     duct_noise_pattern_t    pattern;
-    duct_noise_keypair_t    ki,
+    kat_keypair_t           ki,
                             kr;
     const uint8_t          *psk;
-    duct_view_u8              payload[3];
+    duct_view_cu8           payload[3];
     duct_noise_hs_t        *hi,
                            *hr;
     duct_noise_transport_t *ti,
@@ -197,12 +208,12 @@ typedef struct {
 } kat_t;
 
 /** @brief The key the psk token mixes at the responder, whichever peer is asking. */
-static bool s_psk_of(void *ctx, [[maybe_unused]] const uint8_t remote[duct_noise_key_size],
-                     uint8_t out[duct_noise_key_size])
+static bool s_psk_of(void *ctx, [[maybe_unused]] uint8_t slot,
+                     [[maybe_unused]] duct_view_cu8 remote, duct_view_u8 out)
 {
-    if (!ctx)
+    if (!ctx || out.size < duct_noise_key_size)
         return false;
-    memcpy(out, ((kat_t *)ctx)->psk, duct_noise_key_size);
+    memcpy(out.data, ((kat_t *)ctx)->psk, duct_noise_key_size);
     return true;
 }
 
@@ -213,16 +224,19 @@ static const char *s_ik_messages(kat_t *k)
     uint8_t remote[duct_noise_key_size],
             payload[64];
     size_t payload_len = 0u;
-    if (!duct_noise_hs_write_msg1(k->hi, k->payload[0], sizeof k->msg[0], k->msg[0], &k->len[0]))
+    if (!duct_noise_hs_write_step(k->hi, k->payload[0], (duct_view_u8){ k->msg[0], sizeof k->msg[0] }, &k->len[0]))
         return "message 1 failed";
-    if (!duct_noise_hs_read_msg1(k->hr, s_bytes(k->len[0], k->msg[0]), remote, sizeof payload,
-                                 payload, &payload_len)
+    if (!duct_noise_hs_read_step(k->hr, s_cbytes(k->len[0], k->msg[0]), nullptr,
+                                 (duct_view_u8){ remote, sizeof remote }, nullptr,
+                                 (duct_view_u8){ payload, sizeof payload }, &payload_len)
         || memcmp(remote, k->ki.pub, sizeof remote) != 0
         || !s_same(payload_len, payload, k->payload[0]))
         return "message 1 was not read";
-    if (!duct_noise_hs_write_msg2(k->hr, k->payload[1], sizeof k->msg[1], k->msg[1], &k->len[1]))
+    if (!duct_noise_hs_write_step(k->hr, k->payload[1], (duct_view_u8){ k->msg[1], sizeof k->msg[1] }, &k->len[1]))
         return "message 2 failed";
-    if (!duct_noise_hs_read_msg2(k->hi, s_bytes(k->len[1], k->msg[1])))
+    if (!duct_noise_hs_read_step(k->hi, s_cbytes(k->len[1], k->msg[1]), nullptr,
+                                 (duct_view_u8){}, nullptr,
+                                 (duct_view_u8){ payload, sizeof payload }, &payload_len))
         return "message 2 was not read";
     return nullptr;
 }
@@ -234,19 +248,25 @@ static const char *s_xk_messages(kat_t *k)
     uint8_t remote[duct_noise_key_size],
             payload[64];
     size_t payload_len = 0u;
-    if (!duct_noise_hs_write_msg1_xk(k->hi, k->payload[0], sizeof k->msg[0], k->msg[0], &k->len[0]))
+    if (!duct_noise_hs_write_step(k->hi, k->payload[0], (duct_view_u8){ k->msg[0], sizeof k->msg[0] }, &k->len[0]))
         return "message 1 failed";
-    if (!duct_noise_hs_read_msg1_xk(k->hr, s_bytes(k->len[0], k->msg[0]), sizeof payload, payload, &payload_len)
+    if (!duct_noise_hs_read_step(k->hr, s_cbytes(k->len[0], k->msg[0]), nullptr,
+                                 (duct_view_u8){}, nullptr,
+                                 (duct_view_u8){ payload, sizeof payload }, &payload_len)
         || !s_same(payload_len, payload, k->payload[0]))
         return "message 1 was not read";
-    if (!duct_noise_hs_write_msg2_xk(k->hr, k->payload[1], sizeof k->msg[1], k->msg[1], &k->len[1]))
+    if (!duct_noise_hs_write_step(k->hr, k->payload[1], (duct_view_u8){ k->msg[1], sizeof k->msg[1] }, &k->len[1]))
         return "message 2 failed";
-    if (!duct_noise_hs_read_msg2_xk(k->hi, s_bytes(k->len[1], k->msg[1])))
+    if (!duct_noise_hs_read_step(k->hi, s_cbytes(k->len[1], k->msg[1]), nullptr,
+                                 (duct_view_u8){}, nullptr,
+                                 (duct_view_u8){ payload, sizeof payload }, &payload_len))
         return "message 2 was not read";
-    if (!duct_noise_hs_write_msg3_xk(k->hi, k->payload[2], sizeof k->msg[2], k->msg[2], &k->len[2]))
+    if (!duct_noise_hs_write_step(k->hi, k->payload[2], (duct_view_u8){ k->msg[2], sizeof k->msg[2] }, &k->len[2]))
         return "message 3 failed";
-    if (!duct_noise_hs_read_msg3_xk(k->hr, s_bytes(k->len[2], k->msg[2]), s_psk_of, k, remote,
-                                    sizeof payload, payload, &payload_len)
+    const duct_noise_read_policy_t pol = { .ctx = k, .psk_for = s_psk_of };
+    if (!duct_noise_hs_read_step(k->hr, s_cbytes(k->len[2], k->msg[2]), &pol,
+                                 (duct_view_u8){ remote, sizeof remote }, nullptr,
+                                 (duct_view_u8){ payload, sizeof payload }, &payload_len)
         || memcmp(remote, k->ki.pub, sizeof remote) != 0
         || !s_same(payload_len, payload, k->payload[2]))
         return "message 3 was not read";
@@ -262,7 +282,8 @@ static const char *s_handshake(kat_t *k)
         return err;
     uint8_t exporter_r[sizeof k->exporter];
     if (!duct_noise_hs_split(k->hi, &k->ti) || !duct_noise_hs_split(k->hr, &k->tr)
-        || !duct_noise_hs_exporter(k->hi, k->exporter) || !duct_noise_hs_exporter(k->hr, exporter_r)
+        || !duct_noise_hs_exporter(k->hi, (duct_view_u8){ k->exporter, sizeof k->exporter })
+        || !duct_noise_hs_exporter(k->hr, (duct_view_u8){ exporter_r, sizeof exporter_r })
         || memcmp(k->exporter, exporter_r, sizeof exporter_r) != 0
         || memcmp(duct_noise_transport_send_key(k->ti),
                   duct_noise_transport_recv_key(k->tr), duct_noise_key_size) != 0
@@ -283,22 +304,31 @@ static const char *s_run(kat_t *k)
     s_fill(sizeof si, si, 0x01u);
     s_fill(sizeof sr, sr, 0x21u);
     s_fill(sizeof psk, psk, 0xa1u);
-    if (!duct_noise_keypair_from_priv(&k->ki, si) || !duct_noise_keypair_from_priv(&k->kr, sr))
+    if (!duct_noise_keypair_from_priv_for(nullptr,
+            (duct_view_cu8){ si, sizeof si },
+            (duct_view_u8){ k->ki.pub, sizeof k->ki.pub }, (duct_view_u8){})
+        || !duct_noise_keypair_from_priv_for(nullptr,
+            (duct_view_cu8){ sr, sizeof sr },
+            (duct_view_u8){ k->kr.pub, sizeof k->kr.pub }, (duct_view_u8){}))
         return "static keys failed";
-    k->hi = s_kat_hs_create(noise_pattern_ikpsk2, &k->ki, k->kr.pub, psk, true, (duct_view_u8){});
-    k->hr = s_kat_hs_create(noise_pattern_ikpsk2, &k->kr, nullptr, psk, false, (duct_view_u8){});
+    memcpy(k->ki.priv, si, sizeof k->ki.priv);
+    memcpy(k->kr.priv, sr, sizeof k->kr.priv);
+    k->hi = s_kat_hs_create(noise_pattern_ikpsk2, &k->ki, k->kr.pub, psk, true, (duct_view_cu8){});
+    k->hr = s_kat_hs_create(noise_pattern_ikpsk2, &k->kr, nullptr, psk, false, (duct_view_cu8){});
     if (!k->hi || !k->hr)
         return "handshake state failed";
 
-    k->payload[0] = s_text(k_msg1_payload);
-    k->payload[1] = s_text(k_msg2_payload);
+    k->payload[0] = s_ctext(k_msg1_payload);
+    k->payload[1] = s_ctext(k_msg2_payload);
     auto err = s_handshake(k);
     if (err)
         return err;
     if (k->len[0] != sizeof k_msg1 || k->len[1] != sizeof k_msg2)
         return "a message has another size";
-    size_t n1 = duct_noise_transport_seal(k->ti, (duct_view_u8[]){ s_text(k_plain) }, 1u, sizeof k->sealed_i2r, k->sealed_i2r);
-    size_t n2 = duct_noise_transport_seal(k->tr, (duct_view_u8[]){ s_text(k_plain) }, 1u, sizeof k->sealed_r2i, k->sealed_r2i);
+    size_t n1 = duct_noise_transport_seal(k->ti, (duct_view_u8[]){ { (void *)k_plain, strlen(k_plain) } },
+                                          1u, (duct_view_u8){ k->sealed_i2r, sizeof k->sealed_i2r });
+    size_t n2 = duct_noise_transport_seal(k->tr, (duct_view_u8[]){ { (void *)k_plain, strlen(k_plain) } },
+                                          1u, (duct_view_u8){ k->sealed_r2i, sizeof k->sealed_r2i });
     return n1 == sizeof k->sealed_i2r && n2 == sizeof k->sealed_r2i ? nullptr : "sealing failed";
 }
 
@@ -317,7 +347,8 @@ static const char *s_transport(kat_t *k, const vector_t *v)
                 plain[64];
         size_t sealed_len = sizeof counter + m->ct_len,
                plain_len = 0u;
-        if (duct_noise_transport_seal(from, (duct_view_u8[]){ s_bytes(m->payload_len, m->payload) }, 1u, sizeof wire, wire) != sealed_len)
+        if (duct_noise_transport_seal(from, (duct_view_u8[]){ { (void *)m->payload, m->payload_len } },
+                                      1u, (duct_view_u8){ wire, sizeof wire }) != sealed_len)
             return "a transport message sealed to another size";
         uint8_t covered[duct_noise_counter_size];
         memcpy(covered, counter, sizeof counter);
@@ -327,10 +358,12 @@ static const char *s_transport(kat_t *k, const vector_t *v)
         s_expect("vector transport message", wire + sizeof counter, m->ct, m->ct_len);
         uint64_t used = from->send_counter - 1u;
         for (size_t cut = 0u; cut <= m->payload_len; ++cut) {
-            duct_view_u8 parts[3] = { s_bytes(cut, m->payload), {}, s_bytes(m->payload_len - cut, m->payload + cut) };
+            duct_view_u8 parts[3] = {
+                { (void *)m->payload, cut }, {}, { (void *)(m->payload + cut), m->payload_len - cut }
+            };
             uint8_t again[sizeof wire];
             from->send_counter = used;
-            if (duct_noise_transport_seal(from, parts, 3u, sizeof again, again) != sealed_len
+            if (duct_noise_transport_seal(from, parts, 3u, (duct_view_u8){ again, sizeof again }) != sealed_len
                 || memcmp(again, wire, sealed_len) != 0)
                 return "a transport message cut into spans sealed to other bytes";
         }
@@ -339,8 +372,9 @@ static const char *s_transport(kat_t *k, const vector_t *v)
         duct_noise_counter_cover(duct_noise_transport_recv_key(to), to->counter_size, wire,
                                  wire + sizeof counter);
         memcpy(wire + sizeof counter, m->ct, m->ct_len);
-        if (!duct_noise_transport_unseal(to, s_bytes(sealed_len, wire), sizeof plain, plain, &plain_len)
-            || !s_same(plain_len, plain, s_bytes(m->payload_len, m->payload)))
+        if (!duct_noise_transport_unseal(to, s_cbytes(sealed_len, wire),
+                                         (duct_view_u8){ plain, sizeof plain }, &plain_len)
+            || !s_same(plain_len, plain, s_cbytes(m->payload_len, m->payload)))
             return "a transport message was not read";
     }
     return nullptr;
@@ -355,10 +389,17 @@ static const char *s_run_vector(kat_t *k, const vector_t *v)
     g_minted = 0u;
     memcpy(g_ephemeral[0], v->init_ephemeral, duct_noise_key_size);
     memcpy(g_ephemeral[1], v->resp_ephemeral, duct_noise_key_size);
-    if (!duct_noise_keypair_from_priv(&k->ki, v->init_static) || !duct_noise_keypair_from_priv(&k->kr, v->resp_static)
+    if (!duct_noise_keypair_from_priv_for(nullptr,
+            (duct_view_cu8){ v->init_static, duct_noise_key_size },
+            (duct_view_u8){ k->ki.pub, sizeof k->ki.pub }, (duct_view_u8){})
+        || !duct_noise_keypair_from_priv_for(nullptr,
+            (duct_view_cu8){ v->resp_static, duct_noise_key_size },
+            (duct_view_u8){ k->kr.pub, sizeof k->kr.pub }, (duct_view_u8){})
         || memcmp(k->kr.pub, v->resp_static_pub, sizeof k->kr.pub) != 0)
         return "static keys failed";
-    duct_view_u8 prologue = s_bytes(v->prologue_len, v->prologue);
+    memcpy(k->ki.priv, v->init_static, sizeof k->ki.priv);
+    memcpy(k->kr.priv, v->resp_static, sizeof k->kr.priv);
+    duct_view_cu8 prologue = s_cbytes(v->prologue_len, v->prologue);
     k->pattern = v->pattern;
     k->psk = v->psk;
     k->hi = s_kat_hs_create(v->pattern, &k->ki, k->kr.pub, v->psk, true, prologue);
@@ -366,7 +407,7 @@ static const char *s_run_vector(kat_t *k, const vector_t *v)
     if (!k->hi || !k->hr)
         return "handshake state failed";
     for (unsigned i = 0u; i < v->handshake_messages; ++i)
-        k->payload[i] = s_bytes(v->message[i].payload_len, v->message[i].payload);
+        k->payload[i] = s_cbytes(v->message[i].payload_len, v->message[i].payload);
     auto err = s_handshake(k);
     if (err)
         return err;

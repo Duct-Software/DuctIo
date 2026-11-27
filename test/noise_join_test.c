@@ -278,17 +278,15 @@ static const char *s_scenarios(duct_engine_t *io, uint16_t port, bool any_peer,
     return nullptr;
 }
 
-static const char *sc_join(bool any_peer, const duct_noise_keypair_t *srv_kp,
-                           const duct_noise_keypair_t *kp_a,
-                           const duct_noise_keypair_t *kp_b)
+static const char *sc_join(bool any_peer,
+                           const duct_noise_static_slot_t *srv_slot,
+                           const duct_noise_static_slot_t *slot_a,
+                           const duct_noise_static_slot_t *slot_b)
 {
     s_reset();
-    duct_noise_cfg_t srv_cfg = {}, cfg_a = {}, cfg_b = {};
-    srv_cfg.local_static = *srv_kp;
-    cfg_a.local_static = *kp_a;
-    cfg_b.local_static = *kp_b;
-    memcpy(cfg_a.remote_static_pub, srv_kp->pub, duct_noise_key_size);
-    memcpy(cfg_b.remote_static_pub, srv_kp->pub, duct_noise_key_size);
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot },
+                     cfg_a   = { .n_static_slots = 1u, .static_slots = slot_a },
+                     cfg_b   = { .n_static_slots = 1u, .static_slots = slot_b };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io)
@@ -346,19 +344,42 @@ int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    duct_noise_keypair_t srv_kp, kp_a, kp_b;
-    if (!duct_noise_keypair_generate(&srv_kp) || !duct_noise_keypair_generate(&kp_a)
-        || !duct_noise_keypair_generate(&kp_b)) {
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            priv_a[duct_noise_key_size], pub_a[duct_noise_key_size],
+            priv_b[duct_noise_key_size], pub_b[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ priv_a, sizeof priv_a },
+            (duct_view_u8){ pub_a, sizeof pub_a }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ priv_b, sizeof priv_b },
+            (duct_view_u8){ pub_b, sizeof pub_b }, (duct_view_u8){})) {
         fprintf(stderr, "noise_join: keypair generation failed\n");
         return 1;
     }
-    memcpy(g_pub_a, kp_a.pub, sizeof g_pub_a);
-    memcpy(g_pub_b, kp_b.pub, sizeof g_pub_b);
+    memcpy(g_pub_a, pub_a, sizeof g_pub_a);
+    memcpy(g_pub_b, pub_b, sizeof g_pub_b);
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t slot_a = {
+        .priv       = { priv_a, sizeof priv_a },
+        .pub        = { pub_a, sizeof pub_a },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t slot_b = {
+        .priv       = { priv_b, sizeof priv_b },
+        .pub        = { pub_b, sizeof pub_b },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
 
     int pass = 1;
-    auto err = sc_join(false, &srv_kp, &kp_a, &kp_b);
+    auto err = sc_join(false, &srv_slot, &slot_a, &slot_b);
     if (err) { fprintf(stderr, "noise_join: same peer: %s\n", err); pass = 0; }
-    err = sc_join(true, &srv_kp, &kp_a, &kp_b);
+    err = sc_join(true, &srv_slot, &slot_a, &slot_b);
     if (err) { fprintf(stderr, "noise_join: any peer: %s\n", err); pass = 0; }
 
     if (!pass)

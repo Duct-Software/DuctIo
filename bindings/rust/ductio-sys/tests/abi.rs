@@ -73,8 +73,44 @@ fn public_header_layout_matches_compiled_c() {
             ffi::ductio_rs_sizeof_seal_framing()
         );
         assert_eq!(
-            size_of::<ffi::duct_noise_keypair_t>(),
-            ffi::ductio_rs_sizeof_keypair()
+            size_of::<ffi::duct_noise_static_slot_t>(),
+            ffi::ductio_rs_sizeof_static_slot()
+        );
+        assert_eq!(
+            size_of::<ffi::duct_noise_suite_t>(),
+            ffi::ductio_rs_sizeof_noise_suite()
+        );
+        assert_eq!(
+            size_of::<ffi::duct_crypto_hash_t>(),
+            ffi::ductio_rs_sizeof_crypto_hash()
+        );
+        assert_eq!(
+            size_of::<ffi::duct_crypto_kex_t>(),
+            ffi::ductio_rs_sizeof_crypto_kex()
+        );
+        assert_eq!(
+            size_of::<ffi::duct_crypto_sig_t>(),
+            ffi::ductio_rs_sizeof_crypto_sig()
+        );
+        assert_eq!(
+            size_of::<ffi::duct_seal_mux_cfg_t>(),
+            ffi::ductio_rs_sizeof_seal_mux_cfg()
+        );
+        assert_eq!(
+            size_of::<ffi::duct_frag_rx_t>(),
+            ffi::ductio_rs_sizeof_dgram_frag_rx()
+        );
+        assert_eq!(
+            size_of::<ffi::duct_frag_tx_t>(),
+            ffi::ductio_rs_sizeof_dgram_frag_tx()
+        );
+        assert_eq!(
+            size_of::<ffi::duct_dgram_replay_t>(),
+            ffi::ductio_rs_sizeof_dgram_replay()
+        );
+        assert_eq!(
+            size_of::<ffi::duct_stream_chunk_rx_t>(),
+            ffi::ductio_rs_sizeof_stream_chunk_rx()
         );
         assert_eq!(size_of::<ffi::duct_view_u8>(), ffi::ductio_rs_sizeof_view());
         assert_eq!(

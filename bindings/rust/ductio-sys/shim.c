@@ -1,6 +1,11 @@
 #include "duct.h"
 #include "duct_noise.h"
 #include "duct_seal_engine.h"
+#include "duct_crypto_suite.h"
+#include "duct_dgram_frag.h"
+#include "duct_dgram_replay.h"
+#include "duct_seal_mux.h"
+#include "duct_stream_framer.h"
 #include <stddef.h>
 #include <stdlib.h>
 
@@ -48,7 +53,16 @@ size_t ductio_rs_sizeof_close_reason(void) { return sizeof(duct_close_reason_t);
 size_t ductio_rs_sizeof_send_flags(void) { return sizeof(duct_send_flags_t); }
 size_t ductio_rs_sizeof_seal_role(void) { return sizeof(duct_seal_role_t); }
 size_t ductio_rs_sizeof_seal_framing(void) { return sizeof(duct_seal_framing_t); }
-size_t ductio_rs_sizeof_keypair(void) { return sizeof(duct_noise_keypair_t); }
+size_t ductio_rs_sizeof_static_slot(void) { return sizeof(duct_noise_static_slot_t); }
+size_t ductio_rs_sizeof_noise_suite(void) { return sizeof(duct_noise_suite_t); }
+size_t ductio_rs_sizeof_crypto_hash(void) { return sizeof(duct_crypto_hash_t); }
+size_t ductio_rs_sizeof_crypto_kex(void) { return sizeof(duct_crypto_kex_t); }
+size_t ductio_rs_sizeof_crypto_sig(void) { return sizeof(duct_crypto_sig_t); }
+size_t ductio_rs_sizeof_seal_mux_cfg(void) { return sizeof(duct_seal_mux_cfg_t); }
+size_t ductio_rs_sizeof_dgram_frag_rx(void) { return sizeof(duct_frag_rx_t); }
+size_t ductio_rs_sizeof_dgram_frag_tx(void) { return sizeof(duct_frag_tx_t); }
+size_t ductio_rs_sizeof_dgram_replay(void) { return sizeof(duct_dgram_replay_t); }
+size_t ductio_rs_sizeof_stream_chunk_rx(void) { return sizeof(duct_stream_chunk_rx_t); }
 size_t ductio_rs_sizeof_view(void) { return sizeof(duct_view_u8); }
 size_t ductio_rs_sizeof_frame(void) { return sizeof(duct_frame_t); }
 size_t ductio_rs_sizeof_inter_batch(void) { return sizeof(duct_inter_batch_t); }

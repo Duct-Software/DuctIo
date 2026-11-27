@@ -23,10 +23,10 @@ typedef struct {
 } toy_aead_ctx_t;
 
 static bool s_toy_aead_init([[maybe_unused]] void *prov_ctx, void *ctx,
-                            const uint8_t *key, [[maybe_unused]] duct_aead_dir_t dir)
+                            duct_view_cu8 key, [[maybe_unused]] duct_aead_dir_t dir)
 {
-    duct_do_if(!ctx || !key, return false);
-    memcpy(((toy_aead_ctx_t *)ctx)->key, key, 32u);
+    duct_do_if(!ctx || !key.data || key.size < 32u, return false);
+    memcpy(((toy_aead_ctx_t *)ctx)->key, key.data, 32u);
     return true;
 }
 
@@ -45,7 +45,8 @@ static void s_toy_keystream(const uint8_t key[static 32], const uint8_t nonce[st
     msg[13] = (uint8_t)(ctr >> 8u);
     msg[14] = (uint8_t)(ctr >> 16u);
     msg[15] = (uint8_t)(ctr >> 24u);
-    duct_discard duct_hmac_sha256(key, 32u, msg, sizeof msg, block);
+    duct_discard duct_hmac_sha256((duct_view_cu8){ key, 32u }, (duct_view_cu8){ msg, sizeof msg },
+                                  (duct_view_u8){ block, 32u });
 }
 
 static void s_toy_tag(const uint8_t key[static 32], const uint8_t nonce[static 12],
@@ -71,44 +72,48 @@ static void s_toy_tag(const uint8_t key[static 32], const uint8_t nonce[static 1
     for (unsigned i = 0u; i < 8u; ++i)
         tmp[p++] = (uint8_t)(l >> (8u * i));
     uint8_t full[32];
-    duct_discard duct_hmac_sha256(tag_key, 32u, tmp, p, full);
+    duct_discard duct_hmac_sha256((duct_view_cu8){ tag_key, 32u }, (duct_view_cu8){ tmp, p },
+                                  (duct_view_u8){ full, sizeof full });
     memcpy(out_tag, full, 16u);
     free(tmp);
 }
 
-static bool s_toy_seal([[maybe_unused]] void *prov_ctx, void *ctx, const uint8_t *nonce,
+static bool s_toy_seal([[maybe_unused]] void *prov_ctx, void *ctx, duct_view_cu8 nonce,
                        duct_view_cu8 ad, const duct_view_u8 *spans, size_t n_spans,
-                       uint8_t *out_ct_and_tag)
+                       duct_view_u8 out_ct_and_tag)
 {
-    duct_do_if(!ctx || !nonce || !out_ct_and_tag, return false);
+    duct_do_if(!ctx || !nonce.data || nonce.size < 12u || !out_ct_and_tag.data, return false);
     auto k = ((const toy_aead_ctx_t *)ctx)->key;
     size_t off = 0u;
     uint32_t blk_ctr = 1u;
     uint8_t ks[32];
     size_t ks_pos = 32u;
     for (size_t i = 0u; i < n_spans; ++i) {
+        duct_do_if(off + spans[i].size + 16u > out_ct_and_tag.size, return false);
         auto s = (const uint8_t *)spans[i].data;
         for (size_t j = 0u; j < spans[i].size; ++j) {
             if (ks_pos == 32u) {
-                s_toy_keystream(k, nonce, blk_ctr++, ks);
+                s_toy_keystream(k, nonce.data, blk_ctr++, ks);
                 ks_pos = 0u;
             }
-            out_ct_and_tag[off++] = s[j] ^ ks[ks_pos++];
+            out_ct_and_tag.data[off++] = s[j] ^ ks[ks_pos++];
         }
     }
-    s_toy_tag(k, nonce, ad, out_ct_and_tag, off, out_ct_and_tag + off);
+    duct_do_if(off + 16u > out_ct_and_tag.size, return false);
+    s_toy_tag(k, nonce.data, ad, out_ct_and_tag.data, off, out_ct_and_tag.data + off);
     return true;
 }
 
-static bool s_toy_open([[maybe_unused]] void *prov_ctx, void *ctx, const uint8_t *nonce,
-                       duct_view_cu8 ad, duct_view_cu8 ct_and_tag, uint8_t *out_pt)
+static bool s_toy_open([[maybe_unused]] void *prov_ctx, void *ctx, duct_view_cu8 nonce,
+                       duct_view_cu8 ad, duct_view_cu8 ct_and_tag, duct_view_u8 out_pt)
 {
-    duct_do_if(!ctx || !nonce || ct_and_tag.size < 16u, return false);
+    duct_do_if(!ctx || !nonce.data || nonce.size < 12u || ct_and_tag.size < 16u, return false);
     auto k = ((const toy_aead_ctx_t *)ctx)->key;
     size_t ct_len = ct_and_tag.size - 16u;
+    duct_do_if(ct_len && (!out_pt.data || out_pt.size < ct_len), return false);
     auto in = (const uint8_t *)ct_and_tag.data;
     uint8_t want_tag[16];
-    s_toy_tag(k, nonce, ad, in, ct_len, want_tag);
+    s_toy_tag(k, nonce.data, ad, in, ct_len, want_tag);
     if (!duct_ct_equal(want_tag, in + ct_len, 16u))
         return false;
     uint32_t blk_ctr = 1u;
@@ -116,44 +121,51 @@ static bool s_toy_open([[maybe_unused]] void *prov_ctx, void *ctx, const uint8_t
     size_t ks_pos = 32u;
     for (size_t j = 0u; j < ct_len; ++j) {
         if (ks_pos == 32u) {
-            s_toy_keystream(k, nonce, blk_ctr++, ks);
+            s_toy_keystream(k, nonce.data, blk_ctr++, ks);
             ks_pos = 0u;
         }
-        out_pt[j] = in[j] ^ ks[ks_pos++];
+        out_pt.data[j] = in[j] ^ ks[ks_pos++];
     }
     return true;
 }
 
-static bool s_toy_dh_from_priv([[maybe_unused]] void *ctx, const uint8_t *priv,
-                               uint8_t *pub, uint8_t *wire_pub)
+static bool s_toy_dh_from_priv([[maybe_unused]] void *ctx, duct_view_cu8 priv,
+                               duct_view_u8 pub, duct_view_u8 wire_pub)
 {
-    duct_do_if(!priv || !pub || !wire_pub, return false);
+    duct_do_if(!priv.data || priv.size < 32u || !pub.data || pub.size < 32u
+               || (wire_pub.data && wire_pub.size < 32u), return false);
     uint8_t tag = 0x5au;
-    duct_discard duct_hmac_sha256(priv, 32u, &tag, 1u, pub);
-    memcpy(wire_pub, pub, 32u);
+    duct_discard duct_hmac_sha256((duct_view_cu8){ priv.data, 32u }, (duct_view_cu8){ &tag, 1u },
+                                  (duct_view_u8){ pub.data, 32u });
+    if (wire_pub.data)
+        memcpy(wire_pub.data, pub.data, 32u);
     return true;
 }
 
-static bool s_toy_dh_keygen(void *ctx, uint8_t *priv, uint8_t *pub, uint8_t *wire_pub)
+static bool s_toy_dh_keygen(void *ctx, duct_view_u8 priv, duct_view_u8 pub, duct_view_u8 wire_pub)
 {
-    if (!duct_random_bytes(priv, 32u))
+    duct_do_if(!priv.data || priv.size < 32u, return false);
+    if (!duct_random_bytes(priv.data, 32u))
         return false;
-    return s_toy_dh_from_priv(ctx, priv, pub, wire_pub);
+    return s_toy_dh_from_priv(ctx, (duct_view_cu8){ priv.data, 32u }, pub, wire_pub);
 }
 
-static bool s_toy_dh([[maybe_unused]] void *ctx, const uint8_t *priv,
-                     const uint8_t *own_wire_pub, const uint8_t *peer_wire_pub,
-                     uint8_t *out_ss)
+static bool s_toy_dh([[maybe_unused]] void *ctx, duct_view_cu8 priv,
+                     duct_view_cu8 own_wire_pub, duct_view_cu8 peer_wire_pub,
+                     duct_view_u8 out_ss)
 {
-    duct_do_if(!priv || !own_wire_pub || !peer_wire_pub || !out_ss, return false);
+    duct_do_if(!priv.data || priv.size < 32u || !own_wire_pub.data || own_wire_pub.size < 32u
+               || !peer_wire_pub.data || peer_wire_pub.size < 32u || !out_ss.data || out_ss.size < 32u,
+               return false);
     uint8_t buf[64];
-    int cmp = memcmp(own_wire_pub, peer_wire_pub, 32u);
-    const uint8_t *a = cmp <= 0 ? own_wire_pub : peer_wire_pub;
-    const uint8_t *b = cmp <= 0 ? peer_wire_pub : own_wire_pub;
+    int cmp = memcmp(own_wire_pub.data, peer_wire_pub.data, 32u);
+    const uint8_t *a = cmp <= 0 ? own_wire_pub.data : peer_wire_pub.data;
+    const uint8_t *b = cmp <= 0 ? peer_wire_pub.data : own_wire_pub.data;
     memcpy(buf, a, 32u);
     memcpy(buf + 32u, b, 32u);
     static const char key_lbl[] = "toy-dh";
-    duct_discard duct_hmac_sha256(key_lbl, sizeof key_lbl - 1u, buf, sizeof buf, out_ss);
+    duct_discard duct_hmac_sha256((duct_view_cu8){ (const uint8_t *)key_lbl, sizeof key_lbl - 1u },
+                                  (duct_view_cu8){ buf, sizeof buf }, (duct_view_u8){ out_ss.data, 32u });
     return true;
 }
 
@@ -288,35 +300,43 @@ static const char *s_test_enc_len2_unit(const duct_crypto_hash_t *hash,
                                         const duct_crypto_kex_t *kex,
                                         bool with_kex_static)
 {
+    const duct_noise_slot_spec_t slots[2] = {
+        duct_noise_slot(kex, fl_nslot_none),
+        duct_noise_slot(kex, fl_nslot_static),
+    };
     duct_noise_suite_t su = {
-        .pattern      = noise_pattern_ikpsk2,
-        .pattern_desc = duct_noise_pattern_nx(),
-        .dh           = kex,
-        .dh_static    = kex,
-        .hash         = hash,
-        .aead         = aead,
-        .fmt          = {
-            .hs_fmt    = noise_hs_len2_be,
-            .tp_fmt    = noise_tp_enc_len2_le,
+        .prog  = duct_noise_prog_nx(),
+        .n_slots = 2u, .slots = slots,
+        .hash  = hash,
+        .aead  = aead,
+        .fmt   = {
+            .hs_codec  = duct_noise_hs_len2_be(),
+            .tp_codec  = duct_noise_tp_enc_len2_le(),
             .mask_mode = noise_mask_none,
         },
     };
     duct_seal_engine_vtbl_t vt;
-    if (!duct_noise_vtbl_for_suite(&vt, &su, false, 0u))
+    if (!duct_noise_vtbl_for_suite(&vt, &su, seal_framing_stream, 0u))
         return "vtbl_for_suite failed";
     if (!duct_has(vt.flags, fl_seal_stream_self_frame) || vt.pdu_hdr_size != 0u
         || vt.pdu_len != nullptr || vt.pdu_overhead != 2u + 2u * aead->tag_len)
         return "unexpected self-frame vtbl shape";
 
     uint8_t sp_priv[32], sp_pub[32], sp_wpub[32];
-    if (with_kex_static && !kex->keygen(kex->ctx, sp_priv, sp_pub, sp_wpub))
+    if (with_kex_static && !kex->keygen(kex->ctx, (duct_view_u8){ sp_priv, sizeof sp_priv },
+                                        (duct_view_u8){ sp_pub, sizeof sp_pub },
+                                        (duct_view_u8){ sp_wpub, sizeof sp_wpub }))
         return "srv static keygen failed";
 
-    duct_noise_cfg_t srv_cfg = { .suite = su };
-    if (with_kex_static) {
-        srv_cfg.local_static_priv_ex = (duct_view_cu8){ sp_priv, sizeof sp_priv };
-        srv_cfg.local_static_pub_ex  = (duct_view_cu8){ sp_wpub, sizeof sp_wpub };
-    }
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { sp_priv, sizeof sp_priv },
+        .pub  = { sp_wpub, sizeof sp_wpub },
+    };
+    duct_noise_cfg_t srv_cfg = {
+        .suite          = su,
+        .n_static_slots = with_kex_static ? 1u : 0u,
+        .static_slots   = with_kex_static ? &srv_slot : nullptr,
+    };
     duct_noise_cfg_t cli_cfg = { .suite = su };
 
     auto srv = vt.create(&vt, &srv_cfg, seal_role_responder);
@@ -381,7 +401,7 @@ static const char *s_test_enc_len2_unit(const duct_crypto_hash_t *hash,
         }
         memcpy(mutable_buf, msgs[i], mlens[i]);
         duct_view_u8 sv = { mutable_buf, mlens[i] };
-        vt.seal(cli, &sv, 1u, wire + wpos);
+        vt.seal(cli, &sv, 1u, (duct_view_u8){ wire + wpos, need });
         wpos += need;
     }
 
@@ -408,7 +428,7 @@ static const char *s_test_enc_len2_unit(const duct_crypto_hash_t *hash,
     size_t bneed = vt.seal_size(cli, mlens[0]);
     memcpy(mutable_buf, m1, mlens[0]);
     duct_view_u8 sv = { mutable_buf, mlens[0] };
-    vt.seal(cli, &sv, 1u, bad);
+    vt.seal(cli, &sv, 1u, (duct_view_u8){ bad, bneed });
     bad[4] ^= 0xffu;
     s_mock_reset(&sp);
     sp.base.stream_consumed = 0u;
@@ -505,31 +525,39 @@ static const char *s_test_live_tcp(const duct_crypto_hash_t *hash,
     g_tcp_cli_tok = (duct_handle_t){};
     g_tcp_err = nullptr;
 
+    const duct_noise_slot_spec_t slots[2] = {
+        duct_noise_slot(kex, fl_nslot_none),
+        duct_noise_slot(kex, fl_nslot_static),
+    };
     duct_noise_suite_t su = {
-        .pattern      = noise_pattern_ikpsk2,
-        .pattern_desc = duct_noise_pattern_nx(),
-        .dh           = kex,
-        .dh_static    = kex,
-        .hash         = hash,
-        .aead         = aead,
-        .fmt          = {
-            .hs_fmt    = noise_hs_len2_be,
-            .tp_fmt    = noise_tp_enc_len2_le,
+        .prog    = duct_noise_prog_nx(),
+        .n_slots = 2u, .slots = slots,
+        .hash    = hash,
+        .aead    = aead,
+        .fmt     = {
+            .hs_codec  = duct_noise_hs_len2_be(),
+            .tp_codec  = duct_noise_tp_enc_len2_le(),
             .mask_mode = noise_mask_none,
         },
     };
     duct_seal_engine_vtbl_t vt;
-    if (!duct_noise_vtbl_for_suite(&vt, &su, false, 0u))
+    if (!duct_noise_vtbl_for_suite(&vt, &su, seal_framing_stream, 0u))
         return "live tcp vtbl failed";
 
     uint8_t sp_priv[32], sp_pub[32], sp_wpub[32];
-    if (!kex->keygen(kex->ctx, sp_priv, sp_pub, sp_wpub))
+    if (!kex->keygen(kex->ctx, (duct_view_u8){ sp_priv, sizeof sp_priv },
+                     (duct_view_u8){ sp_pub, sizeof sp_pub },
+                     (duct_view_u8){ sp_wpub, sizeof sp_wpub }))
         return "live tcp keygen failed";
 
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { sp_priv, sizeof sp_priv },
+        .pub  = { sp_wpub, sizeof sp_wpub },
+    };
     duct_noise_cfg_t srv_cfg = {
-        .suite               = su,
-        .local_static_priv_ex = { sp_priv, sizeof sp_priv },
-        .local_static_pub_ex  = { sp_wpub, sizeof sp_wpub },
+        .suite          = su,
+        .n_static_slots = 1u,
+        .static_slots   = &srv_slot,
     };
     duct_noise_cfg_t cli_cfg = { .suite = su };
 

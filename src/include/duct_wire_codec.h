@@ -159,6 +159,8 @@ typedef struct duct_wire_codec {
 
     uint32_t engine_park_len; /**< Bytes waiting in the conn block's engine
                                 *  park, 0 for an empty park. */
+    bool     tx_resume;       /**< True while a @c retry_engine node is queued
+                                *  to drain parked bytes or resume @c tx_flush. */
 
     /** @brief Release this codec's resources.
      *  Frees the seal engine and @c ct_buf — a pin keeps the cleartext

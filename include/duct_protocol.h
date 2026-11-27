@@ -1525,6 +1525,25 @@ struct duct_proto_off_waiter;
 
 typedef void (*duct_proto_off_fn)(duct_proto_t *proto, void *ctx);
 
+/** @brief Runtime-owned lifecycle node of a protocol.
+ *
+ *  The hold word and the off-waiter stack live behind this pointer so a
+ *  borrowed @c const @c duct_proto_t handle can hold and release the
+ *  protocol without casting away const. @c owner names the node's own
+ *  protocol for the off callbacks, which re-enable it. Never written by
+ *  callers; @c duct_proto_create embeds the node in the protocol's own
+ *  allocation.
+ */
+typedef struct duct_proto_rt {
+    /** Hold word: the top byte is the proto state, the low bits count
+     *  outstanding @c duct_proto_post holds. A protocol with outstanding
+     *  holds must not be destroyed. */
+    uint64_t _Atomic life;
+    /* Lock-free Treiber stack of waiter nodes drained once life reaches off/0. */
+    struct duct_proto_off_waiter * _Atomic off_waiters;
+    struct duct_proto *owner;
+} duct_proto_rt_t;
+
 /** @brief Protocol handle — the config, borrowed pointers and all, by value.
  *
  *  Completed here (public) so the runtime and worker can read callbacks and
@@ -1545,12 +1564,9 @@ struct duct_proto {
      *  runtime state the author never sets.
      */
     size_t admit_need[2];
-    /** Hold word owned by the runtime: the top byte is the proto state, the low
-     *  bits count outstanding @c duct_proto_post holds. Never written by
-     *  callers; a protocol with outstanding holds must not be destroyed. */
-    uint64_t _Atomic life;
-    /* Lock-free Treiber stack of waiter nodes drained once life reaches off/0. */
-    struct duct_proto_off_waiter * _Atomic off_waiters;
+    /** Runtime-owned lifecycle node of this protocol's own allocation;
+     *  never written by callers. */
+    duct_proto_rt_t *rt;
 };
 
 /** @brief Borrow the live config off a protocol handle. */

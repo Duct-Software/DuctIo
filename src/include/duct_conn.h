@@ -135,6 +135,9 @@ typedef enum duct_conn_flags : uint16_t {
                                       *  worker direct writes yield to @c tx_olb
                                       *  until the I/O thread installs the new fd
                                       *  and drains queued datagrams onto it. */
+    fl_conn_vnet_cut    = 1u << 9,  /**< Conn whose rx region holds @c vnet_cut_max;
+                                      *  set once in @ref duct_conn_setup and read by
+                                      *  tail offset helpers until the next acquire. */
 } duct_conn_flags_t;
 
 static_assert(sizeof(duct_conn_flags_t) == sizeof(uint16_t),

@@ -705,6 +705,13 @@ unsafe extern "C" fn on_frame(
     0
 }
 
+fn view_u8_mut(bytes: &mut [u8]) -> ffi::duct_view_u8 {
+    ffi::duct_view_u8 { data: bytes.as_mut_ptr().cast(), size: bytes.len() }
+}
+fn view_cu8(bytes: &[u8]) -> ffi::duct_view_cu8 {
+    ffi::duct_view_cu8 { data: bytes.as_ptr().cast(), size: bytes.len() }
+}
+
 /// X25519 identity for a Noise wire. The private bytes are wiped on drop.
 pub struct NoiseKeypair {
     private: [u8; 32],
@@ -712,32 +719,37 @@ pub struct NoiseKeypair {
 }
 impl NoiseKeypair {
     pub fn generate() -> Result<Self> {
-        let mut raw = ffi::duct_noise_keypair_t::default();
-        if !unsafe { ffi::duct_noise_keypair_generate(&mut raw) } {
-            raw.priv_.zeroize();
+        let mut private = [0u8; 32];
+        let mut public = [0u8; 32];
+        let ok = unsafe {
+            ffi::duct_noise_keypair_generate_for(
+                ffi::duct_noise_kex_default(),
+                view_u8_mut(&mut private),
+                view_u8_mut(&mut public),
+                ffi::duct_view_u8::default(),
+            )
+        };
+        if !ok {
+            private.zeroize();
             return Err(Error::CreationFailed);
         }
-        let keypair = Self {
-            private: raw.priv_,
-            public: raw.pub_,
-        };
-        raw.priv_.zeroize();
-        Ok(keypair)
+        Ok(Self { private, public })
     }
     pub fn from_private(mut private: [u8; 32]) -> Result<Self> {
-        let mut raw = ffi::duct_noise_keypair_t::default();
-        let ok = unsafe { ffi::duct_noise_keypair_from_priv(&mut raw, private.as_ptr()) };
-        private.zeroize();
+        let mut public = [0u8; 32];
+        let ok = unsafe {
+            ffi::duct_noise_keypair_from_priv_for(
+                ffi::duct_noise_kex_default(),
+                view_cu8(&private),
+                view_u8_mut(&mut public),
+                ffi::duct_view_u8::default(),
+            )
+        };
         if !ok {
-            raw.priv_.zeroize();
+            private.zeroize();
             return Err(Error::InvalidInput);
         }
-        let keypair = Self {
-            private: raw.priv_,
-            public: raw.pub_,
-        };
-        raw.priv_.zeroize();
-        Ok(keypair)
+        Ok(Self { private, public })
     }
     pub fn public_key(&self) -> [u8; 32] {
         self.public
@@ -770,12 +782,15 @@ struct NoiseCallbacks {
     psk: Option<Arc<PeerPsk>>,
     opening: Option<Arc<Opening>>,
 }
-unsafe extern "C" fn verify_noise_peer(ctx: *mut std::ffi::c_void, key: *const u8) -> bool {
-    if ctx.is_null() || key.is_null() {
+unsafe extern "C" fn verify_noise_peer(
+    ctx: *mut std::ffi::c_void,
+    peer_pub: ffi::duct_view_cu8,
+) -> bool {
+    if ctx.is_null() || peer_pub.data.is_null() || peer_pub.size < 32 {
         return false;
     }
     let state = &*(ctx as *const NoiseCallbacks);
-    let key = &*(key as *const [u8; 32]);
+    let key = &*(peer_pub.data as *const [u8; 32]);
     catch_unwind(AssertUnwindSafe(|| {
         state
             .verify
@@ -786,12 +801,20 @@ unsafe extern "C" fn verify_noise_peer(ctx: *mut std::ffi::c_void, key: *const u
 }
 unsafe extern "C" fn noise_peer_psk(
     ctx: *mut std::ffi::c_void,
-    key: *const u8,
+    peer_id: ffi::duct_view_cu8,
     hello: ffi::duct_view_u8,
-    out_psk: *mut u8,
+    out_psk: ffi::duct_view_u8,
 ) -> bool {
+    if ctx.is_null()
+        || peer_id.data.is_null()
+        || peer_id.size < 32
+        || out_psk.data.is_null()
+        || out_psk.size < 32
+    {
+        return false;
+    }
     let state = &*(ctx as *const NoiseCallbacks);
-    let key = &*(key as *const [u8; 32]);
+    let key = &*(peer_id.data as *const [u8; 32]);
     let bytes = if hello.size == 0 {
         &[]
     } else {
@@ -804,7 +827,7 @@ unsafe extern "C" fn noise_peer_psk(
     .flatten();
     match answer {
         Some(mut psk) => {
-            ptr::copy_nonoverlapping(psk.as_ptr(), out_psk, 32);
+            ptr::copy_nonoverlapping(psk.as_ptr(), out_psk.data.cast::<u8>(), 32);
             psk.zeroize();
             true
         }
@@ -824,9 +847,27 @@ unsafe extern "C" fn noise_opening(
     }))
     .unwrap_or(0)
 }
+struct NoiseKeyMaterial {
+    local_priv: [u8; 32],
+    local_pub: [u8; 32],
+    remote_pub: [u8; 32],
+    psk: [u8; 32],
+    wire_key: [u8; 32],
+    slot: ffi::duct_noise_static_slot_t,
+}
+impl Drop for NoiseKeyMaterial {
+    fn drop(&mut self) {
+        self.local_priv.zeroize();
+        self.local_pub.zeroize();
+        self.remote_pub.zeroize();
+        self.psk.zeroize();
+        self.wire_key.zeroize();
+    }
+}
 pub struct NoiseWire {
     raw: NonNull<ffi::duct_wire_t>,
     cfg: Box<ffi::duct_noise_cfg_t>,
+    keys: Box<NoiseKeyMaterial>,
     callbacks: Box<NoiseCallbacks>,
     allowed: Vec<[u8; 32]>,
     // The native config borrows this allocation, not the caller's slice.
@@ -848,18 +889,39 @@ impl NoiseWire {
                 psk.zeroize();
                 return Err(Error::InvalidInput);
             }
-            let mut cfg = Box::new(ffi::duct_noise_cfg_t::default());
-            if !ffi::duct_noise_keypair_from_priv(&mut cfg.local_static, local_private.as_ptr()) {
-                local_private.zeroize();
-                psk.zeroize();
-                cfg.local_static.priv_.zeroize();
-                cfg.psk.zeroize();
+            let mut keys = Box::new(NoiseKeyMaterial {
+                local_priv: local_private,
+                local_pub: [0u8; 32],
+                remote_pub: remote_public.unwrap_or([0u8; 32]),
+                psk,
+                wire_key: [0u8; 32],
+                slot: ffi::duct_noise_static_slot_t::default(),
+            });
+            local_private.zeroize();
+            psk.zeroize();
+            let kex = ffi::duct_noise_kex_default();
+            let ok = ffi::duct_noise_keypair_from_priv_for(
+                kex,
+                view_cu8(&keys.local_priv),
+                view_u8_mut(&mut keys.local_pub),
+                ffi::duct_view_u8::default(),
+            );
+            if !ok {
                 return Err(Error::InvalidInput);
             }
-            local_private.zeroize();
-            cfg.remote_static_pub = remote_public.unwrap_or([0; 32]);
-            cfg.psk = psk;
-            psk.zeroize();
+            keys.slot = ffi::duct_noise_static_slot_t {
+                priv_: view_cu8(&keys.local_priv),
+                pub_: view_cu8(&keys.local_pub),
+                remote_pub: if remote_public.is_some() {
+                    view_cu8(&keys.remote_pub)
+                } else {
+                    ffi::duct_view_cu8::default()
+                },
+            };
+            let mut cfg = Box::new(ffi::duct_noise_cfg_t::default());
+            cfg.n_static_slots = 1;
+            cfg.static_slots = &keys.slot;
+            cfg.psk = view_cu8(&keys.psk);
             let mut callbacks = Box::new(NoiseCallbacks::default());
             cfg.verify_peer = Some(verify_noise_peer);
             cfg.verify_ctx = (&mut *callbacks as *mut NoiseCallbacks).cast();
@@ -882,15 +944,12 @@ impl NoiseWire {
             };
             let raw = match NonNull::new(ffi::duct_wire_create_sealed(&spec)) {
                 Some(raw) => raw,
-                None => {
-                    cfg.local_static.priv_.zeroize();
-                    cfg.psk.zeroize();
-                    return Err(Error::CreationFailed);
-                }
+                None => return Err(Error::CreationFailed),
             };
             Ok(Self {
                 raw,
                 cfg,
+                keys,
                 callbacks,
                 allowed: Vec::new(),
                 hello: Zeroizing::new(Box::default()),
@@ -932,7 +991,8 @@ impl NoiseWire {
     /// Deployment-wide handshake mask key, required with per-peer PSKs.
     /// Both endpoints must use the same key and DUCT_HANDSHAKE_MASK setting.
     pub fn with_wire_key(mut self, mut key: [u8; 32]) -> Self {
-        self.cfg.wire_key = key;
+        self.keys.wire_key = key;
+        self.cfg.wire_key = view_cu8(&self.keys.wire_key);
         key.zeroize();
         self
     }
@@ -1006,9 +1066,8 @@ impl Drop for NoiseWire {
         unsafe {
             ffi::ductio_rs_wire_destroy(self.raw.as_ptr());
         }
-        self.cfg.local_static.priv_.zeroize();
-        self.cfg.psk.zeroize();
-        self.cfg.wire_key.zeroize();
+        self.cfg.psk = ffi::duct_view_cu8::default();
+        self.cfg.wire_key = ffi::duct_view_cu8::default();
         self.clear_hello();
         self.spec.cover_key.zeroize();
     }
@@ -2042,9 +2101,10 @@ mod tests {
             .with_allowed_peers(Vec::new())
             .unwrap();
         let verify = wire.cfg.verify_peer.unwrap();
-        assert!(!unsafe { verify(wire.cfg.verify_ctx, peer.as_ptr()) });
+        let peer_view = super::view_cu8(&peer);
+        assert!(!unsafe { verify(wire.cfg.verify_ctx, peer_view) });
         let wire = wire.verify_with(|_| true);
-        assert!(unsafe { verify(wire.cfg.verify_ctx, peer.as_ptr()) });
+        assert!(unsafe { verify(wire.cfg.verify_ctx, peer_view) });
     }
 
     use super::*;

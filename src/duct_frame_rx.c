@@ -169,6 +169,8 @@ s_retry_save(const duct_wfq_route_t *route, duct_frame_rx_ctx_t *ctx,
 {
     auto conn = duct_conn_by_handle(handle);
     duct_do_if(!conn || n > duct_wfq_quota_norm, return false);
+    if (!duct_conn_ensure_tail(conn))
+        return false;
     auto node = duct_conn_retry_node(conn);
     node->worker_id = worker_id;
     node->from = 0u;

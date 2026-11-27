@@ -40,7 +40,7 @@ static void s_build_gone_frame_chain(duct_worker_t *w, duct_conn_t *conn, unsign
         assert(node);
         *node = (retry_node_t){
             .kind = retry_frame,
-            .frame = { .handle = (duct_conn_handle_t){ .word = 0u } },
+            .handle = (duct_conn_handle_t){ .word = 0u },
         };
         s_retry_enqueue(w, node); /* real FIFO append, keeps retry_tail valid */
     }

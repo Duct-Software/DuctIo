@@ -312,7 +312,8 @@ static const char *run_blocked_retry_case(unsigned count)
         assert(node);
         *node = (retry_node_t){
             .kind = retry_frame,
-            .frame = { .handle = f.handle, .ticket = 1u },
+            .handle = f.handle,
+            .frame = { .ticket = 1u },
         };
         s_retry_enqueue(&f.w, node);
     }
@@ -346,7 +347,8 @@ static const char *run_blocked_retry_case(unsigned count)
     auto fresh = s_retry_node_take(f.conn);
     assert(fresh);
     *fresh = (retry_node_t){ .kind = retry_frame,
-                               .frame = { .handle = f.handle, .ticket = 1u } };
+                               .handle = f.handle,
+                               .frame = { .ticket = 1u } };
     s_retry_enqueue(&f.w, fresh);
     bool reached_fresh = false;
     for (unsigned pass = 0u; pass < passes + 1u; ++pass) {
@@ -384,8 +386,8 @@ static const char *run_serving_ticket_after_room_wake(void)
         auto node = s_retry_node_take(f.conn);
         assert(node);
         *node = (retry_node_t){ .kind = retry_frame,
-            .frame = { .handle = f.handle,
-                       .ticket = retry_drain_quota * 2u + 1u - i } };
+            .handle = f.handle,
+            .frame = { .ticket = retry_drain_quota * 2u + 1u - i } };
         s_retry_enqueue(&f.w, node);
     }
     while (s_retry_drain(&f.w)) {}
@@ -419,7 +421,8 @@ static const char *run_new_arrival_during_lap(void)
         auto node = s_retry_node_take(f.conn);
         assert(node);
         *node = (retry_node_t){ .kind = retry_frame,
-                                   .frame = { .handle = f.handle, .ticket = 1u } };
+                                   .handle = f.handle,
+                               .frame = { .ticket = 1u } };
         s_retry_enqueue(&f.w, node);
     }
     if (!s_retry_drain(&f.w)) {
@@ -429,7 +432,8 @@ static const char *run_new_arrival_during_lap(void)
     auto fresh = s_retry_node_take(f.conn);
     assert(fresh);
     *fresh = (retry_node_t){ .kind = retry_frame,
-                               .frame = { .handle = f.handle, .ticket = 1u } };
+                               .handle = f.handle,
+                               .frame = { .ticket = 1u } };
     s_retry_enqueue(&f.w, fresh);
     if (!s_retry_drain(&f.w) || fresh->attempt_epoch != 0u || s_retry_drain(&f.w) ||
         fresh->attempt_epoch == 0u) {

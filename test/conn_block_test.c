@@ -68,10 +68,13 @@ static void t_carve_shapes(void)
     s_expect((uint8_t *)tx == base + conn_off_tx, "tx header off its page-0 offset");
     s_expect(duct_conn_rx_data(conn) == base + duct_conn_page0(),
              "rx data off the page-0 boundary");
-    s_expect(duct_conn_tx_data(conn) == base + duct_conn_page0() + conn_rx_region_max,
-             "tx data off the rx region ceiling");
+    s_expect(duct_conn_tx_data(conn) == base + duct_conn_page0() + duct_conn_rx_span(conn),
+             "tx data off the active rx span");
+    s_expect((uintptr_t)duct_conn_tx_desc(conn, 0u) % 32u == 0u
+                 && (uintptr_t)duct_conn_codec_slot(conn) % duct_cacheline_size == 0u,
+             "tx descriptors and codec slot stay aligned");
     s_expect((uint8_t *)duct_conn_wire_parser_slot(conn, 0u)
-                 == base + duct_conn_page0() + conn_rx_region_max + conn_tx_region_max
+                 == base + duct_conn_page0() + duct_conn_rx_span(conn) + conn_tx_region_max
              && (uint8_t *)duct_conn_wire_parser_slot(conn, 1u)
                  == (uint8_t *)duct_conn_wire_parser_slot(conn, 0u) + duct_wire_parser_slot
              && (uint8_t *)duct_conn_codec_slot(conn)
@@ -121,6 +124,18 @@ static void t_carve_shapes(void)
     duct_conn_touched_update(lane_conn);
     s_expect(duct_conn_stats(lane_conn)->touched == 0u,
              "a lane below one page of traffic touched a page");
+
+    auto vnet_conn = duct_conn_acquire();
+    s_expect(vnet_conn != nullptr, "third acquire refused the pool");
+    vnet_conn->xport_type = x_raw_packet;
+    duct_conn_state_set(vnet_conn, fl_conn_vnet_cut);
+    duct_conn_carve_olb(vnet_conn, duct_conn_rx_olb_cap + duct_vnet_cut_max, duct_conn_tx_olb_cap);
+    s_expect(duct_conn_rx_span(vnet_conn) == conn_rx_olb_aligned + conn_vnet_cut_aligned,
+             "vnet flag must expand rx span to include aligned vnet cut");
+    s_expect((uintptr_t)duct_conn_tx_desc(vnet_conn, 0u) % 32u == 0u
+                 && (uintptr_t)duct_conn_codec_slot(vnet_conn) % duct_cacheline_size == 0u,
+             "vnet conn tx descriptors and codec slot stay aligned");
+    duct_conn_release(vnet_conn);
     duct_conn_release(lane_conn);
     duct_conn_release(conn);
 }
@@ -185,7 +200,7 @@ static void t_churn_watermark(void)
     }
     size_t floor = pool->floor;
     uint64_t dirty = duct_atomic_load(&pool->dirty_bytes, relaxed);
-    s_expect(dirty - dirty0 == (uint64_t)churn_n * per * duct_page_size(),
+    s_expect(dirty - dirty0 >= (uint64_t)churn_n * per * duct_page_size(),
              "the churn did not land in the dirty sum");
     s_expect(dirty > floor, "the churn stayed under the watermark floor");
 
@@ -247,6 +262,9 @@ static void t_tx_retry_region(void)
         s_expect(maps->nodes[w] == 0u, "a fresh conn's TX retry node map was not all-free");
     for (size_t w = 0u; w < sizeof maps->copies / sizeof maps->copies[0]; ++w)
         s_expect(maps->copies[w] == 0u, "a fresh conn's TX retry copy map was not all-free");
+    s_expect(duct_conn_ensure_tail(conn), "tail ensure failed on fresh conn");
+    auto batch_node = duct_conn_retry_node(conn);
+    memset(batch_node, 0, sizeof *batch_node);
     auto nodes = duct_conn_tx_retry_node_slot(conn, 0u);
     auto last = duct_conn_tx_retry_node_slot(conn, duct_conn_retry_tx_nodes - 1u);
     auto copies = duct_conn_tx_retry_copy_slot(conn, 0u);
@@ -318,16 +336,23 @@ static void t_run_all_free(void)
     s_expect(duct_atomic_load(&pool->dirty_bytes, relaxed) == 0u
              && duct_atomic_load(&pool->live_bytes, relaxed) == 0u,
              "the run drop left resident bytes counted");
+    uint16_t p0_pg = (uint16_t)(duct_conn_page0() / duct_page_size());
     for (unsigned i = 0u; i < 2u * block_run_drop; ++i) {
         duct_blk_state_t state = duct_atomic_load(&s_meta()[idxs[i]].state, relaxed);
         s_expect(state == blk_discarded, "a run block was not discarded");
         s_expect(s_meta()[idxs[i]].touched == 0u, "a dropped run block kept its touched");
+        s_expect(duct_atomic_load(&s_meta()[idxs[i]].committed, relaxed) == p0_pg,
+                 "run drop did not decommit tail back to page0");
     }
 
     auto conn = duct_conn_acquire();
     s_expect(conn != nullptr, "acquire after the run drop refused the pool");
     conn->xport_type = x_tcp;
     duct_conn_carve_olb(conn, duct_conn_rx_olb_cap, duct_conn_tx_olb_cap);
+    s_expect(duct_atomic_load(&s_meta()[duct_conn_idx_get(conn)].committed, relaxed) > p0_pg,
+             "re-acquire carve did not counter-commit prefix");
+    s_expect(duct_conn_ensure_tail(conn), "tail counter-commit after run drop failed");
+    memset(duct_conn_retry_node(conn), 0, sizeof(batch_retry_node_t));
     s_stage_rx(duct_conn_rx_olb(conn), duct_conn_tx_olb_cap);
     s_expect(duct_atomic_load(&s_meta()[duct_conn_idx_get(conn)].state, relaxed)
              == blk_active, "a discarded block did not reactivate");

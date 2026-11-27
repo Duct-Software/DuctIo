@@ -17,7 +17,18 @@ if(DUCT_WITH_NOISE AND DUCT_WITH_OPENSSL)
 endif()
 
 # Public API.
+if(DUCT_WITH_NOISE AND DUCT_WITH_OPENSSL)
+    add_executable(ductio_example_noise_custom_suite noise_custom_suite.c)
+    target_link_libraries(ductio_example_noise_custom_suite PRIVATE DuctIo::ductio)
+    target_compile_features(ductio_example_noise_custom_suite PRIVATE c_std_23)
+endif()
+
+# Public API.
 if(DUCT_WITH_OPENSSL)
+    add_executable(ductio_example_custom_seal custom_seal_engine.c)
+    target_link_libraries(ductio_example_custom_seal PRIVATE DuctIo::ductio)
+    target_compile_features(ductio_example_custom_seal PRIVATE c_std_23)
+
     add_executable(ductio_example_https_server https_server.c)
     target_link_libraries(ductio_example_https_server PRIVATE
         DuctIo::ductio OpenSSL::SSL OpenSSL::Crypto)

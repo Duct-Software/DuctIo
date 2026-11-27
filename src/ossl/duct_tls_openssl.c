@@ -210,14 +210,15 @@ static size_t s_seal_size(duct_seal_engine_t *eng, size_t ct_len)
  *  uninitialized. The TLS wire's own on_pack keeps that case away from
  *  here while this vtbl leaves @c seals_empty false.
  */
-static void s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, void *dst)
+static void s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
 {
     auto e = DUCT_CAST(openssl_engine_t, base, eng);
-    auto out = (uint8_t *)dst;
+    auto out = dst.data;
+    size_t rem_cap = dst.size;
     size_t total = 0u;
     for (size_t i = 0u; i < n_spans; ++i)
         total += spans[i].size;
-    duct_fatal(total == 0u);
+    duct_fatal(total == 0u || !out);
 
     size_t span_i = 0u, span_off = 0u, remaining = total;
     while (remaining > 0u) {
@@ -240,10 +241,12 @@ static void s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_
          * coalesced alongside it — KeyUpdate, a deferred ticket, since the
          * SSL_CTX is the caller's own — puts more in the BIO than seal_size
          * budgeted for this chunk, and BIO_read overruns the reserved span. */
-        duct_fatal((size_t)pending != chunk + duct_tls_record_hdr_size + s_record_overhead);
+        duct_fatal((size_t)pending != chunk + duct_tls_record_hdr_size + s_record_overhead
+                   || (size_t)pending > rem_cap);
         int got = BIO_read(wbio, out, pending);
         duct_fatal(got != pending);
         out += got;
+        rem_cap -= (size_t)got;
         remaining -= chunk;
     }
 }

@@ -2132,6 +2132,7 @@ static inline void s_hctx_wake(duct_coop_t *cp, duct_stream_ctx_t *h);
 
 static bool s_engine_park_flush(duct_conn_t *conn);
 static uint8_t *s_engine_park_span(duct_conn_t *conn, duct_wire_codec_t *codec, size_t len);
+static void s_engine_retry_ensure(duct_conn_t *conn, duct_wire_codec_t *codec);
 
 static void redirect_take(duct_session_t *s, const duct_proto_cfg_t *cfg,
                           duct_conn_id_t cid, duct_stream_id_t sid,
@@ -2984,10 +2985,13 @@ static duct_result_t s_hs_arm(duct_unseal_ctx_t *self, uint32_t delay_ms)
 
 /** @brief Bytes one engine message takes on @p conn's egress: the engine's
  *  budget and the codec's PDU prefix, the record the descriptor carries. */
-static size_t s_hs_need([[maybe_unused]] const duct_conn_t *conn,
+static size_t s_hs_need(const duct_conn_t *conn,
                         const duct_wire_codec_t *codec)
 {
-    return codec->engine->vtbl->engine_hs_budget + codec->tx_prefix_len;
+    size_t step = codec->engine->vtbl->engine_hs_budget;
+    if (conn->xport_type == x_udp_shared && codec->engine->vtbl->tx_flush != nullptr)
+        step = duct_min(step, (size_t)1232u);
+    return step + codec->tx_prefix_len;
 }
 
 /** @brief Test whether one engine message fits @p conn's egress now.
@@ -3014,6 +3018,8 @@ static void s_rekey_take(duct_conn_t *conn, duct_wire_codec_t *codec, duct_unsea
     if (!codec->rekey_due || !s_hs_fits(conn, codec))
         return;
     auto rc = codec->engine->vtbl->rekey(codec->engine, ctx);
+    if (ctx->tx_more)
+        s_engine_retry_ensure(conn, codec);
     if (rc == rc_again || rc == rc_no_memory)
         return;
     codec->rekey_due = false;
@@ -3234,6 +3240,8 @@ static duct_wire_codec_t *s_tls_codec_open(duct_conn_t *conn, duct_view_u8 tx_pr
         duct_wire_tx_t tx_stage;
         auto ctx = s_engine_ctx(conn, codec, &tx_stage);
         codec->engine->vtbl->start(codec->engine, &ctx);
+        if (ctx.tx_more)
+            s_engine_retry_ensure(conn, codec);
     }
     if (lead.size)
         duct_olb_tx_publish(tx);
@@ -3414,6 +3422,7 @@ static duct_exec_rc_t s_dispatch_sealed_frame(duct_worker_t *w, duct_conn_t *con
                 .reserve = redirect.span ? s_redirect_reserve : s_unseal_reserve,
                 .commit = redirect.span ? s_redirect_commit : s_unseal_commit,
                 .tx_append = s_unseal_tx_append,
+                .opening_ceiling = codec->opening_ceiling,
                 .stream_consumed = 0u,
             };
             auto ct_was = codec->ct_len;
@@ -3423,9 +3432,13 @@ static duct_exec_rc_t s_dispatch_sealed_frame(duct_worker_t *w, duct_conn_t *con
                 s_tx_wait_arm(conn, 0u);
                 rc = conn->wire->unseal(conn->wire, codec, pdu, &redirect.base);
                 if (rc == rc_again) {
+                    if (redirect.base.tx_more)
+                        s_engine_retry_ensure(conn, codec);
                     return exec_defer;
                 }
             }
+            if (redirect.base.tx_more)
+                s_engine_retry_ensure(conn, codec);
             if (rc != rc_ok) {
                 uint32_t unacked = task->len - codec->task_off;
                 codec->task_off = 0u;
@@ -3857,6 +3870,7 @@ static void s_inter_pkt(duct_conn_handle_t handle,
             .reserve = s_redirect_reserve,
             .commit = s_redirect_commit,
             .tx_append = s_unseal_tx_append_dgram,
+            .opening_ceiling = codec->opening_ceiling,
         };
         s_rekey_take(conn, codec, &redirect.base);
         auto urc = conn->wire->unseal(conn->wire, codec, frame.payload, &redirect.base);
@@ -3866,7 +3880,6 @@ static void s_inter_pkt(duct_conn_handle_t handle,
             s_fire_error(s, cfg, urc);
             return;
         }
-        if (!s_peer_auth_fire(s, cfg, cid, codec))
         if (!s_peer_auth_fire(s, cfg, cid, codec)) {
             if (shared)
                 s_shared_peer_settle(conn, b, false);
@@ -4621,6 +4634,10 @@ typedef struct retry_node {
     retry_kind_t        kind;
     uint32_t            attempt_epoch; /* s_retry_lap of the epoch of its last
                                          * attempt, 0 before the first. */
+    duct_conn_handle_t  handle;        /* The ticket-owning routed leg every
+                                         * conn-owned class parks against; a
+                                         * zero word marks the two session-owned
+                                         * classes. */
     union {
         /* A copy-mode payload is the node's own copy; a static or owned one
          * keeps pointing where it did. hctx's pin stays live until this node
@@ -4641,14 +4658,14 @@ typedef struct retry_node {
          * ring end under span_rx, ct_block the pinned buffer under span_ptr.
          * A slot-pinned answer (span_mat, the response's release hook set)
          * carries its RX slot claim in slot_pool/slot_idx — the node is the pin
-         * record, the claim outliving no node that holds it. handle is the
-         * ticket-owning routed leg, re-resolve target and TX-wait
-         * owner; rx_handle is the inbound leg the payload was read from,
-         * meaningful only while pinned or carrying an ack. hold_of is the conn
-         * whose dispatch parked the node, 0 for none. */
+         * record, the claim outliving no node that holds it. rx_handle is the
+         * inbound leg the payload was read from, meaningful only while pinned
+         * or carrying an ack; hold_of is the conn whose dispatch parked the
+         * node, 0 for none. The ticket-owning routed leg — re-resolve target
+         * and TX-wait owner — is the head's @c handle. */
         struct { duct_response_t           out;
                  const duct_proto_t       *proto;
-                 duct_conn_handle_t        handle, rx_handle, hold_of;
+                 duct_conn_handle_t        rx_handle, hold_of;
                  struct duct_x_slot_pool  *slot_pool;
                  union { uint32_t ack_end; void *ct_block; };
                  duct_stream_id_t          sid;
@@ -4662,7 +4679,7 @@ typedef struct retry_node {
          * to settle. Carries a handle and re-resolves like frame does, for
          * the same reason — no per-stream owner discards it on teardown —
          * and a hold_of as frame's. */
-        struct { duct_conn_handle_t handle, hold_of; duct_stream_id_t sid;
+        struct { duct_conn_handle_t hold_of; duct_stream_id_t sid;
                  duct_stream_error_t err; uint32_t ticket; duct_frame_flags_t flags; } fin;
         /* The parked datagram's own descriptor — the entry's span taken over
          * whole, pin and inline header included (§2.1): the payload stays
@@ -4671,8 +4688,7 @@ typedef struct retry_node {
          * re-resolution. No subsequent worker datagram leaves ahead of a
          * parked one; dgram_parked gates flush and commits while any is
          * parked. */
-        struct { duct_conn_handle_t  handle;
-                 duct_listener_t    *listener;
+        struct { duct_listener_t    *listener;
                  const duct_proto_t *proto;
                  duct_span_t         span;
                  duct_peer_t         peer;
@@ -4682,12 +4698,12 @@ typedef struct retry_node {
                  bool                send_done; } dgram_tx;
         /* The conn whose codec's engine park holds bytes, and the wire
          * binding they were staged under: a rebind since drops the node. */
-        struct { duct_conn_handle_t handle; uint8_t wire_epoch; } engine;
+        struct { uint8_t wire_epoch; } engine;
         /* A close of the leg that follows its output, its ticket taken behind
          * the leg's parked output: posted with its reason in that ticket's
          * turn, once the engine park flushed and the ring has room for the
          * close_notify the reason stages. */
-        struct { duct_conn_handle_t handle; uint32_t ticket; duct_close_reason_t reason; } close;
+        struct { uint32_t ticket; duct_close_reason_t reason; } close;
     };
 } retry_node_t;
 
@@ -4699,22 +4715,14 @@ static void s_retry_enqueue(duct_worker_t *w, retry_node_t *node);
 static_assert(sizeof(retry_node_t) == conn_retry_tx_node_span,
               "the TX retry node slot must carry a retry_node_t whole");
 
-/** @brief The conn whose block a parked node's storage belongs to, by its
- *  handle word: the leg the node leaves on, for every conn-owned class.
- *  @return null for the two session-owned classes (emit, timer — heap nodes)
- *  and for a handle that no longer resolves. */
+/** @brief The conn whose block a parked node's storage belongs to, by the
+ *  head's handle word: the leg the node leaves on, for every conn-owned class.
+ *  @return null for the two session-owned classes (emit, timer — a zero
+ *  handle word) and for a handle that no longer resolves. */
 static duct_conn_t *s_retry_node_owner(const retry_node_t *node)
 {
-    switch (node->kind) {
-    case retry_frame:    return duct_conn_by_handle(node->frame.handle);
-    case retry_fin:      return duct_conn_by_handle(node->fin.handle);
-    case retry_engine:   return duct_conn_by_handle(node->engine.handle);
-    case retry_close:    return duct_conn_by_handle(node->close.handle);
-    case retry_dgram_tx: return duct_conn_by_handle(node->dgram_tx.handle);
-    case retry_emit:
-    case retry_timer:    return nullptr;
-    }
-    return nullptr;
+    duct_do_if(!node->handle.word, return nullptr);
+    return duct_conn_by_handle(node->handle);
 }
 
 /** @brief Mask of the valid bits of bitmap word @p w over @p n slots. */
@@ -4736,6 +4744,8 @@ static inline uint64_t s_retry_word_mask(size_t w, uint32_t n)
  */
 static retry_node_t *s_retry_node_take(duct_conn_t *conn)
 {
+    bool tail_ok = duct_conn_ensure_tail(conn);
+    duct_do_if(!tail_ok, return nullptr);
     auto maps = duct_conn_tx_retry_maps(conn);
     for (size_t w = 0u; w < sizeof maps->nodes / sizeof maps->nodes[0]; ++w) {
         uint64_t free_bits = ~maps->nodes[w] & s_retry_word_mask(w, duct_conn_retry_tx_nodes);
@@ -4877,6 +4887,8 @@ static uint8_t *s_retry_copy_take(duct_conn_t *conn, size_t len)
 {
     uint32_t units = s_retry_copy_units(len);
     duct_do_if(units == 0u || units > duct_conn_retry_tx_copies, return nullptr);
+    bool tail_ok = duct_conn_ensure_tail(conn);
+    duct_do_if(!tail_ok, return nullptr);
     auto maps = duct_conn_tx_retry_maps(conn);
     uint32_t run = 0u;
     for (uint32_t i = 0u; i < duct_conn_retry_tx_copies; ++i) {
@@ -4957,11 +4969,11 @@ static bool s_hold_adopt(const duct_session_t *s, duct_tx_hold_t *h, const duct_
         switch (n->kind) {
         case retry_frame:
             if (n->frame.hold_of.word == of.word)
-                waits = (duct_tx_hold_t){ n->frame.handle.word, n->frame.ticket };
+                waits = (duct_tx_hold_t){ n->handle.word, n->frame.ticket };
             break;
         case retry_fin:
             if (n->fin.hold_of.word == of.word)
-                waits = (duct_tx_hold_t){ n->fin.handle.word, n->fin.ticket };
+                waits = (duct_tx_hold_t){ n->handle.word, n->fin.ticket };
             break;
         case retry_emit:
             if (!n->emit.hctx || n->emit.hctx->s != s)
@@ -5008,6 +5020,24 @@ static bool s_engine_park_flush(duct_conn_t *conn)
     return true;
 }
 
+static void s_engine_retry_ensure(duct_conn_t *conn, duct_wire_codec_t *codec)
+{
+    if (!codec || codec->tx_resume)
+        return;
+    bool tail_ok = duct_conn_ensure_tail(conn);
+    duct_do_if(!tail_ok, return);
+    auto node = s_retry_node_take(conn);
+    duct_do_if(!node, return);
+    *node = (retry_node_t){
+        .kind = retry_engine,
+        .handle = duct_conn_handle_get(conn),
+        .engine = { .wire_epoch = conn->wire_epoch },
+    };
+    codec->tx_resume = true;
+    s_retry_enqueue(s_this_worker, node);
+    s_tx_wait_arm(conn, 0u);
+}
+
 /** @brief Reserve @p len bytes at the end of @p conn's engine park region.
  *  Bytes into an empty park queue a @c retry_engine node that flushes them
  *  once the ring frees; the conn's TX-room wake is armed.
@@ -5020,15 +5050,9 @@ static uint8_t *s_engine_park_span(duct_conn_t *conn, duct_wire_codec_t *codec, 
      * budget the smallest TX ring cannot take whole. */
     assert(2u * s_hs_need(conn, codec) <= duct_conn_park_cap);
     duct_do_if(len > duct_conn_park_cap - codec->engine_park_len, return nullptr);
-    if (!codec->engine_park_len) {
-        auto node = s_retry_node_take(conn);
-        if (!node)
-            return nullptr;
-        *node = (retry_node_t){
-            .kind = retry_engine,
-            .engine = { .handle = duct_conn_handle_get(conn), .wire_epoch = conn->wire_epoch },
-        };
-        s_retry_enqueue(s_this_worker, node);
+    if (!codec->tx_resume) {
+        s_engine_retry_ensure(conn, codec);
+        duct_do_if(!codec->tx_resume, return nullptr);
     }
     auto span = duct_conn_engine_park(conn) + codec->engine_park_len;
     codec->engine_park_len += (uint32_t)len;
@@ -5101,7 +5125,7 @@ static void s_response_void_payload(duct_response_t *out)
 static void s_retry_frame_void(retry_node_t *node)
 {
     if (duct_has(node->frame.out.flags, fl_send_done)) {
-        auto conn = duct_conn_by_handle(node->frame.handle);
+        auto conn = duct_conn_by_handle(node->handle);
         if (conn)
             s_tx_done_skip(conn);
     }
@@ -5157,11 +5181,11 @@ static bool s_retry_dgram_tx_save(duct_worker_t *w, const duct_worker_dgram_batc
     auto node = s_retry_node_take(conn);
     duct_do_if(!node, return false);
     node->kind = retry_dgram_tx;
+    node->handle = e->handle;
     auto dgram_proto = duct_atomic_load(&duct_conn_ctx(conn)->proto, acquire);
     if (dgram_proto)
         duct_proto_hold(dgram_proto);
     node->dgram_tx.proto = dgram_proto;
-    node->dgram_tx.handle = e->handle;
     node->dgram_tx.listener = listener;
     node->dgram_tx.peer = e->peer;
     node->dgram_tx.local = e->local;
@@ -5502,7 +5526,8 @@ static bool s_retry_frame_save(duct_worker_t *w, duct_session_t *s, duct_conn_id
     alias_t pin = owned == own_copied ? span_mat : alias;
     *node = (retry_node_t){
         .kind = retry_frame,
-        .frame = { .out = *out, .proto = nullptr, .handle = handle,
+        .handle = handle,
+        .frame = { .out = *out, .proto = nullptr,
                    .rx_handle = duct_conn_handle_get(rx_conn),
                    .hold_of = w->hold_conn ? duct_conn_handle_get(w->hold_conn) : conn_handle_null,
                    .sid = stream_id, .ticket = ticket, .flags = frame_flags, .pin = pin },
@@ -5573,13 +5598,13 @@ static bool s_retry_fin_save(duct_worker_t *w, duct_conn_t *conn,
         return false;
     *node = (retry_node_t){
         .kind = retry_fin,
-        .fin = { .handle = duct_conn_handle_get(conn),
-                 .hold_of = w->hold_conn ? duct_conn_handle_get(w->hold_conn) : conn_handle_null,
+        .handle = duct_conn_handle_get(conn),
+        .fin = { .hold_of = w->hold_conn ? duct_conn_handle_get(w->hold_conn) : conn_handle_null,
                  .sid = stream_id, .flags = flags, .err = err, .ticket = ticket },
     };
     s_retry_enqueue(w, node);
     if (w->hold_into)
-        *w->hold_into = (duct_tx_hold_t){ node->fin.handle.word, ticket };
+        *w->hold_into = (duct_tx_hold_t){ node->handle.word, ticket };
     duct_rtstat_obj_inc(w, rtstats.retry_saved, 1);
     return true;
 }
@@ -5637,7 +5662,8 @@ static bool s_retry_close_save(duct_worker_t *w, duct_conn_t *conn, duct_close_r
     duct_discard s_tx_ticket_take(s_tx_seq_of(conn), &ticket);
     *node = (retry_node_t){
         .kind = retry_close,
-        .close = { .handle = duct_conn_handle_get(conn), .ticket = ticket, .reason = reason },
+        .handle = duct_conn_handle_get(conn),
+        .close = { .ticket = ticket, .reason = reason },
     };
     s_retry_enqueue(w, node);
     duct_rtstat_obj_inc(w, rtstats.retry_saved, 1);
@@ -5697,7 +5723,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
         bool keep = false;
         switch (node->kind) {
         case retry_engine: {
-            auto conn = duct_conn_by_handle(node->engine.handle);
+            auto conn = duct_conn_by_handle(node->handle);
             auto session = conn ? duct_session_by_conn(conn) : nullptr;
             if (conn && conn->wire_epoch != node->engine.wire_epoch)
                 conn = nullptr;
@@ -5705,6 +5731,39 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 keep = true;
                 break;
             }
+            auto rsc = conn ? duct_conn_sealed_ctx(conn) : nullptr;
+            auto rcodec = rsc ? rsc->codec : nullptr;
+            if (conn && rcodec && rcodec->engine->vtbl->tx_flush) {
+                if (!s_hs_fits(conn, rcodec)) {
+                    s_tx_wait_arm(conn, s_hs_need(conn, rcodec));
+                    if (!s_hs_fits(conn, rcodec)) {
+                        keep = true;
+                        break;
+                    }
+                }
+                duct_wire_tx_t rtx;
+                auto rctx = s_engine_ctx(conn, rcodec, &rtx);
+                uint32_t tx_was = rcodec->engine_park_len;
+                auto frc = rcodec->engine->vtbl->tx_flush(rcodec->engine, &rctx);
+                if (frc == rc_again || rctx.tx_more || rcodec->engine_park_len) {
+                    s_tx_wait_arm(conn, 0u);
+                    if (rcodec->engine_park_len == tx_was)
+                        progress = true;
+                    keep = true;
+                    break;
+                }
+                if (frc != rc_ok && session) {
+                    rcodec->tx_resume = false;
+                    s_retry_node_drop(node);
+                    auto rproto = session->proto;
+                    if (rproto)
+                        s_sealed_fatal(node->handle, session, duct_proto_cfg_of(rproto), frc);
+                    progress = true;
+                    break;
+                }
+            }
+            if (rcodec)
+                rcodec->tx_resume = false;
             s_retry_node_drop(node);
             /* This engine output may have been the switch's last barrier. */
             if (session)
@@ -5713,7 +5772,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
             break;
         }
         case retry_close:
-            auto close_conn = duct_conn_by_handle(node->close.handle);
+            auto close_conn = duct_conn_by_handle(node->handle);
             if (close_conn) {
                 auto cseq = s_tx_seq_of(close_conn);
                 if (*cseq.serve != node->close.ticket || !s_close_ready(close_conn, node->close.reason)) {
@@ -5722,7 +5781,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 }
                 s_close_notify(close_conn, node->close.reason);
                 s_tx_ticket_resolve(cseq);
-                duct_io_post_close_request(&node->close.handle, node->close.reason);
+                duct_io_post_close_request(&node->handle, node->close.reason);
             }
             auto close_s = close_conn ? duct_session_by_conn(close_conn) : nullptr;
             progress = true;
@@ -5794,7 +5853,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
         case retry_frame: {
             duct_conn_t *conn;
             duct_session_t *s;
-            bool live = s_dispatch_resolve(node->frame.handle, &conn, &s) == res_ok;
+            bool live = s_dispatch_resolve(node->handle, &conn, &s) == res_ok;
             if (!live)
                 s_retry_frame_void(node);
             if (!live || node->frame.out.payload.size == 0u) {
@@ -5810,7 +5869,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 s_retry_node_drop(node);
                 break;
             }
-            auto cid = duct_session_conn_id_by_handle(s, node->frame.handle);
+            auto cid = duct_session_conn_id_by_handle(s, node->handle);
             auto frame_ticket = node->frame.ticket;
             s_tx_wait_arm(conn, 0u);
             auto c_rc = s_response_retry(s, &node->frame.out, cid, node->frame.sid,
@@ -5830,7 +5889,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
         case retry_fin: {
             duct_conn_t *fin_conn;
             duct_session_t *s;
-            if (s_dispatch_resolve(node->fin.handle, &fin_conn, &s) != res_ok) {
+            if (s_dispatch_resolve(node->handle, &fin_conn, &s) != res_ok) {
                 if (!s_tx_ticket_pass(fin_conn, node->fin.ticket)) {
                     keep = true;
                     break;
@@ -5875,7 +5934,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
             break;
         }
         case retry_dgram_tx: {
-            auto dconn = duct_conn_by_handle(node->dgram_tx.handle);
+            auto dconn = duct_conn_by_handle(node->handle);
             if (!dconn) {
                 /* Conn/session closed while parked -- same silent-drop
                  * discipline as the flush's own dead-handle case. */
@@ -5908,7 +5967,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                     s_tx_done_skip(dconn);
                     auto ds = duct_session_by_conn(dconn);
                     if (ds) {
-                        auto cid = duct_session_conn_id_by_handle(ds, node->dgram_tx.handle);
+                        auto cid = duct_session_conn_id_by_handle(ds, node->handle);
                         s_fire_send_done_raw(ds, duct_proto_cfg_of(ds->proto), cid,
                                              duct_conn_tx_seq(dconn)->done_reported,
                                              rc_no_memory);
@@ -5926,7 +5985,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 break;
             }
             uint32_t dd = node->dgram_tx.send_done ? s_tx_done_take_delta(dconn) : 0u;
-            dout.entry->handle = node->dgram_tx.handle.word;
+            dout.entry->handle = node->handle.word;
             bool moved = false;
             if (dout.pools) {
                 if (node->dgram_tx.hdr_len)
@@ -6074,7 +6133,7 @@ static void s_retry_frame_void_stream(duct_worker_t *w, duct_conn_handle_t handl
 {
     for (auto node = w->retry_head; node; node = node->next) {
         if (node->kind != retry_frame || node->frame.out.stream_id != sid
-            || node->frame.handle.word != handle.word)
+            || node->handle.word != handle.word)
             continue;
         s_retry_frame_void(node);
     }
@@ -6112,7 +6171,7 @@ void duct_worker_conn_retry_discard(const duct_conn_handle_t *conn)
         bool drop = false;
         switch (node->kind) {
         case retry_frame:
-            if (node->frame.handle.word == h.word) {
+            if (node->handle.word == h.word) {
                 s_retry_frame_done(node);
                 s_retry_frame_out_release(node);
                 drop = true;
@@ -6120,7 +6179,7 @@ void duct_worker_conn_retry_discard(const duct_conn_handle_t *conn)
                 /* The inbound leg is going and the payload still aliases its
                  * buffer: copy it onto the node's own conn's region — the
                  * target leg, alive while its node stays parked. */
-                auto owner = duct_conn_by_handle(node->frame.handle);
+                auto owner = duct_conn_by_handle(node->handle);
                 if (owner && s_retry_copy_own(owner, &node->frame.out) == own_copied)
                     s_retry_frame_done(node);
                 else
@@ -6128,16 +6187,12 @@ void duct_worker_conn_retry_discard(const duct_conn_handle_t *conn)
             }
             break;
         case retry_fin:
-            drop = node->fin.handle.word == h.word;
-            break;
         case retry_engine:
-            drop = node->engine.handle.word == h.word;
-            break;
         case retry_close:
-            drop = node->close.handle.word == h.word;
+            drop = node->handle.word == h.word;
             break;
         case retry_dgram_tx:
-            drop = node->dgram_tx.handle.word == h.word;
+            drop = node->handle.word == h.word;
             if (drop) {
                 s_retry_dgram_block_release(node);
                 --w->dgram_parked;
@@ -7407,16 +7462,10 @@ bool duct_worker_session_tx_parked(const duct_session_t *s)
                 return true;
             continue;
         case retry_frame:
-            leg = n->frame.handle;
-            break;
         case retry_engine:
-            leg = n->engine.handle;
-            break;
         case retry_fin:
-            leg = n->fin.handle;
-            break;
         case retry_close:
-            leg = n->close.handle;
+            leg = n->handle;
             break;
         case retry_timer:
         case retry_dgram_tx:

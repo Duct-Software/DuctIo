@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Copyright (c) 2026 Duct Software */
+/* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
 #ifndef DUCT_CRYPTO_OSSL_INTERNAL_H
 #define DUCT_CRYPTO_OSSL_INTERNAL_H

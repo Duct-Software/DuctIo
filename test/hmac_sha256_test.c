@@ -19,7 +19,9 @@ static void s_expect(const char *name, const void *key, size_t key_len,
 {
     uint8_t mac[duct_hmac_sha256_size];
     char    got[2u * sizeof mac + 1u];
-    bool    made = duct_hmac_sha256(key, key_len, data, data_len, mac);
+    bool    made = duct_hmac_sha256((duct_view_cu8){ key, key_len },
+                                    (duct_view_cu8){ data, data_len },
+                                    (duct_view_u8){ mac, sizeof mac });
     if (made)
         duct_hex_encode(mac, sizeof mac, got);
     if (made && strcmp(got, want) == 0)

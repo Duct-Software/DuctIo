@@ -48,6 +48,7 @@ static void duct_conn_pool_ctor(void)
     duct_fatal(!duct_block_pool_init(&s_pool->blocks, duct_max_conns, conn_block_size,
                                      duct_conn_page0(),
                                      (size_t)conn_pool_floor_blocks * conn_block_size));
+    duct_block_pool_set_commit_mode(&s_pool->blocks, blk_commit_page0);
     duct_atomic_store(&s_pool->free_n, duct_max_conns, relaxed);
 }
 
@@ -107,6 +108,11 @@ duct_msg_conn_req *duct_conn_req_msg(const duct_conn_t *conn)
 duct_block_pool_t *duct_conn_pool_blocks(void)
 {
     return &s_pool->blocks;
+}
+
+bool duct_conn_ensure_range(const duct_conn_t *conn, size_t bytes)
+{
+    return duct_block_pool_ensure(&s_pool->blocks, duct_conn_block_idx(conn), bytes);
 }
 
 void duct_conn_io_list_link(duct_conn_t *conn, unsigned io_id)
@@ -413,6 +419,16 @@ duct_result_t duct_conn_setup(duct_conn_t *conn, duct_sock_t fd, duct_xport_t xp
     conn->fd = fd;
     conn->xport_type = xport;
     conn->vnet_hdr_len = (uint8_t)vnet;
+    if (vnet)
+        duct_conn_state_set(conn, fl_conn_vnet_cut);
+    if (!duct_conn_ensure_prefix(conn)) {
+        if (vnet)
+            duct_conn_state_clear(conn, fl_conn_vnet_cut);
+        conn->fd = duct_sock_bad;
+        conn->xport_type = 0;
+        conn->vnet_hdr_len = 0u;
+        return rc_no_memory;
+    }
     duct_conn_carve_olb(conn, rx_cap, tx_cap);
     /* A tun takes its offloads as the engine takes the fd: from here the cut
      * and merge stand behind every read and write. A type 5 write goes only to a
@@ -612,6 +628,8 @@ duct_result_t duct_conn_bind_wire(duct_conn_t *conn, const duct_proto_t *proto,
         return rc_invalid_arg;
     duct_fatal(wire->parser_max > duct_wire_parser_slot);
     duct_fatal(wire->codec_max > duct_wire_codec_slot);
+    if (!duct_conn_ensure_prefix(conn))
+        return rc_no_memory;
     duct_conn_proto_swap(conn, proto);
     auto parser = duct_conn_wire_parser_slot(conn, 0u);
     memset(parser, 0, duct_wire_parser_slot);

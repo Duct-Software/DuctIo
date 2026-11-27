@@ -42,8 +42,8 @@ typedef struct {
 } field_t;
 
 typedef struct {
-    duct_noise_keypair_t server,
-                         client;
+    uint8_t              srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size];
+    uint8_t              cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
     uint8_t              psk[duct_noise_key_size];
     duct_noise_pattern_t pattern;
 } world_t;
@@ -72,7 +72,12 @@ static struct {
 static bool world_open(world_t *w)
 {
     *w = (world_t){};
-    return duct_noise_keypair_generate(&w->server) && duct_noise_keypair_generate(&w->client)
+    return duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ w->srv_priv, sizeof w->srv_priv },
+            (duct_view_u8){ w->srv_pub,  sizeof w->srv_pub },  (duct_view_u8){})
+        && duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ w->cli_priv, sizeof w->cli_priv },
+            (duct_view_u8){ w->cli_pub,  sizeof w->cli_pub },  (duct_view_u8){})
         && RAND_bytes(w->psk, (int)sizeof w->psk) == 1;
 }
 
@@ -100,12 +105,24 @@ static bool duel_open(duel_t *d, const world_t *w, const uint8_t *psk_resp, size
 {
     static const uint8_t zeros[duct_noise_hs_pad_max] = {};
     *d = (duel_t){ .pattern = w->pattern };
-    d->init = duct_noise_hs_create_for(w->pattern, &w->client, w->server.pub, w->psk, true, (duct_view_u8){});
-    d->resp = duct_noise_hs_create_for(w->pattern, &w->server, nullptr, psk_resp, false, (duct_view_u8){});
-    duct_view_u8 body = { (void *)zeros, payload };
+    const duct_noise_static_slot_t si = {
+        .priv = { w->cli_priv, sizeof w->cli_priv }, .pub = { w->cli_pub, sizeof w->cli_pub },
+        .remote_pub = { w->srv_pub, sizeof w->srv_pub },
+    };
+    const duct_noise_static_slot_t sr = {
+        .priv = { w->srv_priv, sizeof w->srv_priv }, .pub = { w->srv_pub, sizeof w->srv_pub },
+    };
+    const duct_noise_suite_t ws = { .pattern = w->pattern };
+    const duct_view_cu8 psk_i = { w->psk, sizeof w->psk };
+    const duct_view_cu8 psk_r = { psk_resp, sizeof w->psk };
+    d->init = duct_noise_hs_create(&ws, seal_framing_stream, 1u, &si, 1u, &psk_i,
+                                   (duct_view_cu8){}, true, (duct_view_cu8){});
+    d->resp = duct_noise_hs_create(&ws, seal_framing_stream, 1u, &sr,
+                                   psk_resp ? 1u : 0u, psk_resp ? &psk_r : nullptr,
+                                   (duct_view_cu8){}, false, (duct_view_cu8){});
+    duct_view_cu8 body = { zeros, payload };
     return d->init && d->resp
-        && (xk(d) ? duct_noise_hs_write_msg1_xk(d->init, body, sizeof d->m1, d->m1, &d->n1)
-                  : duct_noise_hs_write_msg1(d->init, body, sizeof d->m1, d->m1, &d->n1));
+        && duct_noise_hs_write_step(d->init, body, (duct_view_u8){ d->m1, sizeof d->m1 }, &d->n1);
 }
 
 /** @brief Have the responder read @p n bytes of message 1 at @p m1. */
@@ -113,32 +130,37 @@ static bool duel_read1(duel_t *d, const uint8_t *m1, size_t n)
 {
     uint8_t learned[duct_noise_key_size], pay[duct_noise_hs_pad_max];
     size_t got = 0u;
-    duct_view_u8 msg = { (void *)m1, n };
-    return xk(d) ? duct_noise_hs_read_msg1_xk(d->resp, msg, sizeof pay, pay, &got)
-                 : duct_noise_hs_read_msg1(d->resp, msg, learned, sizeof pay, pay, &got);
+    duct_view_cu8 msg = { m1, n };
+    return duct_noise_hs_read_step(d->resp, msg, nullptr,
+                                   xk(d) ? (duct_view_u8){} : (duct_view_u8){ learned, sizeof learned },
+                                   nullptr, (duct_view_u8){ pay, sizeof pay }, &got);
 }
 
 /** @brief Have the responder answer with a zero payload of @p payload bytes. */
 static bool duel_write2(duel_t *d, size_t payload)
 {
     static const uint8_t zeros[duct_noise_hs_pad_max] = {};
-    duct_view_u8 body = { (void *)zeros, payload };
-    return xk(d) ? duct_noise_hs_write_msg2_xk(d->resp, body, sizeof d->m2, d->m2, &d->n2)
-                 : duct_noise_hs_write_msg2(d->resp, body, sizeof d->m2, d->m2, &d->n2);
+    duct_view_cu8 body = { zeros, payload };
+    return duct_noise_hs_write_step(d->resp, body, (duct_view_u8){ d->m2, sizeof d->m2 }, &d->n2);
 }
 
 /** @brief Have the initiator read @p n bytes of message 2 at @p m2. */
 static bool duel_read2(duel_t *d, const uint8_t *m2, size_t n)
 {
-    duct_view_u8 msg = { (void *)m2, n };
-    return xk(d) ? duct_noise_hs_read_msg2_xk(d->init, msg) : duct_noise_hs_read_msg2(d->init, msg);
+    uint8_t pay[duct_noise_hs_pad_max];
+    size_t got = 0u;
+    duct_view_cu8 msg = { m2, n };
+    return duct_noise_hs_read_step(d->init, msg, nullptr, (duct_view_u8){}, nullptr,
+                                   (duct_view_u8){ pay, sizeof pay }, &got);
 }
 
 /** @brief The PSK of the one peer there is, @p ctx being the @ref world_t. */
-static bool world_psk(void *ctx, [[maybe_unused]] const uint8_t remote[duct_noise_key_size],
-                      uint8_t out[duct_noise_key_size])
+static bool world_psk(void *ctx, [[maybe_unused]] uint8_t psk_slot,
+                      [[maybe_unused]] duct_view_cu8 remote, duct_view_u8 out)
 {
-    memcpy(out, ((const world_t *)ctx)->psk, duct_noise_key_size);
+    if (out.size < duct_noise_key_size)
+        return false;
+    memcpy(out.data, ((const world_t *)ctx)->psk, duct_noise_key_size);
     return true;
 }
 
@@ -150,10 +172,13 @@ static bool duel_last(duel_t *d, const world_t *w, size_t payload)
     static const uint8_t zeros[duct_noise_hs_pad_max] = {};
     uint8_t learned[duct_noise_key_size], pay[duct_noise_hs_pad_max];
     size_t got = 0u;
+    const duct_noise_read_policy_t pol = { .ctx = (void *)w, .psk_for = world_psk };
     return !xk(d)
-        || (duct_noise_hs_write_msg3_xk(d->init, (duct_view_u8){ (void *)zeros, payload }, sizeof d->m3, d->m3, &d->n3)
-            && duct_noise_hs_read_msg3_xk(d->resp, (duct_view_u8){ d->m3, d->n3 }, world_psk, (void *)w, learned,
-                                          sizeof pay, pay, &got));
+        || (duct_noise_hs_write_step(d->init, (duct_view_cu8){ zeros, payload },
+                                     (duct_view_u8){ d->m3, sizeof d->m3 }, &d->n3)
+            && duct_noise_hs_read_step(d->resp, (duct_view_cu8){ d->m3, d->n3 }, &pol,
+                                       (duct_view_u8){ learned, sizeof learned }, nullptr,
+                                       (duct_view_u8){ pay, sizeof pay }, &got));
 }
 
 /** @brief Run one handshake to its end, keeping each message's leading key and
@@ -167,8 +192,8 @@ static bool shake(const world_t *w, size_t payload, field_t *m1, field_t *m2,
            && duel_write2(&d, payload)
            && duel_read2(&d, d.m2, d.n2)
            && duel_last(&d, w, payload)
-           && duct_noise_hs_exporter(d.init, exp_init)
-           && duct_noise_hs_exporter(d.resp, exp_resp);
+           && duct_noise_hs_exporter(d.init, (duct_view_u8){ exp_init, duct_noise_key_size })
+           && duct_noise_hs_exporter(d.resp, (duct_view_u8){ exp_resp, duct_noise_key_size });
     if (ok) {
         field_take(m1, d.m1, d.n1);
         field_take(m2, d.m2, d.n2);
@@ -409,9 +434,15 @@ static const char *sc_replay(const world_t *w)
     duel_close(&d);
 
     static field_t answers[replays];
+    const duct_noise_static_slot_t sr = {
+        .priv = { w->srv_priv, sizeof w->srv_priv }, .pub = { w->srv_pub, sizeof w->srv_pub },
+    };
+    const duct_noise_suite_t ws = { .pattern = w->pattern };
+    const duct_view_cu8 psk_v = { w->psk, sizeof w->psk };
     for (size_t i = 0u; i < replays; ++i) {
         duel_t r = { .pattern = w->pattern };
-        r.resp = duct_noise_hs_create_for(w->pattern, &w->server, nullptr, w->psk, false, (duct_view_u8){});
+        r.resp = duct_noise_hs_create(&ws, seal_framing_stream, 1u, &sr, 1u, &psk_v,
+                                      (duct_view_cu8){}, false, (duct_view_cu8){});
         bool ok = r.resp && duel_read1(&r, m1, n1) && duel_write2(&r, 0u);
         if (ok)
             field_take(&answers[i], r.m2, r.n2);

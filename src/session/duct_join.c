@@ -92,7 +92,8 @@ duct_zero_regs bool duct_join_derive(const duct_seal_engine_vtbl_t *vt, duct_sea
                       uint8_t key[duct_siphash_key_size], uint8_t name[2])
 {
     duct_secret_array(uint8_t, okm, s_okm_size);
-    bool keyed = vt->derive && vt->derive(engine, "duct join", okm, sizeof okm);
+    bool keyed = vt->derive && vt->derive(engine, "duct join",
+                                          (duct_view_u8){ .data = okm, .size = sizeof okm });
     if (!keyed)
         return false;
     memcpy(key, okm, duct_siphash_key_size);

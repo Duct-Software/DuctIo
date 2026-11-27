@@ -68,13 +68,17 @@ typedef struct duct_sweep_cursor {
              dirty_word;
 } duct_sweep_cursor_t;
 
-/** @brief Resident per-block record: the state word and the touched high-water.
- *  @c touched counts pages, zero once a sweep has dropped the tail.
- */
+/** @brief Resident per-block record: state, touched high-water, and committed page count. */
 typedef struct duct_blk_meta {
     duct_blk_state_t _Atomic state;
-    uint16_t touched;
+    uint16_t                 touched;
+    uint16_t _Atomic         committed;
 } duct_blk_meta_t;
+
+typedef enum duct_blk_commit : uint8_t {
+    blk_commit_eager = 0u,
+    blk_commit_page0,
+} duct_blk_commit_t;
 
 /** @brief One pool's blocks: the fixed line and the acquire/release line.
  *  The first line holds what init fixed — the range, the three bitmaps, the
@@ -92,7 +96,8 @@ typedef struct duct_block_pool {
                  block_size,
                  page0,
                  floor_words;
-        size_t   floor;
+        size_t            floor;
+        duct_blk_commit_t commit_mode;
     );
     duct_cacheline_struct_ext(_hot_pad,
         uint32_t _Atomic acquire_hint;
@@ -145,6 +150,12 @@ duct_nonnull(1) static inline void *duct_block_pool_at(const duct_block_pool_t *
 [[nodiscard]] duct_nonnull(1) bool
 duct_block_pool_init(duct_block_pool_t *pool, uint32_t n_blocks, uint32_t block_size,
                      uint32_t page0, size_t floor);
+
+duct_nonnull(1) void
+duct_block_pool_set_commit_mode(duct_block_pool_t *pool, duct_blk_commit_t mode);
+
+[[nodiscard]] duct_nonnull(1) bool
+duct_block_pool_ensure(duct_block_pool_t *pool, uint32_t idx, size_t need_bytes);
 
 /** @brief Take the whole range down and free the arrays; a zeroed pool is left.
  *  Walks the complement of the free bitmap first — exactly the ever-opened

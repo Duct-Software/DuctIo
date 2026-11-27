@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-/* Upper 8 bits of duct_proto_t::life store the lifecycle state. */
+/* Upper 8 bits of duct_proto_rt_t::life store the lifecycle state. */
 typedef enum duct_proto_state : uint8_t {
     proto_on       = 0u,
     proto_draining = 1u,

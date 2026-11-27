@@ -1,6 +1,11 @@
 #include "duct.h"
 #include "duct_noise.h"
 #include "duct_seal_engine.h"
+#include "duct_crypto_suite.h"
+#include "duct_dgram_frag.h"
+#include "duct_dgram_replay.h"
+#include "duct_seal_mux.h"
+#include "duct_stream_framer.h"
 #include "duct_tls.h"
 #include "duct_tls_openssl.h"
 #include "duct_pmtu.h"
@@ -32,7 +37,12 @@ size_t ductio_rs_sizeof_close_reason(void);
 size_t ductio_rs_sizeof_send_flags(void);
 size_t ductio_rs_sizeof_seal_role(void);
 size_t ductio_rs_sizeof_seal_framing(void);
-size_t ductio_rs_sizeof_keypair(void);
+size_t ductio_rs_sizeof_static_slot(void);
+size_t ductio_rs_sizeof_noise_suite(void);
+size_t ductio_rs_sizeof_crypto_sig(void);
+size_t ductio_rs_sizeof_seal_mux_cfg(void);
+size_t ductio_rs_sizeof_dgram_replay(void);
+size_t ductio_rs_sizeof_stream_chunk_rx(void);
 size_t ductio_rs_sizeof_view(void);
 size_t ductio_rs_sizeof_frame(void);
 size_t ductio_rs_sizeof_inter_batch(void);

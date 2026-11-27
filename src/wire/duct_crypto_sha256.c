@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Copyright (c) 2026 Duct Software */
+/* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
 #include "duct_crypto.h"
 #include "duct_crypto_suite.h"
@@ -130,40 +130,43 @@ duct_zero_regs static void s_final(s_sha256_t *ctx, uint8_t out[static 32])
 }
 
 duct_zero_regs static bool
-s_builtin_hash([[maybe_unused]] void *ctx, const void *data, size_t len, uint8_t *out)
+s_builtin_hash([[maybe_unused]] void *ctx, duct_view_cu8 data, duct_view_u8 out)
 {
-    duct_do_if(!out || (!data && len), return false);
+    bool args_ok = (!data.size || data.data) && out.data && out.size >= 32u;
+    duct_do_if(!args_ok, return false);
     duct_secret(s_sha256_t, st, {});
     s_init(&st);
-    s_update(&st, data, len);
-    s_final(&st, out);
+    s_update(&st, data.data, data.size);
+    s_final(&st, out.data);
     return true;
 }
 
 duct_zero_regs static bool
-s_builtin_hashv([[maybe_unused]] void *ctx, const duct_view_cu8 *iov, size_t n, uint8_t *out)
+s_builtin_hashv([[maybe_unused]] void *ctx, const duct_view_cu8 *iov, size_t n, duct_view_u8 out)
 {
-    duct_do_if(!out || (!iov && n), return false);
+    bool args_ok = (!n || iov) && out.data && out.size >= 32u;
+    duct_do_if(!args_ok, return false);
     duct_secret(s_sha256_t, st, {});
     s_init(&st);
     for (size_t i = 0u; i < n; ++i) {
         duct_do_if(!iov[i].data && iov[i].size, return false);
         s_update(&st, iov[i].data, iov[i].size);
     }
-    s_final(&st, out);
+    s_final(&st, out.data);
     return true;
 }
 
 duct_zero_regs static bool
-s_builtin_hmac([[maybe_unused]] void *ctx, const void *key, size_t key_len,
-               const void *data, size_t data_len, uint8_t *out)
+s_builtin_hmac([[maybe_unused]] void *ctx, duct_view_cu8 key, duct_view_cu8 data, duct_view_u8 out)
 {
-    duct_do_if(key_len > INT_MAX, return false);
+    bool args_ok = key.size <= INT_MAX && (!key.size || key.data)
+                && (!data.size || data.data) && out.data && out.size >= 32u;
+    duct_do_if(!args_ok, return false);
     duct_secret_array(uint8_t, key_blk, 64, {});
-    if (key_len > 64u)
-        s_builtin_hash(nullptr, key, key_len, key_blk);
-    else if (key_len)
-        memcpy(key_blk, key, key_len);
+    if (key.size > 64u)
+        s_builtin_hash(nullptr, key, (duct_view_u8){ key_blk, sizeof key_blk });
+    else if (key.size)
+        memcpy(key_blk, key.data, key.size);
 
     duct_secret_array(uint8_t, pad, 64);
     for (size_t i = 0u; i < 64u; ++i)
@@ -173,7 +176,7 @@ s_builtin_hmac([[maybe_unused]] void *ctx, const void *key, size_t key_len,
     duct_secret(s_sha256_t, st, {});
     s_init(&st);
     s_update(&st, pad, 64u);
-    s_update(&st, data, data_len);
+    s_update(&st, data.data, data.size);
     s_final(&st, inner);
 
     for (size_t i = 0u; i < 64u; ++i)
@@ -182,17 +185,17 @@ s_builtin_hmac([[maybe_unused]] void *ctx, const void *key, size_t key_len,
     s_init(&st);
     s_update(&st, pad, 64u);
     s_update(&st, inner, 32u);
-    s_final(&st, out);
+    s_final(&st, out.data);
     return true;
 }
 
 static const duct_crypto_hash_t s_sha256_builtin = {
-    .name      = "SHA256",
-    .hash_len  = 32u,
-    .block_len = 64u,
     .hash      = s_builtin_hash,
     .hashv     = s_builtin_hashv,
     .hmac      = s_builtin_hmac,
+    .hash_len  = 32u,
+    .block_len = 64u,
+    .name      = "SHA256",
 };
 
 const duct_crypto_hash_t *duct_crypto_hash_sha256_builtin(void)
@@ -201,8 +204,7 @@ const duct_crypto_hash_t *duct_crypto_hash_sha256_builtin(void)
 }
 
 duct_zero_regs bool
-duct_hmac_sha256(const void *key, size_t key_len, const void *data, size_t data_len,
-                 uint8_t out[static duct_hmac_sha256_size])
+duct_hmac_sha256(duct_view_cu8 key, duct_view_cu8 data, duct_view_u8 out)
 {
-    return s_builtin_hmac(nullptr, key, key_len, data, data_len, out);
+    return s_builtin_hmac(nullptr, key, data, out);
 }

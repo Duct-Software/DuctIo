@@ -146,7 +146,7 @@ typedef struct duct_seal_engine_vtbl {
      *  through it from the session's first named leg; left null, the default,
      *  no leg joins a session over this engine by a lead.
      */
-    bool (*derive)(duct_seal_engine_t *e, const char *label, void *out, size_t len);
+    bool (*derive)(duct_seal_engine_t *e, const char *label, duct_view_u8 out);
     /** @brief Per-suite worst-case bytes added per sealed PDU.
      *  Header + tag + any framing byte the scheme needs. Used by the
      *  io-side PDU-length guard and the wire's TX worst-case sizing.
@@ -159,6 +159,8 @@ typedef struct duct_seal_engine_vtbl {
     size_t pdu_hdr_size;
     /** @brief Parse total PDU size from header bytes, including framing overhead.
      *  Called on the I/O thread without engine instance access; must be a pure function.
+     *  A zeroed header @c {0, 0} must return @c 0 and a synthetic sample such as @c {0, 5}
+     *  is used by the mux table builder to distinguish native BE16 framing from custom headers.
      *  @param hdr View of @c pdu_hdr_size leading bytes.
      *  @return Total PDU byte count, or 0 on parse error.
      */
@@ -193,10 +195,10 @@ typedef struct duct_seal_engine_vtbl {
      *  size allocated for @c seal.
      */
     size_t (*seal_size)(duct_seal_engine_t *e, size_t ct_len);
-    /** @brief Encrypt and seal @p n cleartext @p spans into preallocated buffer @p dst.
-     *  @p dst must be pre-sized to the value returned by @c seal_size for this payload.
+    /** @brief Encrypt and seal @p n cleartext @p spans into destination slice @p dst.
+     *  @p dst must be sized at least to the value returned by @c seal_size for this payload.
      */
-    void (*seal)(duct_seal_engine_t *e, const duct_view_u8 *spans, size_t n, void *dst);
+    void (*seal)(duct_seal_engine_t *e, const duct_view_u8 *spans, size_t n, duct_view_u8 dst);
     /** @brief Emit graceful closure message (e.g. TLS close_notify) via @p ctx->tx_append.
      *  Optional; if null, connections close without a protocol termination alert.
      */
@@ -236,6 +238,10 @@ typedef struct duct_seal_engine_vtbl {
      *  send, unreported.
      */
     void (*retry)(duct_seal_engine_t *e, duct_unseal_ctx_t *ctx);
+    /** @brief Resume chunked handshake TX after the TX ring drains.
+     *  Optional; returns @c rc_ok once all staged flight bytes have been emitted,
+     *  or @c rc_again while remaining chunks await the next TX wake. */
+    duct_result_t (*tx_flush)(duct_seal_engine_t *e, duct_unseal_ctx_t *ctx);
 } duct_seal_engine_vtbl_t;
 
 struct duct_seal_engine {

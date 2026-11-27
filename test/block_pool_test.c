@@ -218,10 +218,71 @@ static int t_slot_pool(void)
     return 0;
 }
 
+static int t_stepped_commit(void)
+{
+    duct_block_pool_t pool;
+    size_t pg = duct_page_size();
+    CHECK(duct_block_pool_init(&pool, 4u, 4u * pg, pg, 0u), "a pool comes up");
+    duct_block_pool_set_commit_mode(&pool, blk_commit_page0);
+    uint32_t idx = duct_block_pool_acquire(&pool);
+    CHECK(idx == 0u, "stepped acquire takes lowest block");
+    CHECK(duct_atomic_load(&duct_at(pool.meta)[idx].committed, acquire) == 1u,
+          "acquire commits page0 only");
+    CHECK(duct_block_pool_ensure(&pool, idx, 2u * pg), "prefix ensure succeeds");
+    CHECK(duct_atomic_load(&duct_at(pool.meta)[idx].committed, acquire) == 2u,
+          "committed grows monotonically to requested prefix");
+    CHECK(duct_block_pool_ensure(&pool, idx, pg), "smaller ensure is a no-op");
+    CHECK(duct_atomic_load(&duct_at(pool.meta)[idx].committed, acquire) == 2u,
+          "committed watermark never shrinks");
+    CHECK(duct_block_pool_ensure(&pool, idx, 4u * pg), "tail ensure succeeds");
+    auto at = (uint8_t *)duct_block_pool_block(&pool, idx);
+    at[4u * pg - 1u] = 0x5au;
+    CHECK(at[4u * pg - 1u] == 0x5au, "committed tail is writable");
+    duct_block_pool_release(&pool, idx, 0u);
+    CHECK(duct_atomic_load(&pool.dirty_bytes, relaxed) == 3u * pg,
+          "page0 mode counts committed tail pages even with zero touched arg");
+    duct_sweep_cursor_t cur = {};
+    CHECK(duct_block_pool_sweep_step(&pool, &cur, 4u) == false || s_state(&pool, idx) == blk_discarded,
+          "dirty sweep handles stepped block");
+    CHECK(duct_atomic_load(&pool.dirty_bytes, relaxed) == 0u,
+          "dirty sweep clears stepped tail dirty bytes");
+    CHECK(duct_block_pool_acquire(&pool) == idx, "re-acquire keeps monotonic committed count");
+    CHECK(duct_atomic_load(&duct_at(pool.meta)[idx].committed, acquire) == 4u,
+          "re-acquire retains committed watermark across discard");
+    duct_block_pool_release(&pool, idx, 0u);
+    duct_block_pool_shutdown(&pool);
+
+    /* Idle 64-block run drop in page0 mode decommits tail back to page0 and counter-commits on reuse. */
+    duct_block_pool_t run_p0;
+    CHECK(duct_block_pool_init(&run_p0, 64u, 4u * pg, pg, 0u), "run_p0 pool comes up");
+    duct_block_pool_set_commit_mode(&run_p0, blk_commit_page0);
+    for (uint32_t i = 0u; i < 64u; ++i)
+        CHECK(duct_block_pool_acquire(&run_p0) == i, "run_p0 acquire all");
+    CHECK(duct_block_pool_ensure(&run_p0, 0u, 4u * pg), "run_p0 ensure tail");
+    for (uint32_t i = 0u; i < 64u; ++i)
+        duct_block_pool_release(&run_p0, i, 0u);
+    duct_sweep_cursor_t rcur = {};
+    while (duct_block_pool_sweep_step(&run_p0, &rcur, 4u))
+        ;
+    CHECK(s_state(&run_p0, 0u) == blk_discarded, "run_p0 run word discarded");
+    CHECK(duct_atomic_load(&duct_at(run_p0.meta)[0].committed, acquire) == 1u,
+          "run_p0 decommitted tail back to page0");
+    CHECK(duct_block_pool_acquire(&run_p0) == 0u, "run_p0 re-acquire block 0");
+    CHECK(duct_block_pool_ensure(&run_p0, 0u, 4u * pg), "run_p0 counter-commit tail on reuse");
+    auto p0_mem = (uint8_t *)duct_block_pool_block(&run_p0, 0u);
+    p0_mem[4u * pg - 1u] = 0xa5u;
+    CHECK(p0_mem[4u * pg - 1u] == 0xa5u && duct_atomic_load(&duct_at(run_p0.meta)[0].committed, acquire) == 4u,
+          "run_p0 counter-committed tail writable");
+    duct_block_pool_release(&run_p0, 0u, 0u);
+    duct_block_pool_shutdown(&run_p0);
+    return 0;
+}
+
 int main(void)
 {
     static int (*const tests[])(void) = {
-        t_fresh_ctor, t_open_active, t_warm_reuse, t_watermark_drain, t_run_claim, t_slot_pool,
+        t_fresh_ctor, t_open_active, t_warm_reuse, t_watermark_drain, t_run_claim,
+        t_stepped_commit, t_slot_pool,
     };
     for (size_t i = 0u; i < sizeof tests / sizeof tests[0]; ++i)
         if (tests[i]())

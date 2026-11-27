@@ -63,8 +63,9 @@ endif()
 
 if(NOT DUCT_WITH_NOISE)
     list(REMOVE_ITEM DUCTIO_SRC
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/wire/duct_noise.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/wire/duct_noise_engine.c")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/noise/duct_noise.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/noise/duct_noise_codecs.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/noise/duct_noise_engine.c")
 endif()
 
 if(NOT DUCTIO_SRC_OS)

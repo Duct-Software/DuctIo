@@ -51,16 +51,16 @@ typedef struct {
 /** @brief The stand-in derive: for the label "duct join", a key from
  *  @c key_seed and the name behind it, filling @p len bytes.
  *  @return false for any other label or fewer than two bytes. */
-static bool s_fake_derive(duct_seal_engine_t *e, const char *label, void *out, size_t len)
+static bool s_fake_derive(duct_seal_engine_t *e, const char *label, duct_view_u8 out)
 {
     auto f = (const fake_engine_t *)e;
-    auto bytes = (uint8_t *)out;
-    if (strcmp(label, "duct join") != 0 || len < 2u)
+    auto bytes = out.data;
+    if (strcmp(label, "duct join") != 0 || !bytes || out.size < 2u)
         return false;
-    for (size_t i = 0u; i + 2u < len; ++i)
+    for (size_t i = 0u; i + 2u < out.size; ++i)
         bytes[i] = (uint8_t)(f->key_seed ^ (uint8_t)(i * 29u));
-    bytes[len - 2u] = (uint8_t)(f->name >> 8u);
-    bytes[len - 1u] = (uint8_t)f->name;
+    bytes[out.size - 2u] = (uint8_t)(f->name >> 8u);
+    bytes[out.size - 1u] = (uint8_t)f->name;
     return true;
 }
 

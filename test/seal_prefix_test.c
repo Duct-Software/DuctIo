@@ -184,8 +184,8 @@ s_connect_retry(duct_engine_t *io, const char *addr, duct_proto_t *proto,
 typedef enum : uint8_t { first_dial_plain, first_dial_led } first_dial_t;
 
 static const char *sc_prefix(uint8_t width, first_dial_t first_dial,
-                             const duct_noise_keypair_t *srv_kp,
-                             const duct_noise_keypair_t *cli_kp)
+                             const duct_noise_static_slot_t *srv_slot,
+                             const duct_noise_static_slot_t *cli_slot)
 {
     duct_atomic_store(&g_preparse_hits, 0, relaxed);
     duct_atomic_store(&g_first_lead, 0u, relaxed);
@@ -196,10 +196,8 @@ static const char *sc_prefix(uint8_t width, first_dial_t first_dial,
     duct_atomic_store(&g_dial_seen, 0, relaxed);
     g_width = width;
 
-    duct_noise_cfg_t srv_cfg = {}, cli_cfg = {};
-    srv_cfg.local_static = *srv_kp;
-    cli_cfg.local_static = *cli_kp;
-    memcpy(cli_cfg.remote_static_pub, srv_kp->pub, duct_noise_key_size);
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot },
+                     cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) return "io create failed";
@@ -285,19 +283,33 @@ int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    duct_noise_keypair_t srv_kp, cli_kp;
-    if (!duct_noise_keypair_generate(&srv_kp)
-        || !duct_noise_keypair_generate(&cli_kp)) {
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "seal_prefix: keypair generation failed\n");
         return 1;
     }
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
 
     for (size_t i = 0u; i < sizeof g_bulk; ++i)
         g_bulk[i] = (uint8_t)(i * 31u + 7u);
 
     int pass = s_refused_cfgs();
 
-    auto err = sc_prefix(0u, first_dial_plain, &srv_kp, &cli_kp);
+    auto err = sc_prefix(0u, first_dial_plain, &srv_slot, &cli_slot);
     uint32_t bare = duct_atomic_load(&g_first_lead, acquire);
     int bare_set_rc = duct_atomic_load(&g_set_rc, acquire);
     if (err) { fprintf(stderr, "seal_prefix: bare: %s\n", err); pass = 0; }
@@ -312,7 +324,7 @@ int main(void)
         pass = 0;
     }
 
-    err = sc_prefix((uint8_t)sizeof probe_prefix, first_dial_plain, &srv_kp, &cli_kp);
+    err = sc_prefix((uint8_t)sizeof probe_prefix, first_dial_plain, &srv_slot, &cli_slot);
     int set_rc = duct_atomic_load(&g_set_rc, acquire);
     int short_rc = duct_atomic_load(&g_short_rc, acquire);
     uint32_t seen = duct_atomic_load(&g_first_lead, acquire);
@@ -330,7 +342,7 @@ int main(void)
         pass = 0;
     }
 
-    err = sc_prefix((uint8_t)sizeof probe_prefix, first_dial_led, &srv_kp, &cli_kp);
+    err = sc_prefix((uint8_t)sizeof probe_prefix, first_dial_led, &srv_slot, &cli_slot);
     seen = duct_atomic_load(&g_first_lead, acquire);
     if (err) { fprintf(stderr, "seal_prefix: first dial led: %s\n", err); pass = 0; }
     else if (seen != 0xd1a11eadu) {

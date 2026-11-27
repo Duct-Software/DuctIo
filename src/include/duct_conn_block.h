@@ -124,25 +124,43 @@ static constexpr uint32_t conn_off_tx_done =
 static constexpr uint32_t conn_off_retry_maps =
     conn_off_tx_done + sizeof(duct_conn_tx_done_t);
 
-/** @brief Ceiling of the rx region: the ring cap plus the larger of the GRO
- *  group shape and the vnet cut, which never coexist. */
+/** @brief Cacheline-aligned ceiling of the rx region: ring cap plus the larger
+ *  of the GRO group shape and the vnet cut, which never coexist. */
 static constexpr size_t conn_rx_gro_shape =
-    sizeof(duct_dgram_rec_hdr_t) + duct_x_gro_max + duct_events_rx_scratch;
+    (sizeof(duct_dgram_rec_hdr_t) + duct_x_gro_max + duct_events_rx_scratch
+     + duct_cacheline_size - 1u)
+    & ~(duct_cacheline_size - 1u);
+static constexpr size_t conn_rx_olb_aligned =
+    (duct_conn_rx_olb_cap + duct_cacheline_size - 1u) & ~(duct_cacheline_size - 1u);
+static constexpr size_t conn_vnet_cut_aligned =
+    (duct_vnet_cut_max + duct_cacheline_size - 1u) & ~(duct_cacheline_size - 1u);
 static constexpr size_t conn_rx_region_max =
-    duct_conn_rx_olb_cap + (conn_rx_gro_shape > (size_t)duct_vnet_cut_max
-                                ? conn_rx_gro_shape : (size_t)duct_vnet_cut_max);
+    conn_rx_olb_aligned + (conn_rx_gro_shape > conn_vnet_cut_aligned
+                               ? conn_rx_gro_shape : conn_vnet_cut_aligned);
 /** @brief Framing slack the tx region carries over its ring cap: alignment
  *  of the descriptor array's base inside the region, one wire header a
  *  standalone ring's page rounding absorbed. */
 static constexpr size_t conn_tx_slack = 2u * wire_tx_hdr_max;
 
-/** @brief Ceiling of the tx region: the ring cap plus its framing slack. */
-static constexpr size_t conn_tx_region_max = duct_conn_tx_olb_cap + conn_tx_slack;
+/** @brief Ceiling of the tx region, cacheline-aligned. */
+static constexpr size_t conn_tx_region_max =
+    (duct_conn_tx_olb_cap + conn_tx_slack + duct_cacheline_size - 1u)
+    & ~(duct_cacheline_size - 1u);
 
 /** @brief Ceiling of the wire region: two parser slots — the conn's own and
  *  the codec's inner parser — then the codec slot. */
 static constexpr size_t conn_wire_region_max =
     2u * duct_wire_parser_slot + duct_wire_codec_slot;
+
+/** @brief Cacheline-aligned park region stride inside the conn block. */
+static constexpr size_t conn_park_region =
+    (duct_conn_park_cap + duct_cacheline_size - 1u) & ~(duct_cacheline_size - 1u);
+
+static_assert(conn_rx_region_max % duct_cacheline_size == 0u
+              && conn_tx_region_max % duct_cacheline_size == 0u
+              && conn_wire_region_max % duct_cacheline_size == 0u
+              && conn_park_region % duct_cacheline_size == 0u,
+              "conn block tail regions must preserve cacheline alignment");
 
 static_assert(conn_off_stats + 32u <= conn_page0_hard,
               "page 0's fixed part fits the hard page ceiling");
@@ -278,16 +296,30 @@ duct_nonnull(1) static inline duct_conn_tx_done_t *duct_conn_tx_done(const duct_
     return (duct_conn_tx_done_t *)((uintptr_t)conn + conn_off_tx_done);
 }
 
+/** @brief Ensure @p bytes of @p conn's block are committed ahead of first touch. */
+[[nodiscard]] duct_nonnull(1) bool duct_conn_ensure_range(const duct_conn_t *conn, size_t bytes);
+
+/** @brief Active rx region span for @p conn, excluding unused vnet headroom. */
+duct_nonnull(1) static inline size_t duct_conn_rx_span(const duct_conn_t *conn)
+{
+    size_t extra = 0u;
+    if (duct_has(duct_atomic_load(&conn->state, relaxed), fl_conn_vnet_cut))
+        extra = conn_vnet_cut_aligned;
+    else if (conn->xport_type == x_udp_peer)
+        extra = conn_rx_gro_shape;
+    return conn_rx_olb_aligned + extra;
+}
+
 /** @brief Base of the conn's rx ring data, right past page 0. */
 duct_nonnull(1) static inline uint8_t *duct_conn_rx_data(const duct_conn_t *conn)
 {
     return (uint8_t *)conn + duct_conn_page0();
 }
 
-/** @brief Base of the conn's tx ring data, past the rx region's ceiling. */
+/** @brief Base of the conn's tx ring data, past its active rx span. */
 duct_nonnull(1) static inline uint8_t *duct_conn_tx_data(const duct_conn_t *conn)
 {
-    return (uint8_t *)conn + duct_conn_page0() + conn_rx_region_max;
+    return (uint8_t *)conn + duct_conn_page0() + duct_conn_rx_span(conn);
 }
 
 /** @brief Base of @p rx's ring data, derived from the header's fixed page-0
@@ -325,16 +357,16 @@ duct_nonnull(1) static inline uint8_t *duct_olb_tx_data(const duct_olb_tx_t *tx)
 duct_nonnull(1) static inline duct_wire_parser_t *
 duct_conn_wire_parser_slot(const duct_conn_t *conn, unsigned idx)
 {
-    return (duct_wire_parser_t *)((uint8_t *)conn + duct_conn_page0() + conn_rx_region_max
-                                  + conn_tx_region_max + (size_t)idx * duct_wire_parser_slot);
+    return (duct_wire_parser_t *)(duct_conn_tx_data(conn) + conn_tx_region_max
+                                  + (size_t)idx * duct_wire_parser_slot);
 }
 
 /** @brief The conn's wire codec slot, behind the two parser slots. */
 duct_nonnull(1) static inline duct_wire_codec_t *
 duct_conn_codec_slot(const duct_conn_t *conn)
 {
-    return (duct_wire_codec_t *)((uint8_t *)conn + duct_conn_page0() + conn_rx_region_max
-                                 + conn_tx_region_max + 2u * duct_wire_parser_slot);
+    return (duct_wire_codec_t *)(duct_conn_tx_data(conn) + conn_tx_region_max
+                                 + 2u * duct_wire_parser_slot);
 }
 
 /** @brief The conn's engine-egress park region, behind the wire slots of the
@@ -343,8 +375,7 @@ duct_conn_codec_slot(const duct_conn_t *conn)
 duct_nonnull(1) static inline uint8_t *
 duct_conn_engine_park(const duct_conn_t *conn)
 {
-    return (uint8_t *)conn + duct_conn_page0() + conn_rx_region_max
-           + conn_tx_region_max + conn_wire_region_max;
+    return duct_conn_tx_data(conn) + conn_tx_region_max + conn_wire_region_max;
 }
 
 /** @brief The conn's WFQ-full batch retry region: one @c batch_retry_node_t
@@ -360,7 +391,7 @@ static constexpr size_t conn_retry_region =
 duct_nonnull(1) static inline batch_retry_node_t *
 duct_conn_retry_node(const duct_conn_t *conn)
 {
-    return (batch_retry_node_t *)(duct_conn_engine_park(conn) + duct_conn_park_cap);
+    return (batch_retry_node_t *)(duct_conn_engine_park(conn) + conn_park_region);
 }
 
 /** @brief One TX retry node slot's stride, bytes: the worker's private
@@ -387,9 +418,8 @@ static constexpr size_t conn_retry_tx_region =
 duct_nonnull(1) static inline uint8_t *
 duct_conn_tx_retry_node_slot(const duct_conn_t *conn, uint32_t idx)
 {
-    return (uint8_t *)conn + duct_conn_page0() + conn_rx_region_max
-           + conn_tx_region_max + conn_wire_region_max + duct_conn_park_cap
-           + conn_retry_region + (size_t)idx * conn_retry_tx_node_span;
+    return (uint8_t *)duct_conn_retry_node(conn) + conn_retry_region
+           + (size_t)idx * conn_retry_tx_node_span;
 }
 
 /** @brief Base of @p conn's TX retry copy unit @p idx,
@@ -402,6 +432,31 @@ duct_conn_tx_retry_copy_slot(const duct_conn_t *conn, uint32_t idx)
            + (size_t)idx * duct_conn_retry_tx_copy_max;
 }
 
+/** @brief Commit the active OLB prefix through the wire slots. */
+[[nodiscard]] duct_nonnull(1) static inline bool
+duct_conn_ensure_prefix(const duct_conn_t *conn)
+{
+    return duct_conn_ensure_range(conn, (size_t)duct_conn_page0() + duct_conn_rx_span(conn)
+                                        + conn_tx_region_max + conn_wire_region_max);
+}
+
+/** @brief Commit the lane + device leg branch past page 0. */
+[[nodiscard]] duct_nonnull(1) static inline bool
+duct_conn_ensure_lane(const duct_conn_t *conn)
+{
+    return duct_conn_ensure_range(conn, (size_t)duct_conn_page0()
+                                        + duct_inter_lane_cap + sizeof(duct_device_leg_t));
+}
+
+/** @brief Commit the lazy park + retry tail on first backpressure. */
+[[nodiscard]] duct_nonnull(1) static inline bool
+duct_conn_ensure_tail(const duct_conn_t *conn)
+{
+    size_t tail = (size_t)(duct_conn_tx_retry_copy_slot(conn, duct_conn_retry_tx_copies)
+                           - (const uint8_t *)conn);
+    return duct_conn_ensure_range(conn, tail);
+}
+
 /** @brief The conn's TX retry region allocation maps in page 0. */
 duct_nonnull(1) static inline duct_conn_tx_retry_maps_t *
 duct_conn_tx_retry_maps(const duct_conn_t *conn)
@@ -410,7 +465,7 @@ duct_conn_tx_retry_maps(const duct_conn_t *conn)
 }
 
 static_assert((size_t)conn_page0_hard + conn_rx_region_max + conn_tx_region_max
-                  + conn_wire_region_max + duct_conn_park_cap
+                  + conn_wire_region_max + conn_park_region
                   + conn_retry_region + conn_retry_tx_region <= conn_block_size,
               "the engine park, the batch retry node and the TX retry region fit the block");
 
@@ -502,7 +557,7 @@ duct_nonnull(1) static inline void duct_conn_touched_update(duct_conn_t *conn)
 {
     auto st = duct_conn_stats(conn);
     size_t bytes = duct_conn_has_olb(conn)
-        ? duct_min(st->rx_total, (uint64_t)conn_rx_region_max)
+        ? duct_min(st->rx_total, (uint64_t)duct_conn_rx_span(conn))
           + duct_min(st->tx_total, (uint64_t)conn_tx_region_max)
         : duct_min(st->lane_total, (uint64_t)duct_inter_lane_cap);
     st->touched = (uint16_t)duct_min(bytes / duct_page_size(), (size_t)UINT16_MAX);
@@ -522,6 +577,8 @@ duct_nonnull(1) static inline void duct_conn_touched_update(duct_conn_t *conn)
 duct_nonnull(1) static inline void
 duct_conn_carve_olb(duct_conn_t *conn, size_t rx_cap, size_t tx_cap)
 {
+    bool ok = duct_conn_ensure_prefix(conn);
+    duct_fatal(!ok);
     uint8_t *base = (uint8_t *)conn;
     auto rx = (duct_olb_rx_t *)(base + conn_off_rx);
     memset(rx, 0, sizeof *rx);
@@ -542,6 +599,8 @@ duct_conn_carve_olb(duct_conn_t *conn, size_t rx_cap, size_t tx_cap)
  */
 duct_nonnull(1) static inline void duct_conn_carve_lane(duct_conn_t *conn)
 {
+    bool ok = duct_conn_ensure_lane(conn);
+    duct_fatal(!ok);
     auto q = duct_conn_lane(conn);
     memset(q, 0, (size_t)duct_cacheline_size + vmq_lane_ctrl_size);
     q->n_lanes = 1u;

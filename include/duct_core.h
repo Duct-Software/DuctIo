@@ -141,9 +141,10 @@ duct_nonnull(1) void duct_logger_fini(const duct_logger_t *logger);
     duct_log(stderr, "duct: " fmt __VA_OPT__(,) __VA_ARGS__)
 
 /** @brief Runtime guard: if @p cond, execute @p expr.
- *  Standard runtime guard macro capturing error diagnostics.
+ *  Standard runtime guard macro capturing error diagnostics; the guarded
+ *  branch is the cold bail-out path and carries @c [[unlikely]].
  */
-#define duct_do_if(cond, expr) ({ if (cond) { duct_dbg_err; expr; } })
+#define duct_do_if(cond, expr) ({ if (cond) [[unlikely]] { duct_dbg_err; expr; } })
 
 /** @brief True if @p x and @p y have the same unqualified type. */
 #define duct_is_types_compatible(x, y) \
@@ -557,6 +558,36 @@ duct_nonnull(1) static inline void duct_store_le32(void *p, uint32_t v)
     b[1] = (uint8_t)(v >> 8u);
     b[2] = (uint8_t)(v >> 16u);
     b[3] = (uint8_t)(v >> 24u);
+}
+
+/** @brief Read the 64-bit big-endian field at @p p. */
+duct_nonnull(1) static inline uint64_t duct_load_be64(const void *p)
+{
+    auto b = (const uint8_t *)p;
+    return ((uint64_t)duct_load_be32(b) << 32u) | (uint64_t)duct_load_be32(b + 4u);
+}
+
+/** @brief Write @p v as the 64-bit big-endian field at @p p. */
+duct_nonnull(1) static inline void duct_store_be64(void *p, uint64_t v)
+{
+    auto b = (uint8_t *)p;
+    duct_store_be32(b,      (uint32_t)(v >> 32u));
+    duct_store_be32(b + 4u, (uint32_t)v);
+}
+
+/** @brief Read the 64-bit little-endian field at @p p. */
+duct_nonnull(1) static inline uint64_t duct_load_le64(const void *p)
+{
+    auto b = (const uint8_t *)p;
+    return (uint64_t)duct_load_le32(b) | ((uint64_t)duct_load_le32(b + 4u) << 32u);
+}
+
+/** @brief Write @p v as the 64-bit little-endian field at @p p. */
+duct_nonnull(1) static inline void duct_store_le64(void *p, uint64_t v)
+{
+    auto b = (uint8_t *)p;
+    duct_store_le32(b,      (uint32_t)v);
+    duct_store_le32(b + 4u, (uint32_t)(v >> 32u));
 }
 /** @} */
 
@@ -972,6 +1003,16 @@ duct_zero_regs static inline void duct_auto_zero_fn(duct_view_u8 *r) { duct_secu
     T name[n] __VA_OPT__(= __VA_ARGS__);                                                    \
     duct_auto_zero(name)
 
+/** @brief Return @p stk if @p need fits within @p stk_cap, else allocate @p need secret bytes into @p heap. */
+static inline uint8_t *duct_secret_scratch(size_t need, size_t stk_cap, uint8_t *stk,
+                                           duct_ptr_t(uint8_t) *heap)
+{
+    if (need <= stk_cap)
+        return stk;
+    *heap = duct_new_secret(uint8_t, need);
+    return *heap ? duct_at(*heap) : nullptr;
+}
+
 /** @brief Anonymous private mapping: @c base / @c size pair for munmap. */
 typedef struct duct_vm_handle {
     void  *base; /**< Mapping start, @c nullptr on failure. */
@@ -1014,8 +1055,24 @@ duct_nonnull(1) void duct_vm_discard(void *base, size_t size);
 
 [[nodiscard]] duct_vm_handle_t duct_vm_reserve_lazy(size_t size);
 
+/** @brief Ensure pages [@p base, @p base + @p size) inside a @ref duct_vm_reserve_lazy
+ *  range are committed and writable; no-op on systems with overcommit lazy reserve.
+ *  @retval rc_ok         Range is committed and writable.
+ *  @retval rc_no_memory  System refused the commit.
+ */
 [[nodiscard]] duct_nonnull(1) duct_result_t duct_vm_commit(void *base, size_t size);
 
+/** @brief Release physical backing and OS commit charge for [@p base, @p base + @p size),
+ *  leaving the surrounding virtual reservation and page-0 prefix intact.
+ *  Pages become @c PAGE_NOACCESS until a matching @ref duct_vm_commit runs again;
+ *  on overcommit systems equivalent to @ref duct_vm_discard.
+ */
+duct_nonnull(1) void duct_vm_decommit(void *base, size_t size);
+
+/** @brief Hint that previously @ref duct_vm_discard'ed pages [@p base, @p base + @p size)
+ *  are active again. Never decommits or changes commit charge: requires the range
+ *  to have stayed committed across @ref duct_vm_discard.
+ */
 duct_nonnull(1) void duct_vm_reuse(void *base, size_t size);
 
 /** @brief Infinite timeout for @c duct_futex_wait. */
