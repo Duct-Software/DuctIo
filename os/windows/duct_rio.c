@@ -483,8 +483,9 @@ void duct_rio_tx_free(duct_listener_t *listener)
         s_tx_release(tx);
 }
 
-/* Resolve a zero-copy span pointing into a RIO-registered substrate (conn OLB rx block
- * or engaged rx_slot pool chunk) into a single RIO_BUF slice; returns false for cold copy. */
+/* Resolve a zero-copy span pointing into a RIO-registered substrate (conn OLB rx block,
+ * engaged rx_slot pool chunk, or a static span inside a conn block) into a single
+ * RIO_BUF slice; returns false for cold copy. */
 static bool s_rio_span_buf(const duct_span_t *span, RIO_BUF *out)
 {
     uint32_t blen = duct_span_len(span);
@@ -517,8 +518,20 @@ static bool s_rio_span_buf(const duct_span_t *span, RIO_BUF *out)
         };
         return true;
     }
-    default:
-        return false;
+    default: {
+        duct_do_if(duct_span_kind_of(span) != span_static, return false);
+        auto base = (const uint8_t *)duct_span_base(span);
+        auto conn = duct_conn_block_of(base);
+        duct_do_if(!conn, return false);
+        auto id = (RIO_BUFFERID)duct_conn_mem_cookie(conn);
+        duct_do_if(!duct_rio_buf_ok(id), return false);
+        *out = (RIO_BUF){
+            .BufferId = id,
+            .Offset = (ULONG)((uintptr_t)base - (uintptr_t)conn + duct_span_off(span)),
+            .Length = blen,
+        };
+        return true;
+    }
     }
 }
 

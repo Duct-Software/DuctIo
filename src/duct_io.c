@@ -5660,7 +5660,8 @@ void duct_io_device_teardown(duct_conn_t *conn)
  *  @retval rc_ok          all @p n placed, with room left for another batch
  *                         that size.
  *  @retval rc_again       all @p n placed, and the next one no longer fits.
- *  @retval rc_defer       a tail was dropped, or nothing fit at all.
+ *  @retval rc_defer       a tail was dropped, nothing fit, or fence units
+ *                         hold the lane's bytes and the wrap is refused.
  *  @retval rc_invalid_arg the first packet outgrows a whole empty lane — a
  *                         permanent drop, never backpressure: latching on it
  *                         wedges the device for good.
@@ -5692,7 +5693,7 @@ s_device_push(duct_conn_t *conn, const duct_view_u8 *bufs, unsigned n)
     auto stage = (duct_msg_inter_batch_t *)
         duct_vmq_reserve(&ln, inter_msg_batch, 0u, need, &pos,
                          &(duct_vmq_push_rc_t){});
-    assert(stage);
+    duct_do_if(!stage, return rc_defer);
 
     auto h = duct_conn_handle_get(conn);
     stage->conn = h.word;
@@ -5826,7 +5827,7 @@ s_device_push_desc(duct_conn_t *conn, duct_device_leg_t *leg,
     auto stage = (duct_msg_inter_batch_t *)
         duct_vmq_reserve(&ln, inter_msg_batch, 0u, need, &pos,
                          &(duct_vmq_push_rc_t){});
-    assert(stage);
+    duct_do_if(!stage, return rc_defer);
 
     auto h = duct_conn_handle_get(conn);
     stage->conn = h.word;

@@ -768,6 +768,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR DUCT_EVENTS_MODEL MATCHES "^(wsaevent|i
 
     add_executable(ductio_device_tx_test device_tx_test.c)
     target_link_libraries(ductio_device_tx_test PRIVATE DuctIo::ductio)
+    target_include_directories(ductio_device_tx_test PRIVATE
+        ${DUCT_INTERNAL_INCLUDE_DIRS})
     target_compile_features(ductio_device_tx_test PRIVATE c_std_23)
     add_test(NAME device_tx COMMAND ductio_device_tx_test)
     set_tests_properties(device_tx PROPERTIES TIMEOUT 60)

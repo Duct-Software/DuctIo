@@ -4775,6 +4775,7 @@ static void s_retry_node_drop(retry_node_t *node)
     const duct_proto_t *proto = nullptr;
     switch (node->kind) {
     case retry_emit:
+        duct_conn_lane_unfence_at(node->emit.out.payload.data, node->emit.out.payload.size);
         proto = node->emit.proto;
         node->emit.proto = nullptr;
         auto eh = (duct_session_handle_t){ .word = node->emit.tok };
@@ -5006,6 +5007,7 @@ static uint8_t *s_engine_park_span(duct_conn_t *conn, duct_wire_codec_t *codec, 
  */
 static void s_retry_frame_pins_release(retry_node_t *node)
 {
+    duct_conn_lane_unfence_at(node->frame.out.payload.data, node->frame.out.payload.size);
     switch (node->frame.pin) {
     case span_rx: {
         auto rx_conn = duct_conn_by_handle(node->frame.rx_handle);
@@ -5300,6 +5302,7 @@ static bool s_retry_emit_save(duct_worker_t *w, duct_stream_ctx_t *hctx, uint32_
         duct_proto_hold(s->proto);
         node->emit.proto = s->proto;
     }
+    duct_conn_lane_fence_view(hctx->out.payload);
     s_retry_enqueue(w, node);
     auto rx_conn = duct_conn_by_handle(duct_session_conn_at(s, hctx->conn_id));
     if (rx_conn)
@@ -5458,6 +5461,7 @@ static bool s_retry_frame_save(duct_worker_t *w, duct_session_t *s, duct_conn_id
                                  duct_conn_tx_seq(conn)->done_reported, rc_again);
         return false;
     }
+    duct_conn_lane_fence_view(out->payload);
     alias_t pin = owned == own_copied ? span_mat : alias;
     *node = (retry_node_t){
         .kind = retry_frame,
@@ -5771,6 +5775,8 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 auto drop_conn = duct_conn_by_handle(duct_session_conn_at(s, node->emit.out.conn_id));
                 if (drop_conn && duct_has(node->emit.out.flags, fl_send_done))
                     s_tx_done_skip(drop_conn);
+                duct_conn_lane_unfence_at(node->emit.out.payload.data,
+                                          node->emit.out.payload.size);
                 s_response_void_payload(&node->emit.out);
                 node->emit.hctx = nullptr;
             }
@@ -6018,6 +6024,8 @@ static void s_retry_emit_discard(duct_worker_t *w, duct_stream_ctx_t *target)
         auto conn = duct_conn_by_handle(duct_session_conn_at(target->s, node->emit.out.conn_id));
         if (conn && duct_has(node->emit.out.flags, fl_send_done))
             s_tx_done_skip(conn);
+        duct_conn_lane_unfence_at(node->emit.out.payload.data,
+                                  node->emit.out.payload.size);
         s_response_void_payload(&node->emit.out);
         if (!conn || s_tx_ticket_pass(conn, node->emit.ticket)) {
             if (prev)
@@ -6268,6 +6276,10 @@ s_worker_dgram_flush(void)
         duct_rtstat_obj_max(w, rtstats.dgram_batch_max, (uint64_t)n);
         duct_rtstat_obj_inc(w, rtstats.dgram_tx_gso_writes, tally.writes);
         duct_rtstat_obj_inc(w, rtstats.dgram_tx_gso_dgrams, tally.dgrams);
+        for (uint32_t i = 0u; i < resolved; ++i) {
+            auto body = s_dgram_entry_body(&pass->entries[i]);
+            duct_conn_lane_unfence_at(body.data, body.size);
+        }
     }
     if (resolved < n)
         /* Pre-arm ahead of the fallback loop below, which may reserve
@@ -6583,6 +6595,7 @@ s_commit_dgram_shared(const commit_ctx_t *ctx)
             entry->hdr_len = 0u;
             entry->span = duct_span_of_ptr(duct_move(staged), 0u, (uint32_t)stage.vmq_view.stage);
         }
+        duct_conn_lane_fence_view(duct_span_body(&entry->span));
         pass->listener = listener;
         /* Each branch takes its slot past its own last chance to flush --
          * nothing reaches the pass from on_pack, while s_dgram_stage_or_flush
@@ -6637,6 +6650,7 @@ s_commit_dgram_shared(const commit_ctx_t *ctx)
         if (prc != olb_tx_ok)
             return s_commit_stage_result(ctx, prc);
     }
+    duct_conn_lane_fence_view(duct_span_body(&span));
     uint32_t dd = duct_has(out->flags, fl_send_done) ? s_tx_done_take_delta(conn) : 0u;
     if (dd)
         duct_span_done_set(&span, dd);

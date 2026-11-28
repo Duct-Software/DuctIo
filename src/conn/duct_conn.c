@@ -88,6 +88,17 @@ duct_conn_t *duct_conn_block_at(uint32_t idx)
     return (duct_conn_t *)duct_block_pool_at(&s_pool->blocks, idx);
 }
 
+duct_conn_t *duct_conn_block_of(const void *at)
+{
+    auto base = (uintptr_t)s_pool->blocks.vm.base;
+    auto p = (uintptr_t)at;
+    duct_do_if(p < base, return nullptr);
+    size_t delta = p - base;
+    duct_do_if(delta >= (size_t)s_pool->blocks.n_blocks * conn_block_size,
+               return nullptr);
+    return duct_block_pool_at(&s_pool->blocks, (uint32_t)(delta / conn_block_size));
+}
+
 bool duct_conn_block_live(uint32_t idx)
 {
     if (idx >= s_pool->blocks.n_blocks)
