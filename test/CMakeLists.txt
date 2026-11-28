@@ -1480,9 +1480,8 @@ endif()
 # Exclude duct_io.c from the source list to avoid duplicate symbols, as
 # handler_dispatch_test does with duct_worker.c above. socketpair pairs stand in
 # for the fds the messages own.
-if(NOT WIN32)
-    set(DUCTIO_SRC_IO_INCLUDED ${DUCTIO_SRC})
-    list(REMOVE_ITEM DUCTIO_SRC_IO_INCLUDED "${PROJECT_SOURCE_DIR}/src/duct_io.c")
+set(DUCTIO_SRC_IO_INCLUDED ${DUCTIO_SRC})
+list(REMOVE_ITEM DUCTIO_SRC_IO_INCLUDED "${PROJECT_SOURCE_DIR}/src/duct_io.c")
     foreach(_io_test shutdown_abandon dgram_scratch tick_sweep)
         add_executable(ductio_${_io_test}_test
             ${_io_test}_test.c
@@ -1511,7 +1510,6 @@ if(NOT WIN32)
         add_test(NAME ${_io_test} COMMAND ductio_${_io_test}_test)
         set_tests_properties(${_io_test} PROPERTIES TIMEOUT 10)
     endforeach()
-endif()
 
 # Per-test hard timeouts so a stalled runtime/engine fails the suite instead
 # of hanging CI. In-process SIGALRM guards cover the pool stress tests; this
@@ -1615,6 +1613,22 @@ if(DUCT_WITH_NOISE AND DUCT_CARGO AND NOT CMAKE_CROSSCOMPILING AND NOT WIN32)
 endif()
 option(DUCT_BUILD_RUST_TESTS "Run the Rust workspace in the native CTest suite"
     ${_duct_rust_default})
+# The workspace lockfile is format 4; cargo reads it from 1.78 on, and an
+# older toolchain fails the rust_sdk test on the parse alone.
+if(DUCT_BUILD_RUST_TESTS AND DUCT_CARGO)
+    execute_process(
+        COMMAND ${DUCT_CARGO} --version
+        OUTPUT_VARIABLE _duct_cargo_version
+        OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(_duct_cargo_version MATCHES "cargo ([0-9]+\\.[0-9]+)")
+        if("${CMAKE_MATCH_1}" VERSION_LESS "1.78")
+            message(WARNING
+                "DuctIo: cargo ${CMAKE_MATCH_1} predates the workspace's "
+                "lockfile format 4 — DUCT_BUILD_RUST_TESTS turned OFF")
+            set(DUCT_BUILD_RUST_TESTS OFF CACHE BOOL "Run the Rust workspace in the native CTest suite" FORCE)
+        endif()
+    endif()
+endif()
 if(DUCT_BUILD_RUST_TESTS)
     if(CMAKE_CROSSCOMPILING)
         message(FATAL_ERROR "Rust CTests require a native build; use DUCT_BUILD_RUST_TESTS=OFF for cross builds")
@@ -1683,3 +1697,12 @@ target_compile_features(ductio_forward_test PRIVATE c_std_23)
 target_compile_options(ductio_forward_test PRIVATE -UNDEBUG)
 add_test(NAME forward COMMAND ductio_forward_test)
 set_tests_properties(forward PROPERTIES TIMEOUT 60)
+
+# Mid-traffic local-port rotation on a connected UDP leg: exercises the
+# duct_conn_hop_dgram socket swap on every events backend.
+add_executable(ductio_hop_dgram_test hop_dgram_test.c)
+target_link_libraries(ductio_hop_dgram_test PRIVATE DuctIo::ductio)
+target_compile_features(ductio_hop_dgram_test PRIVATE c_std_23)
+target_compile_options(ductio_hop_dgram_test PRIVATE -UNDEBUG)
+add_test(NAME hop_dgram COMMAND ductio_hop_dgram_test)
+set_tests_properties(hop_dgram PROPERTIES TIMEOUT 60)

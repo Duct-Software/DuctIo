@@ -1278,8 +1278,7 @@ bool duct_events_dgram_reply(const duct_listener_t *listener,
 {
     if (!listener->dgram_tx_reg)
         return false;
-    duct_discard duct_rio_tx_send(listener, peer, payload);
-    return true;
+    return duct_rio_tx_send(listener, peer, payload);
 }
 
 /** @brief Result of a read that returned no bytes, by its @p status.

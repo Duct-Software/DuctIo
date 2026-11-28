@@ -99,7 +99,8 @@ static void s_udp_port_draw(struct addrinfo *it)
  */
 duct_nonnull(1, 2) static duct_sock_t
 s_bind_socket_open(const char *host, uint16_t *port, duct_bind_kind_t kind,
-                   const duct_proto_t *const *protos, unsigned n_protos)
+                   [[maybe_unused]] const duct_proto_t *const *protos,
+                   [[maybe_unused]] unsigned n_protos)
 {
     const char *tag = kind == bind_tcp_listen ? "listener_open" : "dgram_socket_open";
     int socktype = kind == bind_tcp_listen ? SOCK_STREAM : SOCK_DGRAM;
@@ -144,8 +145,6 @@ s_bind_socket_open(const char *host, uint16_t *port, duct_bind_kind_t kind,
             setsockopt(fd, SOL_SOCKET, SO_SNDBUF,
                       (const char *)&(int){ (int)duct_dgram_sock_sndbuf }, sizeof(int));
 #if defined(__linux__)
-            (void)protos;
-            (void)n_protos;
             if (kind == bind_udp_shared) {
                 bool is_wildcard =
                     (it->ai_family == AF_INET

@@ -263,7 +263,7 @@ static void s_slot_drop(duct_events_env_t *env, unsigned i)
         env->probe_slot = i;
     if (i != last && env->slots[i].fd != duct_sock_bad)
         duct_io_on_relocate(env->slots[i].kind, env->slots[i].tag, &env->slots[i]);
-    if (last != events_max_handles - 1u)
+    if (last != events_watch_ceiling - 1u)
         return;
     for (unsigned k = 1u; k < env->n_entries; ++k) {
         auto slot = &env->slots[k];
@@ -713,8 +713,7 @@ bool duct_events_dgram_reply(const duct_listener_t *listener,
 {
     if (!listener->dgram_tx_reg)
         return false;
-    duct_discard duct_rio_tx_send(listener, peer, payload);
-    return true;
+    return duct_rio_tx_send(listener, peer, payload);
 }
 
 /** @brief Accept from @p listener until its queue is empty, an accept fails, @p env has no room,
@@ -729,7 +728,7 @@ static inline void s_handle_accept(duct_events_env_t *env,
 {
     duct_sock_t fd;
     struct sockaddr_storage addr;
-    while (!duct_listener_held(listener) && env->n_entries < events_max_handles
+    while (!duct_listener_held(listener) && env->n_entries < events_watch_ceiling
            && duct_io_accept(listener, &fd, &addr) == rc_ok) {
         auto peer = duct_io_peer_from_sockaddr((struct sockaddr *)&addr);
         duct_io_on_accept(listener, fd, &peer);

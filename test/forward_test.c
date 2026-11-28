@@ -196,7 +196,8 @@ static void s_test_path_machine_edges(void)
     duct_fwd_path_init(&path, eps, 3u, 500u, 200u, 2u, 1024u, 7u,
                        fl_fwd_path_pause_rx, s_obs_event, &obs);
 
-    /* Note: unit exercises state transitions directly without touching engine session innards. */
+    /* The fake session stands only while every dose stays empty: tx_fits would
+     * dereference it once a park drains through a join. */
     duct_session_t *fake_s = (duct_session_t *)(uintptr_t)0x1000u;
     duct_response_t out;
     duct_response_reset(&out);
@@ -454,10 +455,65 @@ static void s_test_e2e_dgram_and_probe_walk(void)
     assert(poll(&pfd, 1, 2000) == 1);
     assert(recv(cli, rx, (int)sizeof rx, 0) == (int)sizeof msg);
     assert(memcmp(rx, msg, sizeof msg) == 0);
-
     duct_sock_close(cli);
+
+    /* Two records probe against the silent endpoint: the join sends the
+     * parked prefix as probe traffic, the late newcomer forwards itself as
+     * the next probe, and the walk's fresh probe on the live endpoint sends
+     * both — the first reply must drop the probed prefix, so the client
+     * sees each record's echo exactly once, never a double-send. */
+    uint16_t relay2_port = 0u;
+    fwd_obs_t obs2 = {};
+    duct_forward_ep_t eps2[2] = {
+        { .addr = ep0_addr, .kind = leg_kind_connect_dgram },
+        { .addr = ep1_addr, .kind = leg_kind_connect_dgram },
+    };
+    auto fwd2 = duct_forward_proto_create(&(duct_forward_cfg_t){
+        .endpoints = eps2,
+        .n_endpoints = 2u,
+        .inbound_kind = x_udp,
+        .dial_ms = 500u,
+        .probe_ms = 1000u,
+        .on_event = s_obs_event,
+        .event_ctx = &obs2,
+    });
+    assert(fwd2);
+    assert(s_listen_dgram(e, &relay2_port, fwd2) == rc_ok);
+
+    duct_sock_t cli2 = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(cli2 != duct_sock_bad);
+    struct sockaddr_in r2sin = { .sin_family = AF_INET, .sin_port = htons(relay2_port) };
+    inet_pton(AF_INET, "127.0.0.1", &r2sin.sin_addr);
+    assert(connect(cli2, (struct sockaddr *)&r2sin, sizeof r2sin) == 0);
+
+    char first[64], second[64];
+    memset(first, 0xA1, sizeof first);
+    memset(second, 0xB2, sizeof second);
+    assert(send(cli2, first, (int)sizeof first, 0) == (int)sizeof first);
+    th_sleep_ms(300);
+    assert(send(cli2, second, (int)sizeof second, 0) == (int)sizeof second);
+
+    struct pollfd pfd2 = { .fd = cli2, .events = POLLIN };
+    char rx2[64] = {};
+    unsigned seen = 0u;
+    unsigned mask = 0u;
+    while (mask != 3u && poll(&pfd2, 1, 4000) == 1) {
+        assert(recv(cli2, rx2, (int)sizeof rx2, 0) == (int)sizeof first);
+        ++seen;
+        if (memcmp(rx2, first, sizeof first) == 0)
+            mask |= 1u;
+        else if (memcmp(rx2, second, sizeof second) == 0)
+            mask |= 2u;
+        else
+            assert(!"unexpected echo payload");
+    }
+    assert(mask == 3u && seen == 2u);
+    assert(poll(&pfd2, 1, 250) == 0);
+    duct_sock_close(cli2);
+
     duct_sock_close(blackhole);
     duct_engine_destroy(e);
+    duct_proto_destroy(fwd2);
     duct_proto_destroy(fwd_udp);
     duct_proto_destroy(echo_udp);
     printf("  e2e_dgram_and_probe_walk OK\n");
@@ -608,8 +664,130 @@ static void s_test_e2e_park_and_watchdog_walk(void)
     printf("  e2e_park_and_watchdog_walk OK\n");
 }
 
+/* Dose stops on a full target TX and resumes from on_send_done once the
+ * sink starts reading; a mid-live inbound too_large stays telemetry. */
+static void s_test_e2e_dose_resume_and_error_noop(void)
+{
+    auto e = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1u, .workers = 1u });
+    assert(e);
+
+    /* A stalled TCP sink: the kernel accepts the connection into the backlog,
+     * an explicit tiny receive window pins the peer window, and nothing reads
+     * until the burst settles -- the forward's target ring must refuse mid
+     * park and hold the tail. */
+    duct_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd != duct_sock_bad);
+    struct sockaddr_in sin = { .sin_family = AF_INET };
+    inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr);
+    assert(bind(lfd, (struct sockaddr *)&sin, sizeof sin) == 0);
+    assert(listen(lfd, 4) == 0);
+    socklen_t slen = sizeof sin;
+    assert(getsockname(lfd, (struct sockaddr *)&sin, &slen) == 0);
+    char sink_addr[64];
+    snprintf(sink_addr, sizeof sink_addr, "127.0.0.1:%u", (unsigned)ntohs(sin.sin_port));
+
+    duct_forward_ep_t ep = { .addr = sink_addr, .kind = leg_kind_connect };
+    uint16_t relay_port = 0u;
+    fwd_obs_t obs = {};
+    auto fwd = duct_forward_proto_create(&(duct_forward_cfg_t){
+        .endpoints = &ep, .n_endpoints = 1u, .inbound_kind = x_tcp,
+        /* The burst is sized to force the stall; the park takes the whole
+         * tail with margin, or its overflow close ends the drain early —
+         * an overflow of the budget is another edge, not this one's. */
+        .park_max_frames = 128u, .park_max_bytes = 131072u,
+        .on_event = s_obs_event, .event_ctx = &obs,
+    });
+    assert(fwd);
+    assert(duct_io_listen(e, "127.0.0.1", &relay_port, fwd) == rc_ok);
+
+    auto cli = th_connect(relay_port);
+    assert(cli != duct_sock_bad);
+
+    static constexpr unsigned n_recs = 90u;
+    static constexpr unsigned rec_bytes = 1000u;
+    char rec[rec_bytes];
+    memset(rec, 0x6B, sizeof rec);
+    for (unsigned i = 0u; i < n_recs; ++i)
+        assert(th_send(cli, rec, sizeof rec) == 0);
+
+    duct_sock_t sink = th_accept(lfd, 2000);
+    assert(sink != duct_sock_bad);
+    int rwin = 8 * 1024;
+    duct_discard setsockopt(sink, SOL_SOCKET, SO_RCVBUF, (const char *)&rwin, sizeof rwin);
+    th_sleep_ms(400);
+
+    /* Part of the burst must still sit on the relay: the stalled window froze
+     * the target ring mid dose and the tail parked instead of overflowing. */
+    const uint64_t total = (uint64_t)n_recs * (rec_bytes + 4u);
+    assert(th_rx_queued(sink) < total);
+
+    uint64_t got = 0u;
+    while (got < total) {
+        int64_t n = recv(sink, rec, sizeof rec, 0);
+        assert(n > 0);
+        got += (uint64_t)n;
+        th_sleep_ms(1);
+    }
+    assert((duct_atomic_load(&obs.mask, acquire) & ev_bit_live) != 0u);
+    duct_sock_close(sink);
+    duct_sock_close(cli);
+    duct_sock_close(lfd);
+
+    /* Mid-live too_large on a dgram inbound: the engine drops the oversized
+     * datagram before the proto, the session stays live and keeps forwarding. */
+    uint16_t echo_port = 0u, dgram_relay_port = 0u;
+    auto echo_udp = duct_proto_create_udp("echo-udp3", s_dgram_echo_frame);
+    assert(echo_udp);
+    assert(s_listen_dgram(e, &echo_port, echo_udp) == rc_ok);
+    char echo_addr[64];
+    snprintf(echo_addr, sizeof echo_addr, "127.0.0.1:%u", (unsigned)echo_port);
+
+    duct_forward_ep_t dep = { .addr = echo_addr, .kind = leg_kind_connect_dgram };
+    fwd_obs_t dobs = {};
+    auto dfwd = duct_forward_proto_create(&(duct_forward_cfg_t){
+        .endpoints = &dep, .n_endpoints = 1u, .inbound_kind = x_udp,
+        .record_bound = 640u, .on_event = s_obs_event, .event_ctx = &dobs,
+    });
+    assert(dfwd);
+    assert(s_listen_dgram(e, &dgram_relay_port, dfwd) == rc_ok);
+
+    auto dcli = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(dcli != duct_sock_bad);
+    struct sockaddr_in rsin = { .sin_family = AF_INET, .sin_port = htons(dgram_relay_port) };
+    inet_pton(AF_INET, "127.0.0.1", &rsin.sin_addr);
+    assert(connect(dcli, (struct sockaddr *)&rsin, sizeof rsin) == 0);
+
+    char msg[64];
+    memset(msg, 0x77, sizeof msg);
+    assert(send(dcli, msg, sizeof msg, 0) == (int)sizeof msg);
+    struct pollfd pfd = { .fd = dcli, .events = POLLIN };
+    assert(poll(&pfd, 1, 3000) == 1);
+    char rx[64] = {};
+    assert(recv(dcli, rx, sizeof rx, 0) == (int)sizeof msg);
+    assert(memcmp(rx, msg, sizeof msg) == 0);
+    assert((duct_atomic_load(&dobs.mask, acquire) & ev_bit_live) != 0u);
+
+    char huge[2048];
+    memset(huge, 0x88, sizeof huge);
+    assert(send(dcli, huge, sizeof huge, 0) == (int)sizeof huge);
+    memset(msg, 0x99, sizeof msg);
+    assert(send(dcli, msg, sizeof msg, 0) == (int)sizeof msg);
+    assert(poll(&pfd, 1, 3000) == 1);
+    assert(recv(dcli, rx, sizeof rx, 0) == (int)sizeof msg);
+    assert(memcmp(rx, msg, sizeof msg) == 0);
+    assert((duct_atomic_load(&dobs.mask, acquire) & ev_bit_close) == 0u);
+
+    duct_sock_close(dcli);
+    duct_engine_destroy(e);
+    duct_proto_destroy(dfwd);
+    duct_proto_destroy(echo_udp);
+    duct_proto_destroy(fwd);
+    printf("  e2e_dose_resume_and_error_noop OK\n");
+}
+
 int main(void)
 {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     printf("forward_test:\n");
     s_test_create_validation_and_b();
     s_test_path_machine_edges();
@@ -617,6 +795,7 @@ int main(void)
     s_test_e2e_tcp_and_cross_xport();
     s_test_e2e_dgram_and_probe_walk();
     s_test_e2e_park_and_watchdog_walk();
+    s_test_e2e_dose_resume_and_error_noop();
     printf("forward_test ALL OK\n");
     return 0;
 }

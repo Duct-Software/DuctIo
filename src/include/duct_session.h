@@ -347,8 +347,13 @@ static_assert(offsetof(duct_session_t, conns) + sizeof(duct_handle_t) <= 2 * duc
     "the first leg must share the frame path's line");
 static_assert(offsetof(duct_session_t, stream_free_head) % duct_cacheline_size == 0u,
     "the owner's tail starts on a line of its own, apart from the join window io advances");
-static_assert(offsetof(duct_session_t, dgram_tx_inflight) >= 4u * duct_cacheline_size,
-    "dgram_tx_inflight sits away from the hot frame-path and first-legs lines");
+static_assert(offsetof(duct_session_t, dgram_tx_inflight)
+                  >= offsetof(duct_session_t, conns)
+                     + duct_session_max_legs * sizeof(duct_handle_t),
+    "dgram_tx_inflight sits past the legs, off the hot frame-path line");
+static_assert(offsetof(duct_session_t, dgram_tx_inflight) / duct_cacheline_size
+                  < offsetof(duct_session_t, stream_free_head) / duct_cacheline_size,
+    "dgram_tx_inflight sits before the owner's tail line");
 
 /** @brief One grace tick of the owner's idle pass over a dead session.
  *  A tick left on the count spends it; a session past its last tick returns

@@ -143,7 +143,16 @@ void duct_proto_release(const duct_proto_t *p)
     if (holds_before > 1u)
         return;
 
-    uint64_t cur = duct_atomic_load(&m->life, acquire);
+    /* cur starts as what this release itself left: reading life back would
+     * touch rt past the decrement that zeroed the holds, racing a destroy
+     * that watched the zero land — and no later write of the releaser
+     * exists for that destroy to synchronize with instead. A state change
+     * the derivation could miss needs a transition cas, and every
+     * transition path (drain, disable_begin) holds a hold of its own across
+     * its cas, so at zero holds the state this saw is the state that is.
+     * A concurrent re-hold still loses nothing — the walk's cas refreshes
+     * cur on failure. */
+    uint64_t cur = prev - 1u;
     for (;;) {
         if ((cur & proto_hold_mask) != 0u)
             return;

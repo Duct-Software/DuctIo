@@ -530,6 +530,16 @@ static bool sc_shutdown_during_resolve(void)
         ok = s_connect_retry(io, "slow-nonexistent-host.invalid:9", proto, &marker, 3000u) == rc_ok;
         duct_engine_destroy(io);
         pthread_join(th, nullptr);
+        /* A late lookup's result drops at the engine's closed gate with no
+         * engine state touched, but its report and the seed's proto hold
+         * land only once the lookup itself returns — the report first, the
+         * hold behind it on the same thread, and the hold is the release's
+         * last touch of rt: the proto outlives the engine until both, and
+         * the destroy follows the zero this wait watched land. */
+        ok = ok && th_wait_at_least(&g_cli_err_count, 1, 15000u);
+        for (unsigned i = 0u; i < 15000u && duct_atomic_load(&proto->rt->life, acquire) != 0u; ++i)
+            th_sleep_ms(1u);
+        ok = ok && duct_atomic_load(&proto->rt->life, acquire) == 0u;
     } else {
         duct_engine_destroy(io);
     }

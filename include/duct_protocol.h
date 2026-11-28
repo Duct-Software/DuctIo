@@ -906,7 +906,7 @@ duct_nonnull(1) duct_result_t duct_conn_addrs(duct_session_t *s, duct_conn_id_t 
  *  @retval rc_invalid_arg    Bad arguments or unparsable @p addr literal.
  *  @retval rc_invalid_order  No live leg there, wrong thread, or leg closing.
  *  @retval rc_again          Another hop is already in flight on this leg.
- *  @retval rc_not_supported  Leg is not @c x_udp_peer, or IOCP backend.
+ *  @retval rc_not_supported  Leg is not @c x_udp_peer.
  *  @retval rc_fatal / rc_no_memory  Socket open/connect or message allocation failed.
  */
 duct_nonnull(1) duct_result_t duct_conn_hop_dgram(duct_session_t *s,

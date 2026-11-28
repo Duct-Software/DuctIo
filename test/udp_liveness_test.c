@@ -170,52 +170,24 @@ cli_on_conn_join([[maybe_unused]] duct_session_t *s, duct_conn_id_t conn_id,
     return rc_ok;
 }
 
-/** @brief Spin until *@p p >= @p target or @p timeout_ms expires.
- *  Every counter here keeps climbing, so th_wait_int's equality can be stepped
- *  over by a slow poll. */
-static bool s_wait_at_least(atomic_int *p, int target, unsigned timeout_ms)
-{
-    for (unsigned waited = 0u; waited < timeout_ms; waited += 10u) {
-        if (duct_atomic_load(p, acquire) >= target)
-            return true;
-        struct timespec ts = { .tv_nsec = 10L * 1000L * 1000L };
-        nanosleep(&ts, nullptr);
-    }
-    return false;
-}
-
-static duct_result_t
-s_connect_retry(duct_engine_t *io, duct_proto_t *proto, unsigned timeout_ms)
-{
-    duct_result_t rc = rc_invalid_order;
-    for (unsigned waited = 0u; waited < timeout_ms; waited += 5u) {
-        rc = duct_io_connect(io, g_addr, proto, nullptr, x_udp_peer);
-        if (rc != rc_invalid_order)
-            return rc;
-        struct timespec ts = { .tv_nsec = 5L * 1000L * 1000L };
-        nanosleep(&ts, nullptr);
-    }
-    return rc;
-}
-
 static const char *test_udp_liveness(void)
 {
-    if (!s_wait_at_least(&g_cli_replies, (int)(2u * miss_cap), wait_ms))
+    if (!th_wait_at_least(&g_cli_replies, (int)(2u * miss_cap), wait_ms))
         return "probe/echo never round-tripped over UDP";
     if (duct_atomic_load(&g_lost_count, acquire) != 0)
         return "an answering peer was torn down anyway";
 
     duct_atomic_store(&g_srv_mute, 1, release);
-    if (!s_wait_at_least(&g_lost_count, 1, wait_ms))
+    if (!th_wait_at_least(&g_lost_count, 1, wait_ms))
         return "a silent peer never produced on_conn_lost";
     if (duct_atomic_load(&g_lost_reason, acquire) != (int)close_timeout)
         return "on_conn_lost carried a reason other than close_timeout";
 
     int before = duct_atomic_load(&g_cli_replies, acquire);
     duct_atomic_store(&g_srv_mute, 0, release);
-    if (!s_wait_at_least(&g_join0_count, 1, wait_ms))
+    if (!th_wait_at_least(&g_join0_count, 1, wait_ms))
         return "the redialled UDP leg never joined at conn 0";
-    if (!s_wait_at_least(&g_cli_replies, before + 1, wait_ms))
+    if (!th_wait_at_least(&g_cli_replies, before + 1, wait_ms))
         return "the redialled leg carried no traffic";
     return nullptr;
 }
@@ -265,7 +237,7 @@ int main(void)
         return 1;
     }
 
-    const char *err = s_connect_retry(io, cli, 3000u) == rc_ok
+    const char *err = th_connect_retry(io, g_addr, cli, x_udp_peer) == rc_ok
                     ? test_udp_liveness()
                     : "x_udp_peer dial failed";
 

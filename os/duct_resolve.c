@@ -14,7 +14,9 @@
 
 #ifndef _WIN32
 
+#include "duct_proto.h"
 #include "duct_relay.h"
+#include "duct_session.h"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -124,6 +126,12 @@ static void *s_dns_resolve_thread(void *arg)
         else
             duct_io_post_connect_failed(job->io_id, &job->seed, rc_dns_fail);
         s_post_leave();
+    } else if (job->seed.kind == intent_session) {
+        /* The gate closed under the lookup: the seed's proto hold never
+         * reaches a message, so it dies here, the way an abandoned dial's
+         * would — the proto and its callbacks outlive the engine. */
+        duct_session_dial_lost(duct_proto_cfg_of(job->seed.proto), job->seed.user_ctx, rc_closed);
+        duct_proto_release(job->seed.proto);
     }
     return nullptr;
 }

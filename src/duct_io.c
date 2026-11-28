@@ -4447,8 +4447,28 @@ static duct_exec_rc_t s_msg_exec_dgram_hop(void *self)
         return duct_msg_done(m);
     }
     auto rx = duct_conn_rx_olb(conn);
-    auto tx = duct_conn_tx_olb(conn);
     duct_sock_t old_fd = conn->fd;
+#if DUCT_EVENTS_MODEL_IOCP
+    /* One outstanding read owns the op context its successor reuses, so the
+     * swap cannot post: register the new socket without driving (watch
+     * posts no read for an x_udp_peer conn), cancel the old socket's ops,
+     * and let each cancelled completion chain its successor on the already
+     * swapped fd. A stopped read chain (pause, rx-full latch) needs no
+     * completion: its resume post reads the fd fresh once it restarts. */
+    if (!duct_events_watch(t->trunk.events, new_fd, io_tag_conn,
+                           (void *)(uintptr_t)s_conn_tag_word(conn), x_udp_peer)) {
+        duct_conn_state_clear(conn, fl_conn_hopping);
+        duct_rtstat_obj_inc(s_io_this, rtstats.dgram_hop_swap_fail, 1);
+        return duct_msg_done(m);
+    }
+    duct_events_cancel_io_of(t->trunk.events)(old_fd);
+    conn->fd = new_fd;
+    if (rx)
+        rx->peer = m->peer;
+    s_sock_wheel_give(t, old_fd, s_conn_tag_word(conn));
+    duct_conn_state_clear(conn, fl_conn_hopping | fl_conn_gso_off);
+#else
+    auto tx = duct_conn_tx_olb(conn);
     duct_events_unwatch(t->trunk.events, old_fd, rx ? rx->h.ext_ptr : nullptr);
     if (tx)
         duct_olb_tx_write_armed_set(tx, false);
@@ -4474,6 +4494,7 @@ static duct_exec_rc_t s_msg_exec_dgram_hop(void *self)
     duct_conn_state_clear(conn, fl_conn_hopping | fl_conn_gso_off);
     s_tx_start(conn);
     s_rx_start(conn);
+#endif
     /* Park the next hop's spare against this swap's family and egress_if; a
      * failed open parks nothing and the next swap opens fresh. */
     conn->hop_arm_fd = s_hop_fd_spare(m->peer.family, m->egress_if);

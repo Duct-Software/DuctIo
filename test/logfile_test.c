@@ -81,6 +81,14 @@ static void s_env(const char *name, const char *value)
 #endif
 }
 
+/* Both _putenv and setenv free the block a getenv pointer reads: a restore
+ * value survives only as a copy taken before the first s_env call. */
+static void s_env_keep(char *out, size_t cap, const char *name)
+{
+    const char *v = getenv(name);
+    snprintf(out, cap, "%s", v ? v : "");
+}
+
 static bool s_dir_exists(const char *path)
 {
     struct stat st;
@@ -472,7 +480,8 @@ static const char *sc_resolver_xdg(void)
     expect(s_getcwd(base, sizeof base), "the working directory does not read");
     expect(snprintf(want, sizeof want, "%s/ductio_logfile_test_xdg", base) > 0, "the base path does not build");
     expect(s_mkdir(want) == 0, "the resolver base does not create");
-    const char *saved = getenv("XDG_STATE_HOME");
+    char saved[512];
+    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
     s_env("XDG_STATE_HOME", want);
     bool got = duct_logfile_default_dir(dir, sizeof dir, product);
     s_env("XDG_STATE_HOME", saved);
@@ -500,8 +509,10 @@ static const char *sc_resolver_home(void)
     expect(snprintf(made_path, sizeof made_path, "%s/.local/state/%s", base, product) > 0,
            "the product path does not build");
     expect(s_mkdir(local) == 0 && s_mkdir(state) == 0, "the HOME state parent does not create");
-    const char *saved = getenv("XDG_STATE_HOME"),
-               *saved_home = getenv("HOME");
+    char saved[512],
+         saved_home[512];
+    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
+    s_env_keep(saved_home, sizeof saved_home, "HOME");
     s_env("XDG_STATE_HOME", nullptr);
     s_env("HOME", base);
     bool got = duct_logfile_default_dir(dir, sizeof dir, product);
@@ -523,8 +534,10 @@ static const char *sc_resolver_syslog(void)
         g_skipped_root = true;
         return nullptr;
     }
-    const char *saved = getenv("XDG_STATE_HOME"),
-               *saved_home = getenv("HOME");
+    char saved[512],
+         saved_home[512];
+    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
+    s_env_keep(saved_home, sizeof saved_home, "HOME");
     s_env("XDG_STATE_HOME", nullptr);
     s_env("HOME", nullptr);
     char dir[512];
@@ -553,8 +566,10 @@ static const char *sc_resolver_rel(void)
     expect(snprintf(made_path, sizeof made_path, "%s/.local/state/%s", base, product) > 0,
            "the product path does not build");
     expect(s_mkdir(local) == 0 && s_mkdir(state) == 0, "the HOME state parent does not create");
-    const char *saved = getenv("XDG_STATE_HOME"),
-               *saved_home = getenv("HOME");
+    char saved[512],
+         saved_home[512];
+    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
+    s_env_keep(saved_home, sizeof saved_home, "HOME");
     s_env("XDG_STATE_HOME", "relative/state");
     s_env("HOME", base);
     bool got = duct_logfile_default_dir(dir, sizeof dir, product);
@@ -579,7 +594,8 @@ static const char *sc_resolver_mkdir(void)
     expect(mkdtemp(ro), "the read-only base does not create");
     expect(chmod(ro, 0555) == 0, "the base does not turn read-only");
     expect(snprintf(made_path, sizeof made_path, "%s/%s", ro, product) > 0, "the product path does not build");
-    const char *saved = getenv("XDG_STATE_HOME");
+    char saved[512];
+    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
     s_env("XDG_STATE_HOME", ro);
     bool got = duct_logfile_default_dir(dir, sizeof dir, product);
     s_env("XDG_STATE_HOME", saved);
@@ -611,7 +627,8 @@ static const char *sc_resolver_lad(void)
            "the product path does not build");
     expect(snprintf(base, sizeof base, "%s\\ductio_logfile_test_lad", cwd) > 0, "the base path does not build");
     expect(s_mkdir(base) == 0, "the resolver base does not create");
-    const char *saved = getenv("LOCALAPPDATA");
+    char saved[512];
+    s_env_keep(saved, sizeof saved, "LOCALAPPDATA");
     s_env("LOCALAPPDATA", base);
     bool got = duct_logfile_default_dir(dir, sizeof dir, product);
     s_env("LOCALAPPDATA", saved);
@@ -635,7 +652,8 @@ static const char *sc_resolver_pd(void)
            "the product path does not build");
     expect(snprintf(base, sizeof base, "%s\\ductio_logfile_test_pd", cwd) > 0, "the base path does not build");
     expect(s_mkdir(base) == 0, "the resolver base does not create");
-    const char *saved = getenv("ProgramData");
+    char saved[512];
+    s_env_keep(saved, sizeof saved, "ProgramData");
     s_env("LOCALAPPDATA", "");
     s_env("ProgramData", base);
     bool got = duct_logfile_default_dir(dir, sizeof dir, product);
@@ -651,8 +669,10 @@ static const char *sc_resolver_pd(void)
 
 static const char *sc_resolver_none(void)
 {
-    const char *saved = getenv("LOCALAPPDATA"),
-               *saved_pd = getenv("ProgramData");
+    char saved[512],
+         saved_pd[512];
+    s_env_keep(saved, sizeof saved, "LOCALAPPDATA");
+    s_env_keep(saved_pd, sizeof saved_pd, "ProgramData");
     s_env("LOCALAPPDATA", "");
     s_env("ProgramData", "");
     char dir[512];
@@ -676,10 +696,12 @@ static const char *sc_resolver_e2e(void)
     expect(snprintf(env_base, sizeof env_base, "%s/ductio_logfile_test_e2e", base) > 0, "the base path does not build");
     expect(s_mkdir(env_base) == 0, "the resolver base does not create");
 #ifdef _WIN32
-    const char *saved = getenv("LOCALAPPDATA");
+    char saved[512];
+    s_env_keep(saved, sizeof saved, "LOCALAPPDATA");
     s_env("LOCALAPPDATA", env_base);
 #else
-    const char *saved = getenv("XDG_STATE_HOME");
+    char saved[512];
+    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
     s_env("XDG_STATE_HOME", env_base);
 #endif
     bool got = duct_logfile_default_dir(dir, sizeof dir, product);

@@ -8113,9 +8113,10 @@ void duct_worker_thread_entry(unsigned worker_id)
     duct_stats_bind(w->n_io + worker_id);
     /* Stackful coro pools use mmap guard pages; TSAN cannot instrument mmap
      * regions ("unexpected memory mapping"). Under TSAN, disable the stackful
-     * pool — stackless coros (calloc-backed) remain available. */
+     * pool — stackless coros (calloc-backed) remain available. GCC spells
+     * the build __SANITIZE_THREAD__; a clang build answers __has_feature. */
     unsigned stack_slots = duct_coro_stack_slots;
-#ifdef __SANITIZE_THREAD__
+#if defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer))
     stack_slots = 0u;
 #endif
     if (stack_slots != 0u || duct_coro_sl_slots != 0u)
@@ -8770,11 +8771,6 @@ duct_result_t duct_conn_hop_dgram(duct_session_t *s, duct_conn_id_t conn_id,
     duct_do_if(conn_id >= duct_session_max_legs, return rc_invalid_arg);
     auto w = s_this_worker;
     duct_do_if(!w || s->worker_id != w->worker_id, return rc_invalid_order);
-#if DUCT_EVENTS_MODEL_IOCP
-    (void)addr;
-    (void)egress_if;
-    return rc_not_supported;
-#else
     auto h = duct_session_conn_at(s, conn_id);
     auto conn = duct_conn_by_handle(h);
     duct_do_if(!conn || duct_conn_phase(conn) >= conn_quiesced, return rc_invalid_order);
@@ -8792,13 +8788,14 @@ duct_result_t duct_conn_hop_dgram(duct_session_t *s, duct_conn_id_t conn_id,
         if (!peer.family && duct_io_addrs(conn, nullptr, &peer) != rc_ok)
             return rc_invalid_order;
     }
+#if !DUCT_EVENTS_MODEL_IOCP
     if (w->tx_train.frames && w->tx_train.conn.word == h.word) {
         s_tx_train_flush(w);
         duct_do_if(!s->proto || duct_conn_phase(conn) >= conn_quiesced,
                    return rc_invalid_order);
     }
-    return duct_io_dgram_hop_start(conn, h, &peer, egress_if);
 #endif
+    return duct_io_dgram_hop_start(conn, h, &peer, egress_if);
 }
 
 bool duct_conn_hopping(const duct_session_t *s, duct_conn_id_t conn_id)
