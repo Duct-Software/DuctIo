@@ -185,6 +185,9 @@ typedef struct duct_response {
      * author's. */
     struct {
         duct_stream_op_t    stream_op;          /**< Stream op: none, fin, or reset control frame. */
+        duct_rx_op_t        rx;                 /**< rx_op_none / pause / resume. */
+        duct_close_target_t close_target;       /**< none / session / conn. */
+        duct_close_reason_t close_reason;
         duct_stream_id_t    stream_op_stream_id; /**< target stream for stream_op. */
         duct_conn_id_t      stream_op_conn_id;   /**< Multi-conn: leg for stream_op's FIN/RST frame.
                                                    *   duct_conn_id_same (the default, see
@@ -201,47 +204,49 @@ typedef struct duct_response {
                                          *   room included. Its pointers name
                                          *   storage that outlives the callback, a
                                          *   callback-local not qualifying. */
-            duct_leg_kind_t  kind;         /**< none / accept (no-op) / inter / connect. */
-            duct_conn_id_t   conn_id;      /**< target slot for leg_kind_inter / leg_kind_connect. */
-            const char      *connect_addr; /**< "host:port" / "[ipv6]:port" a
-                                             *   connect kind dials. */
-            duct_view_u8    tx_prefix;    /**< Cleartext bytes the leg leads
-                                             *   with on a sealed wire. A
-                                             *   datagram leg leads every PDU
-                                             *   with them at its wire's
-                                             *   tx_prefix_len, until
-                                             *   @c duct_conn_set_tx_prefix
-                                             *   replaces them; a stream leg
-                                             *   writes them once, ahead of its
-                                             *   first PDU. Both precede message
-                                             *   1, which the engine's start()
-                                             *   emits before any callback.
-                                             *   Copied during apply, more than
-                                             *   @c duct_seal_prefix_max bytes
-                                             *   starting no dial, and carried
-                                             *   with this dial alone to the
-                                             *   codec of the conn it opens; a
-                                             *   leg whose codec cannot take
-                                             *   them is refused at its join.
-                                             *   Empty for none. */
-            const char      *tcp_congestion; /**< Congestion control a
-                                               *   leg_kind_connect dial's
-                                               *   socket asks for by name,
-                                               *   under the rules of the
-                                               *   protocol's @c tcp_congestion,
-                                               *   which @c nullptr or empty
-                                               *   takes. Copied during apply, a
-                                               *   name of
-                                               *   @c duct_tcp_cc_name_max bytes
-                                               *   or more starting no dial. */
-            uint32_t         egress_if; /**< Index of the interface a
-                                          *   connect kind's socket is bound
-                                          *   to before it connects. 0 binds
-                                          *   none and leaves the choice to
-                                          *   routing; an index no interface
-                                          *   holds fails the dial through
-                                          *   @c on_error with @c rc_fatal.
-                                          *   Read during apply. */
+            duct_leg_kind_t    kind;         /**< none / accept (no-op) / inter / connect. */
+            duct_conn_id_t     conn_id;      /**< target slot for leg_kind_inter / leg_kind_connect. */
+            const char        *connect_addr; /**< "host:port" / "[ipv6]:port" a
+                                               *   connect kind dials. */
+            duct_view_u8       tx_prefix;    /**< Cleartext bytes the leg leads
+                                               *   with on a sealed wire. A
+                                               *   datagram leg leads every PDU
+                                               *   with them at its wire's
+                                               *   tx_prefix_len, until
+                                               *   @c duct_conn_set_tx_prefix
+                                               *   replaces them; a stream leg
+                                               *   writes them once, ahead of its
+                                               *   first PDU. Both precede message
+                                               *   1, which the engine's start()
+                                               *   emits before any callback.
+                                               *   Copied during apply, more than
+                                               *   @c duct_seal_prefix_max bytes
+                                               *   starting no dial, and carried
+                                               *   with this dial alone to the
+                                               *   codec of the conn it opens; a
+                                               *   leg whose codec cannot take
+                                               *   them is refused at its join.
+                                               *   Empty for none. */
+            const char        *tcp_congestion; /**< Congestion control a
+                                                 *   leg_kind_connect dial's
+                                                 *   socket asks for by name,
+                                                 *   under the rules of the
+                                                 *   protocol's @c tcp_congestion,
+                                                 *   which @c nullptr or empty
+                                                 *   takes. Copied during apply, a
+                                                 *   name of
+                                                 *   @c duct_tcp_cc_name_max bytes
+                                                 *   or more starting no dial. */
+            uint32_t           egress_if;    /**< Index of the interface a
+                                               *   connect kind's socket is bound
+                                               *   to before it connects. 0 binds
+                                               *   none and leaves the choice to
+                                               *   routing; an index no interface
+                                               *   holds fails the dial through
+                                               *   @c on_error with @c rc_fatal.
+                                               *   Read during apply. */
+            const duct_wire_t *leg_wire; /* Borrowed for engine life; nullptr
+                                          * inherits session proto wire. */
         } open_leg;
         struct {                       /**< Timer start and cancel.
                                          *   A nonzero @c delay_ms starts a timer. A
@@ -267,15 +272,12 @@ typedef struct duct_response {
                                               *   repeating timer when it is cancelled or
                                               *   replaced. */
         } timer;
-        duct_rx_op_t        rx;             /**< rx_op_none / pause / resume. */
-        duct_close_target_t close_target;   /**< none / session / conn. */
         duct_conn_id_t      close_conn_id;  /**< Leg to close under
                                               *   @c close_target_conn. A
                                               *   concrete slot: the field
                                               *   passes through as given, so
                                               *   @c duct_conn_id_same closes
                                               *   nothing. */
-        duct_close_reason_t close_reason;
     } control;
 } duct_response_t;
 

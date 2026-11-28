@@ -131,6 +131,14 @@ static_assert(duct_session_max_legs >= 1u,
 static_assert((duct_session_max_streams & (duct_session_max_streams - 1u)) == 0u,
     "duct_session_max_streams must be a power of two");
 
+/* Per-session in-flight gate state for async shared-dgram outbox listeners. */
+typedef enum : uint8_t {
+    dgram_tx_idle = 0u,
+    dgram_tx_busy = 1u,
+    dgram_tx_wait = 2u,
+    dgram_tx_gate_count,
+} duct_dgram_tx_gate_t;
+
 /** @brief @c idle_at of a session with no idle timer pending.
  *  Zero; stamps are monotonic-clock readings, which are never zero. */
 static constexpr uint64_t session_idle_unarmed = 0u;
@@ -320,6 +328,10 @@ typedef struct duct_session {
      */
     uint32_t             switch_pending;
 
+    /* Shared between owner worker (stage) and IO thread (settle); sits in the
+     * inter-thread line alongside join/switch_pending, away from the hot frame-path line. */
+    uint8_t _Atomic      dgram_tx_inflight;
+
     alignas(duct_cacheline_size) duct_hash_handle_t *stream_free_head; /**< Free-list
                                               *  head of the carved stream
                                               *  table via @c hh.next; NULL
@@ -335,6 +347,8 @@ static_assert(offsetof(duct_session_t, conns) + sizeof(duct_handle_t) <= 2 * duc
     "the first leg must share the frame path's line");
 static_assert(offsetof(duct_session_t, stream_free_head) % duct_cacheline_size == 0u,
     "the owner's tail starts on a line of its own, apart from the join window io advances");
+static_assert(offsetof(duct_session_t, dgram_tx_inflight) >= 4u * duct_cacheline_size,
+    "dgram_tx_inflight sits away from the hot frame-path and first-legs lines");
 
 /** @brief One grace tick of the owner's idle pass over a dead session.
  *  A tick left on the count spends it; a session past its last tick returns
@@ -690,7 +704,8 @@ duct_nonnull(1) duct_result_t duct_conn_attach_connect(duct_session_t *s,
                                                        duct_xport_t xport,
                                                        duct_view_u8 tx_prefix,
                                                        const char *tcp_congestion,
-                                                       uint32_t egress_if);
+                                                       uint32_t egress_if,
+                                                       const duct_wire_t *leg_wire);
 
 /** @brief Local FIN close for a stream, no data.
  *

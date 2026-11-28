@@ -197,18 +197,10 @@ static constexpr unsigned dgram_tx_desc_half = 16u;
 typedef struct duct_dgram_tx_entry {
     duct_peer_t peer;    /**< Destination address. */
     duct_peer_t local;   /**< Source address (@c PKTINFO) when @c family != 0. */
-    uint64_t    handle;  /**< Origin conn handle word for drain-completion frontier. */
-    union {
-        struct {
-            uint32_t len;        /**< Staged form: payload length, bytes. */
-            uint32_t slot;       /**< Staged form: reference of the TX slot holding the
-                                  *  payload. */
-            uint32_t done_delta; /**< Staged form: settled fl_send_done count. */
-        } staged;
-        alignas(8) uint8_t desc[2u * dgram_tx_desc_half]; /**< Descriptor form:
-            * flat @c { hdr[16], duct_span_t } in that order, the span's
-            * @c hdr_len naming the header bytes the entry carries. */
-    };
+    uint64_t    handle;  /**< Origin conn handle word for drain-completion settle/frontier. */
+    alignas(8) uint8_t desc[2u * dgram_tx_desc_half]; /**< Descriptor form:
+        * flat @c { hdr[16], duct_span_t } in that order, the span's
+        * @c hdr_len naming the header bytes the entry carries. */
 } duct_dgram_tx_entry_t;
 
 /** @brief Outbox tag for a datagram TX entry.

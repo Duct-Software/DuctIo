@@ -772,22 +772,8 @@ duct_io_dgram_shared_rx_slots(duct_listener_t *listener);
 duct_nonnull(1) bool
 duct_io_dgram_shared_needs_lane_tx(duct_listener_t *listener);
 
-/** @brief Resolve @p listener's TX slot pools, the pair a worker stages its sends into.
- *  Index 0 is the small class and index 1 the large one, @c duct_x_slot_take choosing by size. Keeps
- *  the listener's layout private to the io module.
- *  @return The pair, @c nullptr for a listener without TX slot pools.
- */
-duct_nonnull(1) duct_x_slot_pool_t *
-duct_io_dgram_shared_tx_slots(duct_listener_t *listener);
-
-/** @brief Test whether @p listener's socket is registered for RIO sends.
- *  True once its io backend armed the RIO send state: the socket then serves RIO
- *  calls alone, a worker's direct grouped send on it would report the bytes taken
- *  and lose them, and every entry stages into the lane for the io thread's
- *  registered-slot send instead.
- */
-duct_nonnull(1) bool
-duct_io_dgram_shared_rio_tx(duct_listener_t *listener);
+/* Settle a completed/dropped shared-dgram outbox entry: clear session stage gate and bump done frontier. */
+void duct_io_dgram_tx_settle(uint64_t h_word, uint32_t done_d);
 
 /** @} */
 
@@ -813,6 +799,7 @@ typedef struct {
     duct_conn_intent_kind_t kind;
     const duct_proto_t     *proto;    /**< Wire bound on success; error-routing
                                         *  proto for a session dial. */
+    const duct_wire_t      *leg_wire; /* Optional per-leg wire override; nullptr inherits proto wire. */
     duct_xport_t             xport;   /**< Dial target kind: x_tcp, x_udp_peer
                                         *  or x_local. */
     uint32_t                 egress_if; /**< Index of the interface the dial's

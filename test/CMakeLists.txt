@@ -1676,3 +1676,10 @@ target_compile_definitions(ductio_layer_dag_test PRIVATE
     DUCT_LAYER_ROOT="${PROJECT_SOURCE_DIR}")
 target_compile_features(ductio_layer_dag_test PRIVATE c_std_23)
 add_test(NAME layer_dag COMMAND ductio_layer_dag_test)
+
+add_executable(ductio_forward_test forward_test.c)
+target_link_libraries(ductio_forward_test PRIVATE DuctIo::ductio)
+target_compile_features(ductio_forward_test PRIVATE c_std_23)
+target_compile_options(ductio_forward_test PRIVATE -UNDEBUG)
+add_test(NAME forward COMMAND ductio_forward_test)
+set_tests_properties(forward PROPERTIES TIMEOUT 60)

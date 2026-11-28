@@ -234,46 +234,6 @@ static duct_x_slot_pool_t *s_rx_pool_new(const duct_listener_t *l)
     return duct_move(pool);
 }
 
-/* The counts follow the outbox the slots stand behind. The small class holds the lanes' capacity in
- * path-MTU datagrams, never fewer than one chunk, and grows a send depth of slots at a time; the large
- * class holds each lane's capacity in full UDP payloads, at least one, and grows a slot per lane. The
- * lane capacity is read back from the made outbox, so the build's override and the queue's clamp are
- * both in it. */
-bool duct_listener_tx_slots_new(duct_listener_t *l, uint32_t lead, uint32_t chunk)
-{
-    auto outbox = (duct_vmq_mpsc_t *)l->dgram_tx_outbox;
-    uint32_t lanes = outbox->n_lanes;
-    size_t lane_bytes = duct_mpsc_cap(outbox, 0u);
-    uint32_t slot_bytes[2] = {
-        (uint32_t)duct_align_up(duct_x_slot_span_bytes(lead, 0u, duct_pmtu_path_default),
-                                duct_cacheline_size),
-        (uint32_t)duct_align_up(duct_x_slot_span_bytes(lead, 0u, duct_udp4_payload_max),
-                                duct_cacheline_size),
-    };
-    uint32_t count[2] = {
-        (uint32_t)duct_max((size_t)lanes * lane_bytes / slot_bytes[0], (size_t)chunk),
-        lanes * (uint32_t)duct_max(lane_bytes / slot_bytes[1], (size_t)1u),
-    };
-    uint32_t grain[2] = { chunk, lanes };
-    auto pools = duct_new(duct_x_slot_pool_t, 2);
-    duct_do_if(!pools, return false);
-    for (unsigned c = 0u; c < 2u; ++c) {
-        bool ok = duct_x_slot_pool_init(&duct_at(pools)[c], count[c], slot_bytes[c], lead, 0u,
-                                        grain[c], duct_events_x_slot_hooks());
-        duct_x_slot_pool_engage(&duct_at(pools)[c]);
-        duct_do_if(!ok, duct_listener_tx_slots_free(duct_at(pools)); return false);
-    }
-    l->tx_slots = duct_at(pools);
-    return true;
-}
-
-void duct_listener_tx_slots_free(duct_x_slot_pool_t *pools)
-{
-    for (unsigned c = 0u; c < 2u; ++c)
-        duct_x_slot_pool_free(&pools[c]);
-    duct_del(pools);
-}
-
 /** @brief Build node @p node of one bind and register it on its io thread.
  *  @p node picks both the io thread, node % @c n_io, and the worker,
  *  node % @c n_workers. @p fd, and @p local when set, belong to the node on
@@ -551,7 +511,8 @@ s_listener_register(duct_listener_route_t *route, const duct_listener_cfg_t *cfg
     for (unsigned node = 1u; node < fanout; ++node) {
         uint16_t bound_port = port;
         duct_sock_t extra_fd = xport_type == x_udp
-            ? duct_dgram_socket_open(cfg->addr, &bound_port, shared)
+            ? duct_dgram_listener_socket_open(cfg->addr, &bound_port, shared,
+                                              cfg->protos, cfg->n_protos)
             : duct_listener_open(cfg->addr, &bound_port);
         duct_do_if(extra_fd == duct_sock_bad,
             rc = rc_fatal;
@@ -604,7 +565,8 @@ duct_result_t duct_listener_route_bind(duct_listener_route_t *route, const duct_
     if (cfg->kind == listener_dgram) {
         bool shared = duct_listener_protos_has_shared(cfg->protos, cfg->n_protos);
 
-        duct_sock_t fd = duct_dgram_socket_open(cfg->addr, port, shared);
+        duct_sock_t fd = duct_dgram_listener_socket_open(cfg->addr, port, shared,
+                                                         cfg->protos, cfg->n_protos);
         if (fd == duct_sock_bad)
             return rc_fatal;
         return s_listener_register(route, cfg, fd, x_udp, *port, shared, out, nullptr);

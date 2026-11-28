@@ -56,7 +56,6 @@
     #include <winsock2.h>
     #include <ws2tcpip.h>
     #include <afunix.h>
-    #include "duct_rio.h"
 #else
     #include <netinet/in.h>
     #include <sys/socket.h>
@@ -558,7 +557,7 @@ static void s_frame_refused(duct_conn_t *conn)
  */
 static bool s_connect_ok(duct_conn_t *conn, duct_conn_intent_t seed)
 {
-    if (duct_conn_bind_wire(conn, seed.proto, nullptr) != rc_ok) {
+    if (duct_conn_bind_wire(conn, seed.proto, seed.leg_wire) != rc_ok) {
         duct_io_conn_close(conn, close_internal_error);
         return false;
     }
@@ -1906,12 +1905,8 @@ static void s_preparse_retry_reply(const duct_listener_t *listener,
         || !cfg->preparse_reply(cfg->preparse_ctx, peer, &reply)
         || !reply.size)
         return;
-#ifdef _WIN32
-    if (listener->dgram_tx_rio) {
-        duct_discard duct_rio_tx_send(listener, peer, reply);
+    if (duct_events_dgram_reply(listener, peer, reply))
         return;
-    }
-#endif
     struct sockaddr_storage ss;
     socklen_t slen = (socklen_t)duct_io_sockaddr_from_peer(peer, &ss);
     duct_discard duct_xsend_dgram_from(listener->listen_fd, (struct sockaddr *)&ss,
@@ -4709,17 +4704,22 @@ static void s_dgram_tx_desc_parts(const duct_dgram_tx_entry_t *e,
  *  @return false only on EAGAIN or EWOULDBLOCK; the drain loop stops
  *  there and leaves this entry, and the rest of the lane, queued.
  */
+static void s_dgram_tx_span_settle(duct_span_t *span, uint64_t handle)
+{
+    uint32_t dd = duct_span_done_delta(span);
+    duct_span_payload_drop(span);
+    duct_io_dgram_tx_settle(handle, dd);
+}
+
 static bool s_dgram_tx_send(duct_vmq_hdr_t *hdr, void *arg)
 {
     auto listener = (duct_listener_t *)arg;
     duct_do_if(listener->listen_fd != duct_sock_bad, return false);
-    if (!listener->tx_slots) {
-        auto entry = (duct_dgram_tx_entry_t *)&hdr->payload[0];
-        duct_view_u8 h;
-        duct_span_t span;
-        s_dgram_tx_desc_parts(entry, &h, &span);
-        duct_span_payload_drop(&span);
-    }
+    auto entry = (duct_dgram_tx_entry_t *)&hdr->payload[0];
+    duct_view_u8 h;
+    duct_span_t span;
+    s_dgram_tx_desc_parts(entry, &h, &span);
+    s_dgram_tx_span_settle(&span, entry->handle);
     return true;
 }
 
@@ -4756,17 +4756,7 @@ duct_x_slot_pool_t *duct_io_dgram_shared_rx_slots(duct_listener_t *listener)
 
 bool duct_io_dgram_shared_needs_lane_tx(duct_listener_t *listener)
 {
-    return listener->tx_slots != nullptr;
-}
-
-bool duct_io_dgram_shared_rio_tx(duct_listener_t *listener)
-{
-    return listener->dgram_tx_rio != nullptr;
-}
-
-duct_x_slot_pool_t *duct_io_dgram_shared_tx_slots(duct_listener_t *listener)
-{
-    return listener->tx_slots;
+    return duct_has(listener->flags, fl_listener_async_outbox);
 }
 
 duct_result_t duct_io_udp_peer_send_staged(duct_conn_t *conn, size_t *out_sent,
@@ -4910,21 +4900,23 @@ static bool s_dgram_tx_lane_drain_single(duct_vmq_lane_t *ln, duct_listener_t *l
  *  the kernel, the reference has nothing left to hold.
  *  @return true once the snapshot drained whole.
  */
-/** @brief Advance @p handle's drain-completion frontier by @p done_d and arm its worker. */
-static void s_dgram_done_bump(uint64_t h_word, uint32_t done_d)
+void duct_io_dgram_tx_settle(uint64_t h_word, uint32_t done_d)
 {
-    if (!done_d)
-        return;
     duct_do_if(!h_word, return);
     duct_conn_handle_t h = { .word = h_word };
     auto c = duct_conn_by_handle(h);
     duct_do_if(!c, return);
-    if (duct_conn_pin(c, h.gen) != rc_ok)
-        return;
+    duct_do_if(duct_conn_pin(c, h.gen) != rc_ok, return);
+    auto s = duct_session_by_conn(c);
+    uint8_t prev = s ? duct_atomic_exchange(&s->dgram_tx_inflight, (uint8_t)dgram_tx_idle, acq_rel)
+                     : (uint8_t)dgram_tx_idle;
     if (c->worker_id != conn_worker_none) {
-        duct_atomic_fetch(add, &duct_conn_tx_done(c)->seq, done_d, release);
-        duct_worker_done_arm(c->worker_id, duct_conn_idx_get(c));
-        duct_worker_wake_id(c->worker_id);
+        if (done_d) {
+            duct_atomic_fetch(add, &duct_conn_tx_done(c)->seq, done_d, release);
+            duct_worker_done_arm(c->worker_id, duct_conn_idx_get(c));
+        }
+        if (done_d || prev == (uint8_t)dgram_tx_wait)
+            duct_worker_wake_id(c->worker_id);
     }
     duct_conn_unpin(c);
 }
@@ -4970,10 +4962,8 @@ static bool s_dgram_tx_lane_drain_batch(duct_vmq_lane_t *ln, duct_listener_t *li
             duct_atomic_store(&listener->dgram_tx_gso_off, 1u, relaxed);
         resolved += sent;
         if (sent) {
-            for (unsigned i = 0u; i < sent; ++i) {
-                s_dgram_done_bump(handles[i], duct_span_done_delta(&spans[i]));
-                duct_span_payload_drop(&spans[i]);
-            }
+            for (unsigned i = 0u; i < sent; ++i)
+                s_dgram_tx_span_settle(&spans[i], handles[i]);
             head = heads[sent - 1u];
         }
         if (rc != rc_ok || sent < n) {
@@ -5055,8 +5045,6 @@ void duct_io_dgram_send_drain(duct_listener_t *listener, duct_dgram_send_fn send
                 break;
             }
             assert(took <= n);
-            for (unsigned t = 0u; t < took; ++t)
-                s_dgram_done_bump(entries[t]->handle, entries[t]->staged.done_delta);
             commit_head = next_heads[took - 1u];
             pos.head = commit_head;
             any = true;
@@ -6041,14 +6029,6 @@ static void s_pools_sweep(duct_io_t *t)
         auto rx = l->rx_slots;
         if (rx && !s_pool_listed_before(t, l, rx) && duct_x_slot_pool_sweep(rx))
             s_rx_unstall(rx);
-        auto tx = l->tx_slots;
-        if (!tx)
-            continue;
-        bool taken = false;
-        for (unsigned c = 0u; c < 2u; ++c)
-            taken = duct_x_slot_pool_sweep(&tx[c]) || taken;
-        if (taken)
-            duct_discard duct_events_dgram_tx_kick(t->trunk.events, l);
     }
     if (t->device_rx_live)
         duct_discard duct_x_slot_pool_sweep(&t->device_rx);

@@ -212,15 +212,15 @@ typedef enum duct_listener_flags : uint8_t {
     fl_listener_closing        = 1u << 0,
     fl_listener_rx_parked      = 1u << 1,
     fl_listener_tx_write_armed = 1u << 2,
+    fl_listener_async_outbox   = 1u << 3,
 } duct_listener_flags_t;
 
 typedef struct duct_listener {
     duct_cacheline_struct(
         duct_sock_t          listen_fd;
         void                *dgram_tx_outbox,
-                            *dgram_tx_rio;
-        duct_x_slot_pool_t  *rx_slots,
-                            *tx_slots;
+                            *dgram_tx_reg;
+        duct_x_slot_pool_t  *rx_slots;
         size_t               peek_cap;
         uint32_t             probe_wait_ms;
         unsigned             io_id,
@@ -275,20 +275,6 @@ duct_listener_rx_span(const duct_listener_t *l, const duct_x_slot_pool_t *pool, 
     return (duct_view_u8){ .data = duct_x_slot_payload(pool, idx),
                          .size = duct_min(duct_x_slot_cap(pool), duct_listener_dgram_span(l)) };
 }
-
-/** @brief Build the pair of TX slot pools of @p l and store it in @c tx_slots.
- *  The small class serves path-MTU datagrams, the large one full UDP payloads. Each slot has @p lead
- *  bytes ahead of its payload, and the small class grows @p chunk slots at a time. The counts follow
- *  the outbox of @p l, which is made already.
- *  @return false with nothing stored when a pool cannot be built.
- */
-[[nodiscard]] duct_nonnull(1) bool
-duct_listener_tx_slots_new(duct_listener_t *l, uint32_t lead, uint32_t chunk);
-
-/** @brief Free the pair @p pools: both pools and the array that holds them.
- *  Every slot is back, and no other thread uses the pools.
- */
-duct_nonnull(1) void duct_listener_tx_slots_free(duct_x_slot_pool_t *pools);
 
 /** @brief Test whether @p l is a path listener with a rate set. */
 duct_nonnull(1) static inline bool duct_listener_paced(const duct_listener_t *l)
@@ -435,6 +421,10 @@ duct_nonnull(1) bool duct_local_listener_admits(duct_listener_t *listener);
  *  @return @c duct_sock_bad on failure.
  */
 duct_sock_t duct_listener_open(const char *host, uint16_t *port);
+
+/* Open and bind shared/plain UDP listener socket; OS layer selects fast registered-I/O flags when protos qualify. */
+duct_sock_t duct_dgram_listener_socket_open(const char *host, uint16_t *port, bool shared,
+                                            const duct_proto_t *const *protos, unsigned n_protos);
 
 /** @brief Open and bind the non-blocking SO_REUSEPORT UDP classification
  *  socket for @c listener_dgram; no @c listen(). Ephemeral bind writes the

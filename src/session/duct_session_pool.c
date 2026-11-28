@@ -149,6 +149,7 @@ duct_session_t *duct_session_acquire(uint32_t worker_id)
     s->switch_stage = switch_none;
     s->switch_ctx = nullptr;
     s->switch_pending = 0u;
+    duct_atomic_store(&s->dgram_tx_inflight, (uint8_t)dgram_tx_idle, relaxed);
     s->idle_at = session_idle_unarmed;
     s->stream_free_head = nullptr;
     s->stream_count = 0u;

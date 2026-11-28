@@ -432,12 +432,18 @@ duct_conn_tx_retry_copy_slot(const duct_conn_t *conn, uint32_t idx)
            + (size_t)idx * duct_conn_retry_tx_copy_max;
 }
 
-/** @brief Commit the active OLB prefix through the wire slots. */
+/* Register @p conn's committed OLB prefix once for zero-copy registered I/O. */
+duct_nonnull(1) void duct_conn_register_prefix(const duct_conn_t *conn);
+
+/** @brief Commit the active OLB prefix through the wire slots and register for zero-copy TX. */
 [[nodiscard]] duct_nonnull(1) static inline bool
 duct_conn_ensure_prefix(const duct_conn_t *conn)
 {
-    return duct_conn_ensure_range(conn, (size_t)duct_conn_page0() + duct_conn_rx_span(conn)
-                                        + conn_tx_region_max + conn_wire_region_max);
+    duct_do_if(!duct_conn_ensure_range(conn, (size_t)duct_conn_page0() + duct_conn_rx_span(conn)
+                                             + conn_tx_region_max + conn_wire_region_max),
+               return false);
+    duct_conn_register_prefix(conn);
+    return true;
 }
 
 /** @brief Commit the lane + device leg branch past page 0. */

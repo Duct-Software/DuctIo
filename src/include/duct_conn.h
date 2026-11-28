@@ -747,6 +747,10 @@ duct_conn_pin(duct_conn_t *conn, uint64_t gen)
 duct_nonnull(1) uint32_t
 duct_conn_idx_get(const duct_conn_t *conn);
 
+/* Return backend memory-registration cookie for @p conn's committed prefix, or 0. */
+duct_nonnull(1) uintptr_t
+duct_conn_mem_cookie(const duct_conn_t *conn);
+
 /** @brief Return conn pointer for pool slot index. */
 duct_conn_t *duct_conn_by_idx(unsigned idx);
 

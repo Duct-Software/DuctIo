@@ -674,15 +674,7 @@ s_payload_classify(duct_view_u8 payload, duct_send_flags_t flags,
     return payload_copy;
 }
 
-#if !DUCT_EVENTS_MODEL_IOCP /* the lane-tx batch entries are the reactive
-                             * backends' alone; iocp's outbox packs views */
-/** @brief Build the payload span of one @c x_udp_shared batch entry
- *  (§2.4: @c { hdr[16], duct_span_t }): §2.1's recognition over the response,
- *  the copy class landing in a heap block the entry owns.
- *
- *  @return true with @p out_span held (pin or owned copy); false when the
- *          copy's allocation fails — the caller's @c rc_again path.
- */
+/* Stage a copy when payload_classify found no zero-copy substrate or pin ceiling was hit. */
 static bool s_dgram_span_take(duct_response_t *out, redirect_t *redirect,
                               duct_span_t *out_span)
 {
@@ -690,11 +682,8 @@ static bool s_dgram_span_take(duct_response_t *out, redirect_t *redirect,
                            out->release_arg, redirect, out_span)
         == payload_ref)
         return true;
-    /* Copy: foreign or sub-threshold. A custom release or owned free fires
-     * here, once, on the worker — and the response must leave holding
-     * nothing, or the commit's own cleanup releases a second time
-     * (@c duct_response_release_owned clears nothing by contract). The copy's
-     * single holder is the span's reference. */
+    /* Copy: foreign or sub-threshold. Fire any custom release/owned free once
+     * here and clear response fields so outer commit cleanup will not double-free. */
     uint32_t len = (uint32_t)out->payload.size;
     auto copy = duct_at(duct_new(uint8_t, len));
     duct_do_if(!copy, return false);
@@ -709,7 +698,6 @@ static bool s_dgram_span_take(duct_response_t *out, redirect_t *redirect,
     *out_span = duct_span_of_ptr(copy, 0u, len);
     return true;
 }
-#endif /* !DUCT_EVENTS_MODEL_IOCP */
 
 /** @brief A span's payload view: the shared §5.3 resolver. */
 static duct_view_u8 s_dgram_span_body(duct_span_t *span)
@@ -767,107 +755,67 @@ static duct_dgram_tx_entry_t *
 s_dgram_tx_lane_reserve(const duct_vmq_lane_t *ln, size_t entry_bytes,
                         duct_vmq_reserve_pos_t *out_pos, duct_vmq_push_rc_t *out_rc);
 
-/** @brief One staged send on a shared datagram listener, from the reservation of its lane entry to its publication. */
+/* Enforce 1-in-flight fairness per session on async shared-dgram outbox listeners.
+ * Returns false (transitioning busy -> wait) while an entry for @p s is still unsettled. */
+static inline bool s_dgram_tx_gate_open(duct_session_t *s)
+{
+    uint8_t busy = dgram_tx_busy;
+    return duct_atomic_load(&s->dgram_tx_inflight, acquire) == (uint8_t)dgram_tx_idle
+        || (!duct_atomic_cas(strong, &s->dgram_tx_inflight, &busy, (uint8_t)dgram_tx_wait,
+                             acq_rel, acquire)
+            && busy != (uint8_t)dgram_tx_wait);
+}
+
+static inline void s_dgram_tx_gate_arm(duct_session_t *s)
+{
+    duct_atomic_store(&s->dgram_tx_inflight, (uint8_t)dgram_tx_busy, release);
+}
+
+/* Reserved lane slot on a shared datagram listener before descriptor publish. */
 typedef struct {
-    duct_vmq_lane_t        ln;    /**< This worker's lane of the listener's outbox. */
-    duct_vmq_reserve_pos_t pos;   /**< Position of the reserved entry in the lane. */
-    duct_dgram_tx_entry_t *entry; /**< The reserved entry, carrying the peer and the slot reference. */
-    duct_x_slot_pool_t    *pools; /**< The listener's TX slot pools, null where the entry takes the descriptor form. */
-    uint32_t               ref;   /**< Reference of the TX slot taken, @c treiber_empty without one. */
-    duct_view_u8             span;  /**< Staged form alone: the slot's writable payload. */
+    duct_vmq_lane_t        ln;
+    duct_vmq_reserve_pos_t pos;
+    duct_dgram_tx_entry_t *entry;
 } dgram_out_t;
 
-/** @brief Open a staged send of @p need payload bytes to @p peer on @p listener, on this worker's lane.
- *  A listener with TX slot pools stages into a slot of the class @p need asks for, and the lane entry
- *  carries its reference alone; without pools the entry takes the §2.4 descriptor form, and the
- *  caller fills it through @ref s_dgram_out_desc — the payload never copies. A class found empty arms
- *  the lane's wait latch and is tried once more, which closes the race with the io thread's drain
- *  wake.
- *  @return true with @p o set and its span writable for @p need bytes; false with @p rc the cause,
- *          @c vmq_push_too_large for a size past the large class, @c vmq_push_full for a dry class,
- *          or the lane's own refusal.
- */
+/* Reserve one entry on this worker's MPSC lane of @p listener's shared dgram outbox.
+ * Uses armed reservation so wait_latch is set on full, closing the race with IO drain wake. */
 static bool s_dgram_out_open(duct_listener_t *listener, const duct_peer_t *peer,
-                             const duct_peer_t *local, size_t need,
-                             dgram_out_t *o, duct_vmq_push_rc_t *rc)
+                             const duct_peer_t *local, dgram_out_t *o,
+                             duct_vmq_push_rc_t *rc)
 {
     o->ln = duct_mpsc_lane(duct_io_dgram_shared_outbox(listener), s_this_worker->worker_id);
-    o->pools = duct_io_dgram_shared_tx_slots(listener);
-    o->ref = treiber_empty;
-    if (o->pools) {
-        if (!duct_x_slot_fits(o->pools, need)) {
-            *rc = vmq_push_too_large;
-            return false;
-        }
-        o->ref = duct_x_slot_take(o->pools, need);
-        if (o->ref == treiber_empty) {
-            duct_atomic_store(&o->ln.ctrl->wait_latch, 1, relaxed);
-            atomic_thread_fence(memory_order_seq_cst);
-            o->ref = duct_x_slot_take(o->pools, need);
-            if (o->ref == treiber_empty) {
-                *rc = vmq_push_full;
-                return false;
-            }
-            duct_atomic_store(&o->ln.ctrl->wait_latch, 0, relaxed);
-        }
-        o->span = duct_x_slot_span(o->pools, o->ref);
-    }
     o->entry = s_dgram_tx_lane_reserve(&o->ln, sizeof(duct_dgram_tx_entry_t), &o->pos, rc);
-    if (!o->entry) {
-        if (o->pools)
-            duct_x_slot_put(o->pools, o->ref);
-        return false;
-    }
+    duct_do_if(!o->entry, return false);
     o->entry->peer = *peer;
     o->entry->local = local ? *local : (duct_peer_t){};
     o->entry->handle = 0u;
-    if (o->pools) {
-        o->entry->staged.len = 0u;
-        o->entry->staged.slot = o->ref;
-        o->entry->staged.done_delta = 0u;
-    }
     return true;
 }
 
-/** @brief Fill @p o's reserved entry with the descriptor form: the batch
- *  entry's inline header and its span, the span's pin moving to the lane
- *  record — from the publish on, the io thread's send owns the reference
- *  and drops it at delivery. */
-static void s_dgram_out_desc(dgram_out_t *o, const duct_worker_dgram_batch_entry_t *e)
+/* Write the flat { hdr[16], duct_span_t } descriptor into the reserved lane entry;
+ * ownership of @p span moves to the IO thread upon subsequent publish. */
+static void s_dgram_out_desc(dgram_out_t *o, const uint8_t hdr[static wire_tx_hdr_max],
+                             const duct_span_t *span)
 {
     static_assert(wire_tx_hdr_max == dgram_tx_desc_half,
                   "the descriptor's inline header half is the wire header ceiling");
     static_assert(sizeof(duct_span_t) == dgram_tx_desc_half,
                   "the descriptor's span half is one span");
-    memcpy(o->entry->desc, e->hdr, wire_tx_hdr_max);
-    memcpy(o->entry->desc + dgram_tx_desc_half, &e->span, sizeof(duct_span_t));
+    memcpy(o->entry->desc, hdr, wire_tx_hdr_max);
+    memcpy(o->entry->desc + dgram_tx_desc_half, span, sizeof(duct_span_t));
 }
 
-/** @brief Give back the slot of a staged send that is not published. */
-static void s_dgram_out_abort(const dgram_out_t *o)
+/* Commit the descriptor entry on the worker's MPSC outbox lane. */
+static void s_dgram_out_publish(dgram_out_t *o)
 {
-    if (o->pools)
-        duct_x_slot_put(o->pools, o->ref);
-}
-
-/** @brief Publish the staged send as @p len payload bytes.
- *  A slot's entry stays one record; a descriptor entry publishes as it
- *  stands, its span's length already inside it.
- */
-static void s_dgram_out_publish(dgram_out_t *o, size_t len)
-{
-    if (o->pools)
-        o->entry->staged.len = (uint32_t)len;
     duct_vmq_publish_shrink(&o->ln, &o->pos, sizeof(duct_dgram_tx_entry_t));
 }
 
-/** @brief Test whether this worker's lane and the TX pools of @p listener take a send of @p need payload bytes now. */
-static bool s_dgram_out_fits(duct_listener_t *listener, size_t need)
+static bool s_dgram_out_fits(duct_listener_t *listener)
 {
     auto ln = duct_mpsc_lane(duct_io_dgram_shared_outbox(listener), s_this_worker->worker_id);
-    auto pools = duct_io_dgram_shared_tx_slots(listener);
-    return duct_vmq_room(&ln) >= vmq_msg_aligned(sizeof(duct_dgram_tx_entry_t))
-        && (!pools || duct_x_slot_has(pools, need));
+    return duct_vmq_room(&ln) >= vmq_msg_aligned(sizeof(duct_dgram_tx_entry_t));
 }
 
 static void s_ctl_apply_now(duct_session_t *s, const duct_response_t *out);
@@ -2714,29 +2662,16 @@ static bool s_unseal_tx_append_dgram(duct_unseal_ctx_t *self, duct_view_u8 bytes
     auto dctx = duct_conn_dgram_ctx(conn);
     auto listener = dctx->listener;
     size_t pre = self->codec->tx_prefix_len;
+    /* Sealed engine egress (handshake/rekey/close_notify) on x_udp_shared:
+     * callers treat false from tx_append as fatal, so these rare packets
+     * bypass the per-session data gate and materialize into one owned span. */
+    auto copy = duct_at(duct_new(uint8_t, pre + bytes.size));
+    duct_do_if(!copy, return false);
     duct_io_post_dgram_tx(listener);
     dgram_out_t dout;
     duct_vmq_push_rc_t push_rc;
-    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, pre + bytes.size, &dout, &push_rc))
-        return false;
-    if (dout.pools) {
-        auto at = (uint8_t *)dout.span.data;
-        if (pre)
-            memcpy(at, self->codec->prefix, pre);
-        if (bytes.size)
-            memcpy(at + pre, bytes.data, bytes.size);
-        if (pre)
-            duct_wire_codec_lead(self->codec, pre + bytes.size, at);
-        s_dgram_out_publish(&dout, pre + bytes.size);
-        duct_io_post_dgram_tx(listener);
-        return true;
-    }
-    /* The descriptor form: sealed engine bytes exist only here, so the whole
-     * datagram materializes into one block the entry's span names — no
-     * inline header, the prefix part of the payload. */
-    auto copy = duct_at(duct_new(uint8_t, pre + bytes.size));
-    if (!copy) {
-        s_dgram_out_abort(&dout);
+    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, &dout, &push_rc)) {
+        duct_del(copy);
         return false;
     }
     if (pre)
@@ -2745,9 +2680,9 @@ static bool s_unseal_tx_append_dgram(duct_unseal_ctx_t *self, duct_view_u8 bytes
         memcpy(copy + pre, bytes.data, bytes.size);
     if (pre)
         duct_wire_codec_lead(self->codec, pre + bytes.size, copy);
-    *(duct_span_t *)(void *)(dout.entry->desc + dgram_tx_desc_half)
-        = duct_span_of_ptr(copy, 0u, (uint32_t)(pre + bytes.size));
-    s_dgram_out_publish(&dout, pre + bytes.size);
+    duct_span_t span = duct_span_of_ptr(copy, 0u, (uint32_t)(pre + bytes.size));
+    s_dgram_out_desc(&dout, (const uint8_t[wire_tx_hdr_max]){}, &span);
+    s_dgram_out_publish(&dout);
     duct_io_post_dgram_tx(listener);
     return true;
 }
@@ -3004,7 +2939,7 @@ static bool s_hs_fits(const duct_conn_t *conn, const duct_wire_codec_t *codec)
 {
     size_t need = s_hs_need(conn, codec);
     if (conn->xport_type == x_udp_shared)
-        return s_dgram_out_fits(duct_conn_dgram_ctx(conn)->listener, need);
+        return s_dgram_out_fits(duct_conn_dgram_ctx(conn)->listener);
     auto tx = duct_conn_tx_olb(conn);
     return !tx || duct_olb_tx_room_contig(tx, need);
 }
@@ -5948,15 +5883,21 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 keep = true;
                 break;
             }
+            auto ds = duct_session_by_conn(dconn);
+            bool gated = ds && duct_io_dgram_shared_needs_lane_tx(node->dgram_tx.listener);
+            if (gated && !s_dgram_tx_gate_open(ds)) {
+                /* Hold only this session's entry while its unsettled send is out;
+                 * other sessions in the retry queue still drain freely. */
+                keep = true;
+                break;
+            }
             /* Pre-arm ahead of the reserve below; the post-write kick
              * after publish stays the race backstop. */
             duct_io_post_dgram_tx(node->dgram_tx.listener);
-            size_t parked = (size_t)node->dgram_tx.hdr_len
-                          + duct_span_len(&node->dgram_tx.span);
             duct_vmq_push_rc_t drc;
             dgram_out_t dout;
             bool staged = s_dgram_out_open(node->dgram_tx.listener, &node->dgram_tx.peer,
-                                           &node->dgram_tx.local, parked, &dout, &drc);
+                                           &node->dgram_tx.local, &dout, &drc);
             if (!staged && drc == vmq_push_too_large) {
                 /* Terminal: this entry can never fit the lane at all --
                  * unreachable for any datagram a commit already staged
@@ -5965,7 +5906,6 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 duct_rtstat_obj_inc(w, rtstats.dgram_shared_tx_drop, 1);
                 if (node->dgram_tx.send_done) {
                     s_tx_done_skip(dconn);
-                    auto ds = duct_session_by_conn(dconn);
                     if (ds) {
                         auto cid = duct_session_conn_id_by_handle(ds, node->handle);
                         s_fire_send_done_raw(ds, duct_proto_cfg_of(ds->proto), cid,
@@ -5986,33 +5926,15 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
             }
             uint32_t dd = node->dgram_tx.send_done ? s_tx_done_take_delta(dconn) : 0u;
             dout.entry->handle = node->handle.word;
-            bool moved = false;
-            if (dout.pools) {
-                if (node->dgram_tx.hdr_len)
-                    memcpy(dout.span.data, node->dgram_tx.hdr, node->dgram_tx.hdr_len);
-                auto body = s_dgram_span_body(&node->dgram_tx.span);
-                memcpy(dout.span.data + node->dgram_tx.hdr_len, body.data, body.size);
-                dout.entry->staged.done_delta = dd;
-                s_dgram_out_publish(&dout, parked);
-            } else {
-                /* The node's descriptor moves into the lane record whole:
-                 * from the publish on, the io thread's send owns the span's
-                 * pin and drops it at delivery. */
-                if (dd)
-                    duct_span_done_set(&node->dgram_tx.span, dd);
-                memcpy(dout.entry->desc, node->dgram_tx.hdr, wire_tx_hdr_max);
-                memcpy(dout.entry->desc + dgram_tx_desc_half,
-                       &node->dgram_tx.span, sizeof(duct_span_t));
-                s_dgram_out_publish(&dout, parked);
-                moved = true;
-            }
+            if (dd)
+                duct_span_done_set(&node->dgram_tx.span, dd);
+            /* Descriptor ownership transfers to the IO drain upon publish; do not drop here. */
+            s_dgram_out_desc(&dout, node->dgram_tx.hdr, &node->dgram_tx.span);
+            if (gated)
+                s_dgram_tx_gate_arm(ds);
+            s_dgram_out_publish(&dout);
             duct_rtstat_obj_inc(w, rtstats.dgram_lane_staged, 1);
             duct_io_post_dgram_tx(node->dgram_tx.listener);
-            /* A moved span released here would drop a pin the lane record
-             * now owns — only a copied one (the slot path) still belongs to
-             * the node. */
-            if (!moved)
-                s_retry_dgram_block_release(node);
             s_retry_node_drop(node);
             --w->dgram_parked;
             progress = true;
@@ -6309,7 +6231,7 @@ s_worker_dgram_flush(void)
     pass->listener = nullptr;
     auto ln = duct_mpsc_lane(duct_io_dgram_shared_outbox(listener), w->worker_id);
     uint32_t resolved = 0u;
-    if (!w->dgram_parked && !duct_io_dgram_shared_rio_tx(listener)
+    if (!w->dgram_parked && !duct_io_dgram_shared_needs_lane_tx(listener)
         && duct_vmq_room(&ln) == ln.capacity) {
         if (n >= 3u) {
             for (uint32_t i = 0u; i + 2u < n; ++i) {
@@ -6363,30 +6285,17 @@ s_worker_dgram_flush(void)
         if (!ok) {
             duct_vmq_push_rc_t push_rc;
             dgram_out_t o;
-            size_t bytes = (size_t)e->hdr_len + duct_span_len(&e->span);
             bool staged = !w->dgram_parked
-                       && s_dgram_out_open(listener, &e->peer, &e->local, bytes, &o, &push_rc);
+                       && s_dgram_out_open(listener, &e->peer, &e->local, &o, &push_rc);
             if (staged) {
                 auto c = duct_conn_by_handle(e->handle);
                 uint32_t dd = e->send_done && c ? s_tx_done_take_delta(c) : 0u;
                 o.entry->handle = e->handle.word;
-                if (o.pools) {
-                    if (e->hdr_len)
-                        memcpy(o.span.data, e->hdr, e->hdr_len);
-                    auto body = s_dgram_entry_body(e);
-                    memcpy(o.span.data + e->hdr_len, body.data, body.size);
-                    o.entry->staged.done_delta = dd;
-                    s_dgram_out_publish(&o, bytes);
-                } else {
-                    if (dd)
-                        duct_span_done_set(&e->span, dd);
-                    s_dgram_out_desc(&o, e);
-                    s_dgram_out_publish(&o, bytes);
-                    /* The descriptor carries the span's pin: from here the
-                     * io thread's send owns and drops the reference, and
-                     * this entry holds nothing. */
-                    moved = true;
-                }
+                if (dd)
+                    duct_span_done_set(&e->span, dd);
+                s_dgram_out_desc(&o, e->hdr, &e->span);
+                s_dgram_out_publish(&o);
+                moved = true;
                 duct_rtstat_obj_inc(w, rtstats.dgram_lane_staged, 1);
                 need_kick = true;
                 ok = true;
@@ -6584,10 +6493,25 @@ s_commit_inter(const commit_ctx_t *ctx)
     return commit_ok;
 }
 
+static duct_olb_tx_result_t
+s_dgram_vmq_stage_copy(duct_conn_t *conn, duct_session_t *s, const duct_frame_t *wf,
+                       duct_wire_codec_t *codec, size_t need, duct_span_t *out_span)
+{
+    duct_auto_del auto copy = duct_at(duct_new(uint8_t, need));
+    duct_do_if(!copy, return olb_tx_full);
+    auto view = (duct_vmq_tx_view_t){ .data = copy, .stage = 0u, .capacity = need };
+    auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_vmq_view, .vmq_view = view };
+    auto prc = s_wire_pack_into(conn->wire, s, wf, &tx_stage, codec);
+    if (prc != olb_tx_ok)
+        return prc;
+    *out_span = duct_span_of_ptr(duct_move(copy), 0u, (uint32_t)tx_stage.vmq_view.stage);
+    return olb_tx_ok;
+}
+
 /** @brief Commit an @c x_udp_shared response using listener-configured TX dispatch.
- *  For reactive backends without RIO, queues entries into the worker batch
- *  array for transmission by @ref s_worker_dgram_flush. On IOCP or RIO
- *  backends, reserves slots in the listener @c dgram_tx_outbox.
+ *  For reactive backends without async outbox, queues entries into the worker
+ *  batch array for transmission by @ref s_worker_dgram_flush. On IOCP or
+ *  async-outbox backends, reserves slots in the listener @c dgram_tx_outbox.
  */
 static duct_commit_rc_t
 s_commit_dgram_shared(const commit_ctx_t *ctx)
@@ -6642,6 +6566,7 @@ s_commit_dgram_shared(const commit_ctx_t *ctx)
             duct_span_t span;
             if (!s_dgram_span_take(out, ctx->redirect, &span))
                 return s_commit_ctx_fail(ctx, rc_again, commit_internal);
+            duct_span_meta_set(&span, entry->hdr_len, false);
             entry->span = span;
         } else {
             duct_auto_del auto staged = s_dgram_stage_or_flush(need);
@@ -6673,6 +6598,12 @@ s_commit_dgram_shared(const commit_ctx_t *ctx)
         return commit_ok;
     }
 #endif
+    /* Session 1-in-flight fairness gate on async outbox listeners: while an unsettled
+     * entry is still out, hold subsequent records in the session's own retry queue
+     * instead of occupying shared worker lanes. */
+    if (!s_dgram_tx_gate_open(s))
+        return s_commit_ctx_fail(ctx, rc_again, commit_internal);
+
     size_t need = 0u;
     duct_do_if(!s_tx_wire_need(conn, out->payload.size, &need),
                return s_commit_ctx_fail(ctx, rc_invalid_arg, commit_invalid));
@@ -6680,29 +6611,40 @@ s_commit_dgram_shared(const commit_ctx_t *ctx)
     duct_frame_t frame = {
         .stream_id = out_stream, .payload = out->payload, .flags = out->frame_flags,
     };
-    /* Pre-arm ahead of the reserve below; the post-write kick after publish
-     * is the race backstop. */
+    /* Pre-arm ahead of reserve; post-publish kick remains the race backstop. */
     duct_io_post_dgram_tx(listener);
     dgram_out_t dout;
     duct_vmq_push_rc_t push_rc;
-    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, need, &dout, &push_rc)) {
+    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, &dout, &push_rc)) {
         duct_rtstat_obj_inc(s_this_worker, rtstats.dgram_shared_tx_drop, 1);
         return push_rc == vmq_push_too_large
              ? s_commit_ctx_fail(ctx, rc_invalid_arg, commit_invalid)
              : s_commit_ctx_fail(ctx, rc_again, commit_internal);
     }
-    duct_rtstat_obj_inc(s_this_worker, rtstats.dgram_lane_staged, 1);
-    auto view = (duct_vmq_tx_view_t){ .data = dout.span.data, .stage = 0u, .capacity = need };
-    auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_vmq_view, .vmq_view = view };
-    auto prc = s_wire_pack_into(conn->wire, s, &frame, &tx_stage, codec);
-    if (prc != olb_tx_ok) {
-        s_dgram_out_abort(&dout);
-        return s_commit_stage_result(ctx, prc);
+    uint8_t hdr[wire_tx_hdr_max] = {};
+    duct_span_t span;
+    if (duct_has(conn->wire->flags, fl_wire_gather) && !codec) {
+        duct_view_u8 bufs[2] = { { .data = hdr } };
+        auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_gather, .gather = bufs };
+        auto prc = s_wire_pack_into(conn->wire, s, &frame, &tx_stage, nullptr);
+        if (prc != olb_tx_ok)
+            return s_commit_stage_result(ctx, prc);
+        duct_do_if(!s_dgram_span_take(out, ctx->redirect, &span),
+                   return s_commit_ctx_fail(ctx, rc_again, commit_internal));
+        duct_span_meta_set(&span, (uint32_t)bufs[0].size, false);
+    } else {
+        auto prc = s_dgram_vmq_stage_copy(conn, s, &frame, codec, need, &span);
+        if (prc != olb_tx_ok)
+            return s_commit_stage_result(ctx, prc);
     }
+    uint32_t dd = duct_has(out->flags, fl_send_done) ? s_tx_done_take_delta(conn) : 0u;
+    if (dd)
+        duct_span_done_set(&span, dd);
     dout.entry->handle = ctx->handle.word;
-    dout.entry->staged.done_delta = duct_has(out->flags, fl_send_done)
-                                  ? s_tx_done_take_delta(conn) : 0u;
-    s_dgram_out_publish(&dout, tx_stage.vmq_view.stage);
+    s_dgram_out_desc(&dout, hdr, &span);
+    s_dgram_tx_gate_arm(s);
+    duct_rtstat_obj_inc(s_this_worker, rtstats.dgram_lane_staged, 1);
+    s_dgram_out_publish(&dout);
     duct_io_post_dgram_tx(listener);
     return commit_ok;
 }
@@ -7336,14 +7278,14 @@ static void s_ctl_apply_now(duct_session_t *s, const duct_response_t *out)
         rc = duct_conn_attach_connect(
             s, leg->conn_id, leg->connect_addr,
             leg->kind == leg_kind_connect_dgram ? x_udp_peer : x_tcp,
-            leg->tx_prefix, leg->tcp_congestion, leg->egress_if);
+            leg->tx_prefix, leg->tcp_congestion, leg->egress_if, leg->leg_wire);
     else if (leg->kind == leg_kind_join) {
         uint8_t lead[duct_join_lead_size];
         rc = duct_join_lead(s, leg->conn_id, lead)
            ? duct_conn_attach_connect(
                  s, leg->conn_id, leg->connect_addr, x_tcp,
                  (duct_view_u8)(duct_view_u8){ .size = sizeof lead, .data = lead }, leg->tcp_congestion,
-                 leg->egress_if)
+                 leg->egress_if, leg->leg_wire)
            : rc_invalid_order;
     }
     s_leg_refused(out, rc);
@@ -7602,42 +7544,16 @@ s_ctl_fin_stage_dgram(duct_conn_t *conn, duct_session_t *s, const duct_frame_t *
     s_worker_dgram_flush();
     dgram_out_t dout;
     duct_vmq_push_rc_t push_rc;
-    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, need, &dout, &push_rc)) {
+    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, &dout, &push_rc)) {
         duct_rtstat_obj_inc(w, rtstats.dgram_shared_tx_drop, 1);
         return push_rc == vmq_push_too_large ? olb_tx_too_large : olb_tx_full;
     }
-    if (dout.pools) {
-        auto view = (duct_vmq_tx_view_t){ .data = dout.span.data, .stage = 0u, .capacity = need };
-        auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_vmq_view, .vmq_view = view };
-        auto prc = s_wire_pack_into(conn->wire, s, wf, &tx_stage, s_tls_codec(conn));
-        if (prc != olb_tx_ok) {
-            s_dgram_out_abort(&dout);
-            return prc;
-        }
-        duct_rtstat_obj_inc(w, rtstats.dgram_lane_staged, 1);
-        s_dgram_out_publish(&dout, tx_stage.vmq_view.stage);
-        duct_io_post_dgram_tx(listener);
-        return olb_tx_ok;
-    }
-    /* The descriptor form: a control frame is sub-threshold, §2.1's copy
-     * class — one block holds the packed record and the entry's span names
-     * it, no inline header. */
-    duct_auto_del auto copy = duct_at(duct_new(uint8_t, need));
-    if (!copy) {
-        s_dgram_out_abort(&dout);
-        return olb_tx_full;
-    }
-    auto view = (duct_vmq_tx_view_t){ .data = copy, .stage = 0u, .capacity = need };
-    auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_vmq_view, .vmq_view = view };
-    auto prc = s_wire_pack_into(conn->wire, s, wf, &tx_stage, s_tls_codec(conn));
-    if (prc != olb_tx_ok) {
-        s_dgram_out_abort(&dout);
-        return prc;
-    }
-    *(duct_span_t *)(void *)(dout.entry->desc + dgram_tx_desc_half)
-        = duct_span_of_ptr(duct_move(copy), 0u, tx_stage.vmq_view.stage);
+    duct_span_t span;
+    auto prc = s_dgram_vmq_stage_copy(conn, s, wf, s_tls_codec(conn), need, &span);
+    duct_do_if(prc != olb_tx_ok, return prc);
+    s_dgram_out_desc(&dout, (const uint8_t[wire_tx_hdr_max]){}, &span);
     duct_rtstat_obj_inc(w, rtstats.dgram_lane_staged, 1);
-    s_dgram_out_publish(&dout, tx_stage.vmq_view.stage);
+    s_dgram_out_publish(&dout);
     duct_io_post_dgram_tx(listener);
     return olb_tx_ok;
 }
@@ -9099,16 +9015,18 @@ duct_result_t duct_conn_attach_device(duct_session_t *s, duct_conn_id_t conn_id,
 duct_result_t duct_conn_attach_connect(duct_session_t *s, duct_conn_id_t conn_id,
                                         const char *addr, duct_xport_t xport,
                                         duct_view_u8 tx_prefix, const char *tcp_congestion,
-                                        uint32_t egress_if)
+                                        uint32_t egress_if, const duct_wire_t *leg_wire)
 {
     duct_do_if(conn_id >= duct_session_max_legs || !addr, return rc_invalid_arg);
+    duct_do_if(leg_wire && !duct_wire_framing_fits_xport(leg_wire, xport), return rc_invalid_arg);
     bool occupied = duct_session_conn_at(s, conn_id).word != 0u;
     duct_do_if(occupied, return rc_invalid_order);
     auto io_id = s_session_io_id(s);
     duct_do_if(io_id == conn_io_none, return rc_invalid_order);
     auto live = duct_session_handle_from_live(s);
     auto seed = (duct_conn_intent_t){
-        .kind = intent_leg, .proto = s->proto, .xport = xport, .egress_if = egress_if,
+        .kind = intent_leg, .proto = s->proto, .leg_wire = leg_wire,
+        .xport = xport, .egress_if = egress_if,
         .worker = conn_worker_none,
         .leg = { .hsession = live.word, .conn_id = conn_id },
     };

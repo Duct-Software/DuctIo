@@ -118,7 +118,8 @@ s_tier(const char *path)
         s_base_is(path, "duct_listener") || s_base_is(path, "duct_pre_conn"))
         return tier_io;
     if (s_base_is(path, "duct_worker") || s_base_is(path, "duct_liveness") ||
-        s_base_is(path, "duct_pmtu") || s_base_is(path, "duct_redial"))
+        s_base_is(path, "duct_pmtu") || s_base_is(path, "duct_redial") ||
+        s_base_is(path, "duct_forward"))
         return tier_worker;
     if (s_base_is(path, "duct_timer") || s_base_is(path, "duct_relay") ||
         s_base_is(path, "duct_coro") || s_base_is(path, "duct_coop") ||
