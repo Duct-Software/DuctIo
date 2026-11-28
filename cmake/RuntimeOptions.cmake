@@ -114,6 +114,18 @@ option(DUCT_WITH_NOISE
     "Build the Noise protocol engines (IKpsk2, XKpsk3) and tests"
     OFF)
 
+if(DUCT_WITH_OPENSSL)
+    set(DUCT_BUILD_WITH_OPENSSL 1)
+else()
+    set(DUCT_BUILD_WITH_OPENSSL 0)
+endif()
+
+if(DUCT_WITH_NOISE)
+    set(DUCT_BUILD_WITH_NOISE 1)
+else()
+    set(DUCT_BUILD_WITH_NOISE 0)
+endif()
+
 include(CheckCSourceCompiles)
 set(_duct_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
 set(CMAKE_REQUIRED_FLAGS "${_duct_saved_required_flags} -Werror=attributes")

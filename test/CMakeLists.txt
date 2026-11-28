@@ -1610,7 +1610,7 @@ endif()
 # must not silently compile a second engine with different tunables/backend.
 find_program(DUCT_CARGO cargo)
 set(_duct_rust_default OFF)
-if(DUCT_WITH_NOISE AND DUCT_CARGO AND NOT CMAKE_CROSSCOMPILING AND NOT WIN32)
+if(DUCT_WITH_NOISE AND DUCT_CARGO AND NOT CMAKE_CROSSCOMPILING)
     set(_duct_rust_default ON)
 endif()
 option(DUCT_BUILD_RUST_TESTS "Run the Rust workspace in the native CTest suite"
@@ -1633,9 +1633,11 @@ if(DUCT_BUILD_RUST_TESTS)
     add_test(NAME rust_sdk COMMAND "${CMAKE_COMMAND}" -E env
         "CC=${CMAKE_C_COMPILER}" "AR=${CMAKE_AR}"
         "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
-        "DUCTIO_SYS_LIB_DIR=$<TARGET_FILE_DIR:ductio>"
-        "DUCTIO_SYS_INCLUDE_DIR=${PROJECT_SOURCE_DIR}/include"
-        "DUCTIO_SYS_GENERATED_INCLUDE_DIR=${DUCT_GENERATED_INCLUDE_DIR}"
+        "DUCT_FFI_LIB_DIR=$<TARGET_FILE_DIR:ductio>"
+        "DUCT_FFI_NATIVE_DIR=$<TARGET_FILE_DIR:duct_ffi>"
+        "DUCT_FFI_INCLUDE_DIR=${PROJECT_SOURCE_DIR}/include"
+        "DUCT_FFI_DIR=${PROJECT_SOURCE_DIR}/bindings/ffi/include"
+        "DUCT_FFI_GENERATED_INCLUDE_DIR=${DUCT_GENERATED_INCLUDE_DIR}"
         "OPENSSL_LIB_DIR=${_duct_crypto_libdir}"
         "OPENSSL_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}"
         "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/rust"
@@ -1676,3 +1678,24 @@ target_compile_definitions(ductio_layer_dag_test PRIVATE
     DUCT_LAYER_ROOT="${PROJECT_SOURCE_DIR}")
 target_compile_features(ductio_layer_dag_test PRIVATE c_std_23)
 add_test(NAME layer_dag COMMAND ductio_layer_dag_test)
+
+if(TARGET duct_ffi)
+    add_executable(ductio_ffi_test ffi_test.c)
+    target_link_libraries(ductio_ffi_test PRIVATE DuctIo::ffi)
+    if(DUCT_WITH_OPENSSL)
+        target_link_libraries(ductio_ffi_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    duct_platform_configure(ductio_ffi_test)
+    target_compile_features(ductio_ffi_test PRIVATE c_std_23)
+    target_compile_options(ductio_ffi_test PRIVATE -UNDEBUG)
+    add_test(NAME ffi COMMAND ductio_ffi_test)
+endif()
+
+if(TARGET duct_ffi_shared)
+    find_program(DUCT_PYTHON3 python3 python)
+    if(DUCT_PYTHON3)
+        add_test(NAME ffi_python COMMAND "${DUCT_PYTHON3}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ffi_python_test.py"
+            "$<TARGET_FILE:duct_ffi_shared>")
+    endif()
+endif()

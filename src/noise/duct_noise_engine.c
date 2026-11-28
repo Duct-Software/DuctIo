@@ -257,8 +257,8 @@ s_hs_new_for(noise_engine_t *e, const duct_noise_suite_res_t *su, bool hs_init)
     }
 
     duct_view_cu8 mkey = s_mask_key(e->cfg);
-    auto hs = duct_noise_hs_create_resolved(su, n_statics, statics, n_psks, psks,
-                                            mkey, hs_init, (duct_view_cu8){});
+    auto hs = duct_noise_hs_create_for_suite(su, n_statics, statics, n_psks, psks,
+                                             mkey, hs_init, (duct_view_cu8){});
     duct_do_if(!hs, return nullptr);
     if (spub_len != 0u && e->su->rekey.n_msgs == 2u && (duct_has(e->flags, fl_eng_peer_s) || hs_init))
         duct_noise_hs_set_ss_cache(hs, s_ss_cache(e), su->ss_len, s_peer_id(e), spub_len);
@@ -428,8 +428,8 @@ s_create_with_framing(const duct_seal_engine_vtbl_t *vt, void *cfg, duct_seal_ro
 
     bool dgram = framing == seal_framing_datagram;
     duct_noise_suite_res_t su;
-    if (c->compiled) {
-        memcpy(&su, c->compiled->words, sizeof su);
+    if (c->resolved) {
+        memcpy(&su, c->resolved->words, sizeof su);
         duct_do_if(su.resolved_framing != framing, return nullptr);
     } else {
         bool su_ok = duct_noise_suite_resolve(&c->suite, framing, &su);
@@ -1586,12 +1586,12 @@ bool (duct_noise_vtbl_for_suite)(duct_seal_engine_vtbl_t *out, const duct_noise_
     return su_ok && s_vtbl_from_resolved(out, &su, framing, false, hs_budget, hello_max);
 }
 
-bool duct_noise_vtbl_for_compiled(duct_seal_engine_vtbl_t *out, const duct_noise_compiled_t *compiled,
+bool duct_noise_vtbl_for_resolved(duct_seal_engine_vtbl_t *out, const duct_noise_resolved_t *resolved,
                                   duct_seal_framing_t framing, size_t hs_budget, size_t hello_max)
 {
-    duct_do_if(!out || !compiled, return false);
+    duct_do_if(!out || !resolved, return false);
     duct_noise_suite_res_t su;
-    memcpy(&su, compiled->words, sizeof su);
+    memcpy(&su, resolved->words, sizeof su);
     duct_do_if(su.resolved_framing != framing, return false);
     return s_vtbl_from_resolved(out, &su, framing, true, hs_budget, hello_max);
 }
@@ -1601,8 +1601,8 @@ bool duct_noise_vtbl_for_cfg(duct_seal_engine_vtbl_t *out, const duct_noise_cfg_
 {
     duct_do_if(!cfg, return false);
     size_t eff_hello = duct_max(cfg->hello.size, hello_max);
-    if (cfg->compiled)
-        return duct_noise_vtbl_for_compiled(out, cfg->compiled, framing, hs_budget, eff_hello);
+    if (cfg->resolved)
+        return duct_noise_vtbl_for_resolved(out, cfg->resolved, framing, hs_budget, eff_hello);
     return (duct_noise_vtbl_for_suite)(out, &cfg->suite, framing, hs_budget, eff_hello);
 }
 

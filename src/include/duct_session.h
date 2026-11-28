@@ -393,9 +393,9 @@ struct duct_block_pool *duct_session_pool_blocks(void);
 duct_nonnull(1) duct_conn_counters_t *duct_session_counters(const duct_session_t *s);
 
 /** @brief Keyed timers a session holds live at once.
- *  The public contract of @c duct_response_t's timer key states this figure.
+ *  Mirrors the public contract @ref duct_session_max_timer_keys.
  */
-static constexpr unsigned session_timer_keys = 8u;
+static constexpr unsigned session_timer_keys = duct_session_max_timer_keys;
 
 /** @brief One slot of a session's keyed timers. */
 typedef struct duct_session_timer_key {

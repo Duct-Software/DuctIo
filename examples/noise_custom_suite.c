@@ -55,7 +55,7 @@ typedef struct {
 /** @brief Application-owned Noise preset descriptor: minimal 2-message IKpsk2 on
  *  explicit KEX slots using SHA-256 + AES-256-GCM over length-prefixed PDUs. */
 static duct_result_t s_custom_suite_init(duct_noise_slot_spec_t slots_out[static 2],
-                                         duct_noise_compiled_t *compiled_out,
+                                         duct_noise_resolved_t *resolved_out,
                                          duct_seal_engine_vtbl_t *vtbl_out)
 {
     auto kex  = duct_crypto_kex_ossl_x25519();
@@ -92,9 +92,9 @@ static duct_result_t s_custom_suite_init(duct_noise_slot_spec_t slots_out[static
     };
 
     duct_noise_diag_t diag = {};
-    bool ok = duct_noise_compile(compiled_out, &suite, seal_framing_stream, &diag);
+    bool ok = duct_noise_resolve(resolved_out, &suite, seal_framing_stream, &diag);
     duct_do_if(!ok, return diag.code != rc_ok ? diag.code : rc_invalid_arg);
-    return duct_noise_vtbl_for_suite(vtbl_out, compiled_out, seal_framing_stream, 0u, s_hello_len)
+    return duct_noise_vtbl_for_suite(vtbl_out, resolved_out, seal_framing_stream, 0u, s_hello_len)
          ? rc_ok : rc_invalid_arg;
 }
 
@@ -257,9 +257,9 @@ int main(void)
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
     duct_noise_slot_spec_t slots[2] = {};
-    duct_noise_compiled_t  compiled = {};
+    duct_noise_resolved_t  resolved = {};
     duct_seal_engine_vtbl_t vtbl    = {};
-    if (s_custom_suite_init(slots, &compiled, &vtbl) != rc_ok) {
+    if (s_custom_suite_init(slots, &resolved, &vtbl) != rc_ok) {
         fprintf(stderr, "noise_custom_suite: suite/vtbl init failed\n");
         return 1;
     }
@@ -303,7 +303,7 @@ int main(void)
         .peer_psk       = s_peer_psk,
         .verify_ctx     = &app,
         .hello          = { .size = s_hello_len },
-        .compiled       = &compiled,
+        .resolved       = &resolved,
     };
 
     duct_noise_cfg_t cli_cfg = {
@@ -312,7 +312,7 @@ int main(void)
         .psk            = { psk, sizeof psk },
         .wire_key       = { wire_key, sizeof wire_key },
         .hello          = { s_client_hello, s_hello_len },
-        .compiled       = &compiled,
+        .resolved       = &resolved,
     };
 
     duct_engine_t *io  = nullptr;

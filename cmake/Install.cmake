@@ -4,7 +4,15 @@
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-install(TARGETS ductio
+set(_ductio_export_targets ductio)
+if(TARGET duct_ffi)
+    list(APPEND _ductio_export_targets duct_ffi)
+endif()
+if(TARGET duct_ffi_shared)
+    list(APPEND _ductio_export_targets duct_ffi_shared)
+endif()
+
+install(TARGETS ${_ductio_export_targets}
     EXPORT DuctIoTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -14,6 +22,10 @@ install(TARGETS ductio
 file(GLOB _ductio_public_headers CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/include/duct.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/duct_*.h")
+if(TARGET duct_ffi)
+    list(APPEND _ductio_public_headers
+        "${CMAKE_CURRENT_SOURCE_DIR}/bindings/ffi/include/duct_ffi.h")
+endif()
 if(NOT DUCT_WITH_NOISE)
     list(REMOVE_ITEM _ductio_public_headers
         "${CMAKE_CURRENT_SOURCE_DIR}/include/duct_noise.h")
@@ -61,7 +73,11 @@ install(FILES
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/DuctIo"
 )
 
-# Rust workspace, installed beside the C package.
+# FFI C layer and Rust workspace, installed beside the C package.
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/bindings/ffi/"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/ductio/ffi"
+    PATTERN ".gitignore" EXCLUDE
+)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/bindings/rust/"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/ductio/rust"
     PATTERN "target" EXCLUDE

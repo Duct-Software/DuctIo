@@ -1215,14 +1215,14 @@ static int s_test_custom_codecs_and_generic(void)
         .n_slots = 2u, .slots = slots,
         .prog = duct_noise_prog_ikpsk2(), .rekey_prog = duct_noise_prog_ikpsk2(),
     };
-    duct_noise_compiled_t compiled = {};
+    duct_noise_resolved_t resolved = {};
     duct_seal_engine_vtbl_t pvt = {}, cvt = {};
     if (!duct_noise_vtbl_for_suite(&pvt, &su, seal_framing_stream, 2048u)
         || pvt.pdu_hdr_size != 3u || pvt.pdu_overhead != 8u + 16u
-        || !duct_noise_compile(&compiled, &su, seal_framing_stream)
-        || !duct_noise_vtbl_for_suite(&cvt, &compiled, seal_framing_stream, 2048u)
+        || !duct_noise_resolve(&resolved, &su, seal_framing_stream)
+        || !duct_noise_vtbl_for_suite(&cvt, &resolved, seal_framing_stream, 2048u)
         || memcmp(&pvt, &cvt, sizeof pvt) != 0) {
-        fprintf(stderr, "noise_slot: _Generic suite / compiled vtbl failed\n");
+        fprintf(stderr, "noise_slot: _Generic suite / resolved vtbl failed\n");
         return 1;
     }
     duct_seal_engine_vtbl_t vt = {};
@@ -1231,8 +1231,8 @@ static int s_test_custom_codecs_and_generic(void)
         fprintf(stderr, "noise_slot: custom codec vtbl failed\n");
         return 1;
     }
-    const duct_noise_cfg_t icfg = { .compiled = &compiled, .n_static_slots = 1u, .static_slots = islot, .psk = { psk, 32u } };
-    const duct_noise_cfg_t rcfg = { .compiled = &compiled, .n_static_slots = 1u, .static_slots = rslot, .psk = { psk, 32u } };
+    const duct_noise_cfg_t icfg = { .resolved = &resolved, .n_static_slots = 1u, .static_slots = islot, .psk = { psk, 32u } };
+    const duct_noise_cfg_t rcfg = { .resolved = &resolved, .n_static_slots = 1u, .static_slots = rslot, .psk = { psk, 32u } };
     if (!duct_noise_vtbl_for_suite(&vt, &icfg, seal_framing_stream, 2048u)
         || s_drive_engine_pair(&vt, false, 0u, &icfg, &rcfg, 32u) != 0)
         return 1;

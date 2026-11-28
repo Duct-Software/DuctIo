@@ -127,9 +127,6 @@ endif()
 if(DUCT_WITH_OPENSSL)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(ductio PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-    target_compile_definitions(ductio PRIVATE DUCT_BUILD_WITH_OPENSSL=1)
-else()
-    target_compile_definitions(ductio PRIVATE DUCT_BUILD_WITH_OPENSSL=0)
 endif()
 
 target_include_directories(ductio
@@ -154,14 +151,21 @@ if(DUCT_TARGET_ARCH)
     target_compile_options(ductio PRIVATE "-march=${DUCT_TARGET_ARCH}")
 endif()
 
+option(DUCT_BUILD_EXAMPLES "Build DuctIO examples" ${PROJECT_IS_TOP_LEVEL})
+option(DUCT_BUILD_TESTS "Build DuctIO tests" ${PROJECT_IS_TOP_LEVEL})
+
+option(DUCT_BUILD_FFI "Build DuctIo universal C23 FFI layer" ON)
+option(DUCT_BUILD_FFI_SHARED "Build shared DuctIo FFI library for dynamic FFI consumers" ${DUCT_BUILD_TESTS})
+if(DUCT_BUILD_FFI)
+    add_subdirectory(bindings/ffi)
+endif()
+
 include(cmake/Install.cmake)
 
-option(DUCT_BUILD_EXAMPLES "Build DuctIO examples" ${PROJECT_IS_TOP_LEVEL})
 if(DUCT_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()
 
-option(DUCT_BUILD_TESTS "Build DuctIO tests" ${PROJECT_IS_TOP_LEVEL})
 if(DUCT_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/CMakeLists.txt")
     enable_testing()
     add_subdirectory(test)

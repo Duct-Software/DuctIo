@@ -58,9 +58,9 @@ typedef struct duct_noise_suite_res {
 static_assert(sizeof(duct_noise_suite_res_t) == 384u,
     "duct_noise_suite_res_t fits six 64-byte cachelines");
 
-static_assert(sizeof(duct_noise_compiled_t) == sizeof(duct_noise_suite_res_t)
-              && alignof(duct_noise_compiled_t) >= alignof(duct_noise_suite_res_t),
-    "duct_noise_compiled_t matches duct_noise_suite_res_t layout");
+static_assert(sizeof(duct_noise_resolved_t) == sizeof(duct_noise_suite_res_t)
+              && alignof(duct_noise_resolved_t) >= alignof(duct_noise_suite_res_t),
+    "duct_noise_resolved_t matches duct_noise_suite_res_t layout");
 
 static inline uint8_t duct_noise_slot_bit(uint8_t slot)
 {
@@ -118,10 +118,10 @@ bool   duct_noise_prog_has_op(const duct_noise_prog_res_t *prog, duct_noise_op_t
 size_t duct_noise_suite_static_pub_len(const duct_noise_suite_res_t *su);
 
 duct_zero_regs duct_noise_hs_t *
-duct_noise_hs_create_resolved(const duct_noise_suite_res_t *su,
-                              size_t n_statics, const duct_noise_static_slot_t *statics,
-                              size_t n_psks, const duct_view_cu8 *psks,
-                              duct_view_cu8 mask_key, bool is_initiator, duct_view_cu8 prologue);
+duct_noise_hs_create_for_suite(const duct_noise_suite_res_t *su,
+                               size_t n_statics, const duct_noise_static_slot_t *statics,
+                               size_t n_psks, const duct_view_cu8 *psks,
+                               duct_view_cu8 mask_key, bool is_initiator, duct_view_cu8 prologue);
 
 duct_nonnull(1, 2, 4) void
 duct_noise_hs_set_ss_cache(duct_noise_hs_t *hs, uint8_t *cache, size_t cache_len,

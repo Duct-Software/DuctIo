@@ -52,6 +52,9 @@ static_assert(sizeof(duct_send_flags_t) == sizeof(uint8_t),
 static constexpr duct_conn_id_t   duct_conn_id_same   = UINT32_MAX;
 static constexpr duct_stream_id_t duct_stream_id_same = UINT32_MAX;
 
+/** Maximum simultaneous live keyed timers per session (`control.timer.key`). */
+static constexpr unsigned duct_session_max_timer_keys = 8u;
+
 /** @brief Close target: nothing, the whole session, or one leg. */
 typedef enum duct_close_target : uint8_t {
     close_target_none    = 0,
@@ -260,8 +263,8 @@ typedef struct duct_response {
                                               *   A start under a key replaces the session's
                                               *   live timer of the same key, which never
                                               *   fires; a zero @c delay_ms cancels it and
-                                              *   starts nothing. Eight keys are live in a
-                                              *   session at most: a start with every slot
+                                              *   starts nothing. At most @ref duct_session_max_timer_keys
+                                              *   keys are live per session: a start with every slot
                                               *   taken is refused with a log line. A
                                               *   one-shot frees its key as it fires, a
                                               *   repeating timer when it is cancelled or

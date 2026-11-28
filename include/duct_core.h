@@ -140,11 +140,23 @@ duct_nonnull(1) void duct_logger_fini(const duct_logger_t *logger);
 #define duct_diag(fmt, ...) \
     duct_log(stderr, "duct: " fmt __VA_OPT__(,) __VA_ARGS__)
 
+/* Cold-path hint: C23 statement attribute where the toolchain knows it
+ * (clang 20+, gcc 15+); empty elsewhere — older libclang would warn. */
+#if defined(__has_c_attribute)
+#  if __has_c_attribute(unlikely)
+#    define duct_cold [[unlikely]]
+#  else
+#    define duct_cold
+#  endif
+#else
+#  define duct_cold
+#endif
+
 /** @brief Runtime guard: if @p cond, execute @p expr.
  *  Standard runtime guard macro capturing error diagnostics; the guarded
- *  branch is the cold bail-out path and carries @c [[unlikely]].
+ *  branch is the cold bail-out path and carries the cold-path hint.
  */
-#define duct_do_if(cond, expr) ({ if (cond) [[unlikely]] { duct_dbg_err; expr; } })
+#define duct_do_if(cond, expr) ({ if (cond) duct_cold { duct_dbg_err; expr; } })
 
 /** @brief True if @p x and @p y have the same unqualified type. */
 #define duct_is_types_compatible(x, y) \

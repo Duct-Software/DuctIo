@@ -74,21 +74,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "ductio"
-version = "0.1.1"
-dependencies = [
- "ductio-sys",
- "foreign-types",
- "openssl",
- "zeroize",
-]
-
-[[package]]
-name = "ductio-sys"
+name = "duct_ffi"
 version = "0.1.1"
 dependencies = [
  "bindgen",
- "cc",
+]
+
+[[package]]
+name = "ductio"
+version = "0.1.1"
+dependencies = [
+ "duct_ffi",
+ "foreign-types",
+ "openssl",
+ "zeroize",
 ]
 
 [[package]]

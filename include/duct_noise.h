@@ -413,8 +413,8 @@ typedef struct duct_noise_cfg {
     unsigned                        n_allowed;
     /** @brief First resend delay on a datagram handshake, milliseconds (0 disables timer resend). */
     uint16_t                        hs_rto_ms;
-    /** @brief Optional pre-compiled suite from @ref duct_noise_compile (skips per-conn resolve/warm-up). */
-    const struct duct_noise_compiled *compiled;
+    /** @brief Optional pre-resolved suite snapshot from @ref duct_noise_resolve (skips per-conn resolve/warm-up). */
+    const struct duct_noise_resolved *resolved;
     /** @brief Suite of a conn's first exchange (zero selects @c Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s). */
     duct_noise_suite_t              suite;
 } duct_noise_cfg_t;
@@ -433,45 +433,45 @@ typedef struct duct_noise_diag {
 duct_noise_suite_check(const duct_noise_suite_t *suite, duct_seal_framing_t framing,
                        duct_noise_diag_t *out_diag);
 
-/** @brief Fixed 8-byte word count backing @ref duct_noise_compiled_t (opaque stack buffer avoids heap alloc). */
-static constexpr size_t duct_noise_compiled_words = 48u;
+/** @brief Fixed 8-byte word count backing @ref duct_noise_resolved_t (opaque stack buffer avoids heap alloc). */
+static constexpr size_t duct_noise_resolved_words = 48u;
 
-/** @brief Opaque pre-resolved and pre-warmed Noise suite snapshot (avoids per-conn validation). */
-typedef struct duct_noise_compiled {
-    alignas(8) uint64_t words[duct_noise_compiled_words];
-} duct_noise_compiled_t;
+/** @brief Opaque pre-validated and pre-warmed Noise suite snapshot (avoids per-conn resolve). */
+typedef struct duct_noise_resolved {
+    alignas(8) uint64_t words[duct_noise_resolved_words];
+} duct_noise_resolved_t;
 
 [[nodiscard]] bool
-duct_noise_compile_suite(duct_noise_compiled_t *out, const duct_noise_suite_t *suite,
+duct_noise_resolve_suite(duct_noise_resolved_t *out, const duct_noise_suite_t *suite,
                          duct_seal_framing_t framing);
-/** @brief Validate, warm up, and compile @p suite once into @p out, filling @p out_diag if non-null.
- *  Pass @p out to @ref duct_noise_vtbl_for_compiled and @c duct_noise_cfg_t::compiled for 1x total resolve. */
+/** @brief Validate, warm up, and snapshot @p suite once into @p out, filling @p out_diag if non-null.
+ *  Pass @p out to @ref duct_noise_vtbl_for_resolved and @c duct_noise_cfg_t::resolved for 1x total resolve. */
 [[nodiscard]] bool
-duct_noise_compile_suite_diag(duct_noise_compiled_t *out, const duct_noise_suite_t *suite,
+duct_noise_resolve_suite_diag(duct_noise_resolved_t *out, const duct_noise_suite_t *suite,
                               duct_seal_framing_t framing, duct_noise_diag_t *out_diag);
 [[nodiscard]] bool
-duct_noise_compile_pattern(duct_noise_compiled_t *out, duct_noise_pattern_t pattern,
+duct_noise_resolve_pattern(duct_noise_resolved_t *out, duct_noise_pattern_t pattern,
                            duct_seal_framing_t framing);
 [[nodiscard]] bool
-duct_noise_compile_pattern_diag(duct_noise_compiled_t *out, duct_noise_pattern_t pattern,
+duct_noise_resolve_pattern_diag(duct_noise_resolved_t *out, duct_noise_pattern_t pattern,
                                 duct_seal_framing_t framing, duct_noise_diag_t *out_diag);
 
-/** @brief Build a Noise vtbl from a pre-compiled @ref duct_noise_compiled_t without re-validating. */
+/** @brief Build a Noise vtbl from a pre-resolved @ref duct_noise_resolved_t without re-validating. */
 [[nodiscard]] bool
-duct_noise_vtbl_for_compiled(duct_seal_engine_vtbl_t *out, const duct_noise_compiled_t *compiled,
+duct_noise_vtbl_for_resolved(duct_seal_engine_vtbl_t *out, const duct_noise_resolved_t *resolved,
                              duct_seal_framing_t framing, size_t hs_budget, size_t hello_max);
 
 #ifndef __cplusplus
-/** @brief Type-dispatched @c duct_noise_compile entry point accepting @c (out, spec, framing[, out_diag]). */
-#define duct_noise_compile(out_, spec_, framing_, ...)                          \
+/** @brief Type-dispatched @c duct_noise_resolve entry point accepting @c (out, spec, framing[, out_diag]). */
+#define duct_noise_resolve(out_, spec_, framing_, ...)                          \
     ({                                                                          \
         duct_noise_diag_t *_nd[] = { nullptr __VA_OPT__(, __VA_ARGS__) };       \
         constexpr size_t _nnd = sizeof(_nd) / sizeof(_nd[0]);                   \
         static_assert(_nnd <= 2u,                                               \
-            "duct_noise_compile takes (out, spec, framing[, out_diag])");       \
+            "duct_noise_resolve takes (out, spec, framing[, out_diag])");       \
         (_Generic((spec_),                                                      \
-            duct_noise_pattern_t:              duct_noise_compile_pattern_diag, \
-            default:                           duct_noise_compile_suite_diag))  \
+            duct_noise_pattern_t:              duct_noise_resolve_pattern_diag, \
+            default:                           duct_noise_resolve_suite_diag))  \
             ((out_), (spec_), (framing_), _nnd == 2u ? _nd[1] : nullptr);       \
     })
 #endif
@@ -528,7 +528,7 @@ duct_noise_vtbl_for_pattern(duct_seal_engine_vtbl_t *out, duct_noise_pattern_t p
 
 #ifndef __cplusplus
 /** @brief Arity- and type-overloaded @c duct_noise_vtbl_for_suite entry point.
- *  Accepts @c (out, suite|compiled|cfg|pattern, framing[, hs_budget[, hello_max]]).
+ *  Accepts @c (out, suite|resolved|cfg|pattern, framing[, hs_budget[, hello_max]]).
  *  Omitted optional arguments default to 0, auto-sizing @c engine_hs_budget from the suite/config. */
 #define duct_noise_vtbl_for_suite(out, spec, framing, ...)                                          \
     ({                                                                                              \
@@ -539,8 +539,8 @@ duct_noise_vtbl_for_pattern(duct_seal_engine_vtbl_t *out, duct_noise_pattern_t p
         (_Generic((spec),                                                                           \
             const duct_noise_cfg_t *:          duct_noise_vtbl_for_cfg,                             \
             duct_noise_cfg_t *:                duct_noise_vtbl_for_cfg,                             \
-            const duct_noise_compiled_t *:     duct_noise_vtbl_for_compiled,                        \
-            duct_noise_compiled_t *:           duct_noise_vtbl_for_compiled,                        \
+            const duct_noise_resolved_t *:     duct_noise_vtbl_for_resolved,                        \
+            duct_noise_resolved_t *:           duct_noise_vtbl_for_resolved,                        \
             duct_noise_pattern_t:              duct_noise_vtbl_for_pattern,                         \
             default:                           (duct_noise_vtbl_for_suite)))                        \
             ((out), (spec), (framing), _nc >= 1u ? _nv[1] : 0u, _nc >= 2u ? _nv[2] : 0u);           \
@@ -569,7 +569,7 @@ duct_noise_hs_create(const duct_noise_suite_t *suite, duct_seal_framing_t framin
                      duct_view_cu8 mask_key, bool is_initiator, duct_view_cu8 prologue);
 
 duct_zero_regs duct_noise_hs_t *
-duct_noise_hs_create_compiled(const duct_noise_compiled_t *compiled,
+duct_noise_hs_create_resolved(const duct_noise_resolved_t *resolved,
                               size_t n_statics, const duct_noise_static_slot_t *statics,
                               size_t n_psks, const duct_view_cu8 *psks,
                               duct_view_cu8 mask_key, bool is_initiator, duct_view_cu8 prologue);

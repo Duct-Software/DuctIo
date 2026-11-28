@@ -735,42 +735,42 @@ bool duct_noise_suite_resolve(const duct_noise_suite_t *suite, duct_seal_framing
     return duct_noise_suite_resolve_diag(suite, framing, out, nullptr);
 }
 
-static bool s_compile_from_res(duct_noise_compiled_t *out, bool ok, const duct_noise_suite_res_t *su,
+static bool s_resolve_from_res(duct_noise_resolved_t *out, bool ok, const duct_noise_suite_res_t *su,
                                duct_noise_diag_t *out_diag)
 {
     duct_do_if(!ok, return false);
     if (!duct_noise_suite_warm_up(su))
         return s_diag_fail(out_diag, rc_not_supported, -1, -1, 0u, "suite primitive warm_up failed");
-    duct_do_if(!out, return s_diag_fail(out_diag, rc_invalid_arg, -1, -1, 0u, "out compiled buffer is null"));
+    duct_do_if(!out, return s_diag_fail(out_diag, rc_invalid_arg, -1, -1, 0u, "out resolved buffer is null"));
     memcpy(out->words, su, sizeof *su);
     return true;
 }
 
-bool duct_noise_compile_suite_diag(duct_noise_compiled_t *out, const duct_noise_suite_t *suite,
+bool duct_noise_resolve_suite_diag(duct_noise_resolved_t *out, const duct_noise_suite_t *suite,
                                    duct_seal_framing_t framing, duct_noise_diag_t *out_diag)
 {
     duct_noise_suite_res_t su;
     bool ok = duct_noise_suite_resolve_diag(suite, framing, &su, out_diag);
-    return s_compile_from_res(out, ok, &su, out_diag);
+    return s_resolve_from_res(out, ok, &su, out_diag);
 }
 
-bool duct_noise_compile_suite(duct_noise_compiled_t *out, const duct_noise_suite_t *suite,
+bool duct_noise_resolve_suite(duct_noise_resolved_t *out, const duct_noise_suite_t *suite,
                               duct_seal_framing_t framing)
 {
-    return duct_noise_compile_suite_diag(out, suite, framing, nullptr);
+    return duct_noise_resolve_suite_diag(out, suite, framing, nullptr);
 }
 
-bool duct_noise_compile_pattern_diag(duct_noise_compiled_t *out, duct_noise_pattern_t pattern,
+bool duct_noise_resolve_pattern_diag(duct_noise_resolved_t *out, duct_noise_pattern_t pattern,
                                      duct_seal_framing_t framing, duct_noise_diag_t *out_diag)
 {
     const duct_noise_suite_t suite = { .pattern = pattern };
-    return duct_noise_compile_suite_diag(out, &suite, framing, out_diag);
+    return duct_noise_resolve_suite_diag(out, &suite, framing, out_diag);
 }
 
-bool duct_noise_compile_pattern(duct_noise_compiled_t *out, duct_noise_pattern_t pattern,
+bool duct_noise_resolve_pattern(duct_noise_resolved_t *out, duct_noise_pattern_t pattern,
                                 duct_seal_framing_t framing)
 {
-    return duct_noise_compile_pattern_diag(out, pattern, framing, nullptr);
+    return duct_noise_resolve_pattern_diag(out, pattern, framing, nullptr);
 }
 
 bool duct_noise_suite_warm_up(const duct_noise_suite_res_t *su)
@@ -1534,10 +1534,10 @@ static duct_view_cu8 s_hs_mask_statics_view(const duct_noise_hs_t *hs, uint8_t m
 }
 
 duct_zero_regs duct_noise_hs_t *
-duct_noise_hs_create_resolved(const duct_noise_suite_res_t *su_in,
-                              size_t n_statics, const duct_noise_static_slot_t *statics,
-                              size_t n_psks, const duct_view_cu8 *psks,
-                              duct_view_cu8 mask_key, bool is_initiator, duct_view_cu8 prologue)
+duct_noise_hs_create_for_suite(const duct_noise_suite_res_t *su_in,
+                               size_t n_statics, const duct_noise_static_slot_t *statics,
+                               size_t n_psks, const duct_view_cu8 *psks,
+                               duct_view_cu8 mask_key, bool is_initiator, duct_view_cu8 prologue)
 {
     duct_do_if(!su_in || su_in->n_slots == 0u || su_in->n_slots > duct_noise_max_kex_slots,
                return nullptr);
@@ -1708,21 +1708,21 @@ duct_noise_hs_create(const duct_noise_suite_t *suite, duct_seal_framing_t framin
     duct_noise_suite_res_t su;
     bool resolved = duct_noise_suite_resolve(suite, framing, &su);
     duct_do_if(!resolved, return nullptr);
-    return duct_noise_hs_create_resolved(&su, n_statics, statics, n_psks, psks,
-                                         mask_key, is_initiator, prologue);
+    return duct_noise_hs_create_for_suite(&su, n_statics, statics, n_psks, psks,
+                                          mask_key, is_initiator, prologue);
 }
 
 duct_zero_regs duct_noise_hs_t *
-duct_noise_hs_create_compiled(const duct_noise_compiled_t *compiled,
+duct_noise_hs_create_resolved(const duct_noise_resolved_t *resolved,
                               size_t n_statics, const duct_noise_static_slot_t *statics,
                               size_t n_psks, const duct_view_cu8 *psks,
                               duct_view_cu8 mask_key, bool is_initiator, duct_view_cu8 prologue)
 {
-    duct_do_if(!compiled, return nullptr);
+    duct_do_if(!resolved, return nullptr);
     duct_noise_suite_res_t su;
-    memcpy(&su, compiled->words, sizeof su);
-    return duct_noise_hs_create_resolved(&su, n_statics, statics, n_psks, psks,
-                                         mask_key, is_initiator, prologue);
+    memcpy(&su, resolved->words, sizeof su);
+    return duct_noise_hs_create_for_suite(&su, n_statics, statics, n_psks, psks,
+                                          mask_key, is_initiator, prologue);
 }
 
 void duct_noise_hs_set_ss_cache(duct_noise_hs_t *hs, uint8_t *cache, size_t cache_len,
