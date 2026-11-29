@@ -824,8 +824,8 @@ int main(void)
 /* The crash-freeze handlers would swallow a sanitizer's own crash report:
  * GCC spells the build __SANITIZE_*__; a clang build answers __has_feature. */
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) \
-    && !(defined(__has_feature) && __has_feature(address_sanitizer)) \
-    && !(defined(__has_feature) && __has_feature(thread_sanitizer))
+    && !duct_has_feature(address_sanitizer) \
+    && !duct_has_feature(thread_sanitizer)
     signal(SIGSEGV, s_crash_freeze);
     signal(SIGABRT, s_crash_freeze);
     #ifndef _WIN32

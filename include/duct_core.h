@@ -280,6 +280,12 @@ duct_nonnull(1) void duct_logger_fini(const duct_logger_t *logger);
     #define duct_has_builtin(b) 0
 #endif
 
+#ifdef __has_feature
+    #define duct_has_feature(feature) __has_feature(feature)
+#else
+    #define duct_has_feature(feature) 0
+#endif
+
 /** @} */
 
 /** @brief Checked integer multiply / add / subtract.

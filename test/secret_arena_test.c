@@ -33,7 +33,7 @@
 /* GCC spells the sanitizer macro __SANITIZE_ADDRESS__; clang answers
  * __has_feature instead, and the arena's locked-page accounting reads true
  * only without either runtime. */
-#if defined(__SANITIZE_ADDRESS__) || (defined(__has_feature) && __has_feature(address_sanitizer))
+#if defined(__SANITIZE_ADDRESS__) || duct_has_feature(address_sanitizer)
 static constexpr bool sanitized = true;
 #else
 static constexpr bool sanitized = false;
@@ -135,7 +135,7 @@ static int t_threads(void)
 
 #ifdef __linux__
 /* The ThreadSanitizer runtime answers mlock with success and locks nothing. */
-#if defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer))
+#if defined(__SANITIZE_THREAD__) || duct_has_feature(thread_sanitizer)
 static constexpr bool lock_is_real = false;
 #else
 static constexpr bool lock_is_real = true;

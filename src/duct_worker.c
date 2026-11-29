@@ -8130,7 +8130,7 @@ void duct_worker_thread_entry(unsigned worker_id)
      * pool — stackless coros (calloc-backed) remain available. GCC spells
      * the build __SANITIZE_THREAD__; a clang build answers __has_feature. */
     unsigned stack_slots = duct_coro_stack_slots;
-#if defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer))
+#if defined(__SANITIZE_THREAD__) || duct_has_feature(thread_sanitizer)
     stack_slots = 0u;
 #endif
     if (stack_slots != 0u || duct_coro_sl_slots != 0u)

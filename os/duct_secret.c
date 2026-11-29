@@ -32,7 +32,7 @@ static_assert(s_classes < 1u << alloc_arena_bits, "a class number fits the arena
  *  its class at once, inside a mapping the sanitizer does not track. GCC spells the build
  *  __SANITIZE_ADDRESS__; a clang build answers __has_feature instead.
  */
-#if defined(__SANITIZE_ADDRESS__) || (defined(__has_feature) && __has_feature(address_sanitizer))
+#if defined(__SANITIZE_ADDRESS__) || duct_has_feature(address_sanitizer)
 static constexpr bool s_sanitized = true;
 #else
 static constexpr bool s_sanitized = false;
