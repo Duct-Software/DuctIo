@@ -1,9 +1,41 @@
 #include "duct_rio.h"
+#include "duct_conn.h"
+#include "duct_conn_block.h"
 #include "duct_io.h"
 #include "duct_listener.h"
+#include "duct_proto.h"
 #include "duct_relay.h"
+#include "duct_span.h"
 #include "duct_vmq.h"
+#include "duct_wfq_msg.h"
 #include "duct_xport.h"
+
+#include <string.h>
+
+/* RIO only supports single-buffer RIOSendEx without scatter/gather, so a listener
+ * qualifies only when every bound proto has an unsealed wire whose plain header
+ * is 0 bytes (packed record matches payload verbatim). */
+bool duct_rio_protos_ok(const duct_proto_t *const *protos, unsigned n)
+{
+    duct_do_if(!protos || !n, return false);
+    uint8_t hdr[wire_tx_hdr_max];
+    duct_frame_t plain = {};
+    for (unsigned i = 0u; i < n; ++i) {
+        auto proto = protos[i];
+        auto wire = proto ? duct_proto_cfg_of(proto)->wire : nullptr;
+        if (!wire || wire->unseal || !wire->pack_header)
+            return false;
+        if (wire->pack_header(wire, &plain, hdr) != 0u)
+            return false;
+    }
+    return true;
+}
+
+bool duct_rio_listener_ok(const duct_listener_t *listener)
+{
+    auto box = listener ? listener->box : nullptr;
+    return box && duct_rio_protos_ok(box->protos, box->n);
+}
 
 bool duct_rio_load(SOCKET probe, RIO_EXTENSION_FUNCTION_TABLE *out)
 {
@@ -348,85 +380,190 @@ void duct_rio_rx_dispatch(const RIO_EXTENSION_FUNCTION_TABLE *rio,
 
 typedef struct duct_rio_tx duct_rio_tx_t;
 
-/** @brief One send in flight, the context of its posted request. */
+/* One send in flight on a listener's RIO request queue. */
 struct duct_rio_tx_op {
-    duct_rio_tx_t *tx;  /**< The send state the descriptor belongs to. */
-    uint32_t       ref; /**< Reference of the TX slot the send reads from. */
+    duct_rio_tx_t *tx;
+    duct_span_t    span;       /* Pinned zero-copy span when active; zeroed for cold/empty. */
+    uint64_t       handle;     /* Origin conn handle word for settle gate + done_delta. */
+    uint32_t       slot;       /* Cold staging slot index, or treiber_empty. */
+    uint32_t       done_delta; /* fl_send_done count transferred out of the TX entry. */
 };
 
 static_assert(alignof(duct_rio_tx_op_t) > duct_rio_ctx_send_bit,
     "a send's context must leave duct_rio_ctx_send_bit free to tag");
 
-/** @brief One listener's RIO send state, stored in its @c dgram_tx_rio.
- *  The io thread alone touches it. The slots a send reads from belong to the listener's TX pools,
- *  which the state frees with itself.
- */
+/* Per-listener RIO send state owned by the IO thread until the last in-flight op settles. */
 struct duct_rio_tx {
-    RIO_RQ              rq;        /**< Request queue the sends post on. */
-    const RIO_EXTENSION_FUNCTION_TABLE *rio; /**< The table every send posts through. */
-    duct_listener_t    *listener;  /**< Listener whose outbox a completion drains again, read while @c closing is false. */
-    duct_x_slot_pool_t *pools;     /**< The listener's pair of TX slot pools. */
-    duct_ptr_t(duct_rio_tx_op_t) ops; /**< One descriptor per send in flight, @c duct_rio_tx_depth of them. */
-    duct_ptr_t(unsigned) free_stack; /**< Indices of the free descriptors. */
-    unsigned            free_count,  /**< Descriptors on @c free_stack. */
-                        inflight;    /**< Sends posted and not yet settled. */
-    bool                closing;   /**< The listener let go: the last settled send frees the state. */
+    RIO_RQ                              rq;
+    const RIO_EXTENSION_FUNCTION_TABLE *rio;
+    duct_listener_t                    *listener; /* nullptr once closing */
+    duct_ptr_t(struct sockaddr_storage) addrs;    /* Pre-registered peer address slots, one per op. */
+    RIO_BUFFERID                        addr_id;
+    duct_x_slot_pool_t                  cold;     /* Fallback registered pool for unregistered/static/preparse sends. */
+    duct_ptr_t(duct_rio_tx_op_t)        ops;
+    duct_ptr_t(unsigned)                free_stack;
+    unsigned                            free_count,
+                                        inflight;
 };
 
-/** @brief Argument of the send callback of one drain: the table and the state. */
+/* Callback context passed through duct_io_dgram_send_drain. */
 typedef struct {
     const RIO_EXTENSION_FUNCTION_TABLE *rio;
     duct_rio_tx_t                      *tx;
 } tx_post_t;
 
-/** @brief Free the send state with its TX slot pools and descriptors. */
+/* Release cold staging pool, registered address buffer and send descriptor arrays. */
 static void s_tx_release(duct_rio_tx_t *tx)
 {
-    duct_listener_tx_slots_free(tx->pools);
+    duct_x_slot_pool_free(&tx->cold);
+    if (duct_rio_buf_ok(tx->addr_id))
+        tx->rio->RIODeregisterBuffer(tx->addr_id);
+    duct_del(tx->addrs);
     duct_del(tx->ops);
     duct_del(tx->free_stack);
     duct_del(tx);
 }
 
-bool duct_rio_tx_create(const RIO_EXTENSION_FUNCTION_TABLE *rio, RIO_RQ rq, duct_listener_t *listener)
+bool duct_rio_tx_create(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_listener_t *listener)
 {
-    auto pools = listener->tx_slots;
-    duct_do_if(!pools, return false);
     duct_auto_del auto tx = duct_new(duct_rio_tx_t);
+    duct_auto_del auto addrs = duct_new(struct sockaddr_storage, duct_rio_tx_depth);
     duct_auto_del auto ops = duct_new(duct_rio_tx_op_t, duct_rio_tx_depth);
     duct_auto_del auto free_stack = duct_new(unsigned, duct_rio_tx_depth);
-    duct_do_if(!tx || !ops || !free_stack, return false);
-    duct_do_if(pools[0].lead < sizeof(struct sockaddr_storage), return false);
-    duct_do_if(!pools[0].hooks.up || !pools[1].hooks.up, return false);
+    duct_do_if(!tx || !addrs || !ops || !free_stack, return false);
+
+    RIO_BUFFERID addr_id = rio->RIORegisterBuffer(
+        (char *)duct_at(addrs), (DWORD)(duct_rio_tx_depth * sizeof(struct sockaddr_storage)));
+    duct_do_if(!duct_rio_buf_ok(addr_id), return false);
+
+    size_t resp_max = 0u;
+    if (listener->box)
+        for (unsigned i = 0u; i < listener->box->n; ++i) {
+            auto proto = listener->box->protos[i];
+            if (proto)
+                resp_max = duct_max(resp_max, duct_proto_cfg_of(proto)->max_response);
+        }
+    uint32_t cold_cap = (uint32_t)duct_min(
+        resp_max ? duct_max(resp_max, (size_t)kbytes(2u)) : (size_t)duct_udp4_payload_max,
+        (size_t)duct_udp4_payload_max);
+    uint32_t slot_bytes = (uint32_t)duct_align_up(
+        duct_x_slot_span_bytes(0u, 0u, cold_cap), duct_cacheline_size);
+    if (!duct_x_slot_pool_init(&tx->cold, duct_rio_tx_depth, slot_bytes,
+                               0u, 0u, 4u, duct_rio_slot_hooks(rio))) {
+        duct_x_slot_pool_free(&tx->cold);
+        rio->RIODeregisterBuffer(addr_id);
+        return false;
+    }
+    duct_x_slot_pool_engage(&tx->cold);
+
     for (unsigned i = 0u; i < duct_rio_tx_depth; ++i)
         duct_at(free_stack)[i] = i;
     tx->rio = rio;
-    tx->rq = rq;
     tx->listener = listener;
-    tx->pools = pools;
+    tx->addrs = duct_move(addrs);
+    tx->addr_id = addr_id;
     tx->free_count = duct_rio_tx_depth;
     tx->ops = duct_move(ops);
     tx->free_stack = duct_move(free_stack);
-    listener->dgram_tx_rio = duct_move(tx);
+    listener->dgram_tx_reg = duct_move(tx);
     return true;
+}
+
+void duct_rio_tx_arm(duct_listener_t *listener, RIO_RQ rq)
+{
+    ((duct_rio_tx_t *)listener->dgram_tx_reg)->rq = rq;
 }
 
 void duct_rio_tx_free(duct_listener_t *listener)
 {
-    auto tx = (duct_rio_tx_t *)listener->dgram_tx_rio;
-    listener->dgram_tx_rio = nullptr;
-    listener->tx_slots = nullptr;
-    tx->closing = true;
+    auto tx = (duct_rio_tx_t *)listener->dgram_tx_reg;
+    listener->dgram_tx_reg = nullptr;
+    tx->listener = nullptr;
     if (!tx->inflight)
         s_tx_release(tx);
 }
 
-/** @brief Post the slot of one queued entry as a RIOSendEx.
- *  The send callback of @ref duct_io_dgram_send_drain. Writes the peer address into the slot's
- *  lead and sends the payload from the slot's registered chunk. A post the system refuses returns
- *  the slot at once, and the entry is spent either way.
- *  @return false when no descriptor is free, which leaves the entry queued.
- */
+/* Resolve a zero-copy span pointing into a RIO-registered substrate (conn OLB rx block,
+ * engaged rx_slot pool chunk, or a static span inside a conn block) into a single
+ * RIO_BUF slice; returns false for cold copy. */
+static bool s_rio_span_buf(const duct_span_t *span, RIO_BUF *out)
+{
+    uint32_t blen = duct_span_len(span);
+    switch (duct_span_kind_of(span)) {
+    case span_rx: {
+        auto conn = (const duct_conn_t *)duct_span_base(span);
+        auto id = (RIO_BUFFERID)duct_conn_mem_cookie(conn);
+        duct_do_if(!duct_rio_buf_ok(id), return false);
+        *out = (RIO_BUF){
+            .BufferId = id,
+            .Offset = (ULONG)(duct_conn_page0() + duct_span_off(span)),
+            .Length = blen,
+        };
+        return true;
+    }
+    case span_ptr: {
+        void *base = duct_span_base(span);
+        duct_do_if(!duct_x_slot_obj_is(base), return false);
+        auto pool = duct_x_slot_pool_of(base);
+        duct_do_if(!pool->hooks.up, return false);
+        uint32_t idx = duct_x_slot_index(pool, base);
+        auto id = (RIO_BUFFERID)duct_x_slot_cookie(pool, idx);
+        duct_do_if(!duct_rio_buf_ok(id), return false);
+        size_t slot_off = (size_t)((const uint8_t *)base - duct_x_slot_data(pool, idx))
+                        + duct_span_off(span);
+        *out = (RIO_BUF){
+            .BufferId = id,
+            .Offset = (ULONG)(duct_x_slot_chunk_off(pool, idx) + slot_off),
+            .Length = blen,
+        };
+        return true;
+    }
+    default: {
+        duct_do_if(duct_span_kind_of(span) != span_static, return false);
+        auto base = (const uint8_t *)duct_span_base(span);
+        auto conn = duct_conn_block_of(base);
+        duct_do_if(!conn, return false);
+        auto id = (RIO_BUFFERID)duct_conn_mem_cookie(conn);
+        duct_do_if(!duct_rio_buf_ok(id), return false);
+        *out = (RIO_BUF){
+            .BufferId = id,
+            .Offset = (ULONG)((uintptr_t)base - (uintptr_t)conn + duct_span_off(span)),
+            .Length = blen,
+        };
+        return true;
+    }
+    }
+}
+
+static void s_rio_op_drop(duct_rio_tx_t *tx, duct_rio_tx_op_t *op)
+{
+    if (op->slot != treiber_empty)
+        duct_x_slot_release(&tx->cold, op->slot);
+    else if (op->span.tagged_base)
+        duct_span_payload_drop(&op->span);
+}
+
+/* Format peer address into pre-registered slot @p op_idx and issue RIOSendEx. */
+static bool s_rio_post_send(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_rio_tx_t *tx,
+                            unsigned op_idx, const duct_peer_t *peer, RIO_BUF data_buf)
+{
+    duct_discard duct_io_sockaddr_from_peer(peer, &duct_at(tx->addrs)[op_idx]);
+    RIO_BUF addr_buf = {
+        .BufferId = tx->addr_id,
+        .Offset = (ULONG)(op_idx * sizeof(struct sockaddr_storage)),
+        .Length = sizeof(struct sockaddr_storage),
+    };
+    auto op = &duct_at(tx->ops)[op_idx];
+    if (!rio->RIOSendEx(tx->rq, &data_buf, 1u, nullptr, &addr_buf,
+                        nullptr, nullptr, 0u, duct_rio_ctx_send(op)))
+        return false;
+    --tx->free_count;
+    ++tx->inflight;
+    return true;
+}
+
+/* Post one outbox descriptor entry over RIOSendEx (zero-copy when registered, cold slot otherwise);
+ * returns 0 only when TX descriptors are exhausted so the entry stays queued. */
 static unsigned s_tx_post(void *arg, const duct_dgram_tx_entry_t *const *entries,
                           [[maybe_unused]] unsigned n)
 {
@@ -435,76 +572,105 @@ static unsigned s_tx_post(void *arg, const duct_dgram_tx_entry_t *const *entries
     auto post = (tx_post_t *)arg;
     auto tx = post->tx;
     duct_do_if(!tx->free_count, return 0u);
-    uint32_t ref = entry->staged.slot,
-             idx = ref & ~duct_x_slot_ref_large;
-    auto pool = duct_x_slot_ref_pool(tx->pools, ref);
-    duct_discard duct_io_sockaddr_from_peer(&entry->peer,
-                                            (struct sockaddr_storage *)duct_x_slot_data(pool, idx));
-    RIO_BUF data_buf = s_slot_buf(pool, idx, pool->payload_off, entry->staged.len);
-    RIO_BUF addr_buf = s_slot_buf(pool, idx, 0u, sizeof(struct sockaddr_storage));
-    auto op = &duct_at(tx->ops)[duct_at(tx->free_stack)[tx->free_count - 1u]];
-    *op = (duct_rio_tx_op_t){ .tx = tx, .ref = ref };
-    BOOL rc = post->rio->RIOSendEx(tx->rq, &data_buf, 1u, nullptr, &addr_buf,
-        nullptr, nullptr, 0u, duct_rio_ctx_send(op));
-    if (rc) {
-        --tx->free_count;
-        ++tx->inflight;
-    } else
-        duct_x_slot_put(tx->pools, ref);
+
+    duct_span_t span;
+    memcpy(&span, entry->desc + dgram_tx_desc_half, sizeof span);
+    uint32_t hlen = duct_span_hdr_len(&span);
+    uint32_t blen = duct_span_len(&span);
+    uint32_t dd = duct_span_done_delta(&span);
+    uint32_t total = hlen + blen;
+
+    RIO_BUF data_buf;
+    uint32_t cold_slot = treiber_empty;
+    if (hlen == 0u && blen > 0u && s_rio_span_buf(&span, &data_buf)) {
+        /* Hot registered zero-copy path: span stays pinned until completion. */
+    } else if (total == 0u) {
+        data_buf = (RIO_BUF){ .BufferId = tx->addr_id, .Offset = 0u, .Length = 0u };
+        duct_span_payload_drop(&span);
+        span = (duct_span_t){};
+    } else {
+        cold_slot = total <= duct_x_slot_cap(&tx->cold)
+                  ? duct_x_slot_acquire(&tx->cold) : treiber_empty;
+        if (cold_slot == treiber_empty) {
+            duct_span_payload_drop(&span);
+            duct_io_dgram_tx_settle(entry->handle, dd);
+            return 1u;
+        }
+        uint8_t *dst = duct_x_slot_payload(&tx->cold, cold_slot);
+        if (hlen)
+            memcpy(dst, entry->desc, hlen);
+        if (blen)
+            memcpy(dst + hlen, duct_span_body(&span).data, blen);
+        duct_span_payload_drop(&span);
+        span = (duct_span_t){};
+        data_buf = s_slot_buf(&tx->cold, cold_slot, tx->cold.payload_off, total);
+    }
+
+    unsigned op_idx = duct_at(tx->free_stack)[tx->free_count - 1u];
+    auto op = &duct_at(tx->ops)[op_idx];
+    *op = (duct_rio_tx_op_t){
+        .tx = tx,
+        .span = span,
+        .handle = entry->handle,
+        .slot = cold_slot,
+        .done_delta = dd,
+    };
+    if (!s_rio_post_send(post->rio, tx, op_idx, &entry->peer, data_buf)) {
+        s_rio_op_drop(tx, op);
+        duct_io_dgram_tx_settle(entry->handle, dd);
+    }
     return 1u;
 }
 
 void duct_rio_tx_drain(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_listener_t *listener)
 {
-    tx_post_t post = { .rio = rio, .tx = (duct_rio_tx_t *)listener->dgram_tx_rio };
+    tx_post_t post = { .rio = rio, .tx = (duct_rio_tx_t *)listener->dgram_tx_reg };
     duct_io_dgram_send_drain(listener, s_tx_post, &post, 1u);
 }
 
 bool duct_rio_tx_send(const duct_listener_t *listener, const duct_peer_t *peer, duct_view_u8 payload)
 {
-    auto tx = (duct_rio_tx_t *)listener->dgram_tx_rio;
-    duct_do_if(!tx || tx->closing || !tx->free_count, return false);
-    duct_do_if(!duct_x_slot_fits(tx->pools, payload.size), return false);
-    uint32_t ref = duct_x_slot_take(tx->pools, payload.size);
-    duct_do_if(ref == treiber_empty, return false);
-    uint32_t idx = ref & ~duct_x_slot_ref_large;
-    auto pool = duct_x_slot_ref_pool(tx->pools, ref);
-    duct_discard duct_io_sockaddr_from_peer(peer,
-                                            (struct sockaddr_storage *)duct_x_slot_data(pool, idx));
-    memcpy(duct_x_slot_payload(pool, idx), payload.data, payload.size);
-    RIO_BUF data_buf = s_slot_buf(pool, idx, pool->payload_off, (ULONG)payload.size),
-            addr_buf = s_slot_buf(pool, idx, 0u, sizeof(struct sockaddr_storage));
-    auto op = &duct_at(tx->ops)[duct_at(tx->free_stack)[tx->free_count - 1u]];
-    *op = (duct_rio_tx_op_t){ .tx = tx, .ref = ref };
-    BOOL rc = tx->rio->RIOSendEx(tx->rq, &data_buf, 1u, nullptr, &addr_buf,
-        nullptr, nullptr, 0u, duct_rio_ctx_send(op));
-    if (!rc) {
-        duct_x_slot_put(tx->pools, ref);
+    auto tx = (duct_rio_tx_t *)listener->dgram_tx_reg;
+    duct_do_if(!tx || !tx->listener || !tx->free_count, return false);
+    duct_do_if(payload.size > duct_x_slot_cap(&tx->cold), return false);
+    uint32_t cold_slot = duct_x_slot_acquire(&tx->cold);
+    duct_do_if(cold_slot == treiber_empty, return false);
+
+    if (payload.size)
+        memcpy(duct_x_slot_payload(&tx->cold, cold_slot), payload.data, payload.size);
+    RIO_BUF data_buf = payload.size
+        ? s_slot_buf(&tx->cold, cold_slot, tx->cold.payload_off, (ULONG)payload.size)
+        : (RIO_BUF){ .BufferId = tx->addr_id, .Offset = 0u, .Length = 0u };
+    unsigned op_idx = duct_at(tx->free_stack)[tx->free_count - 1u];
+    duct_at(tx->ops)[op_idx] = (duct_rio_tx_op_t){ .tx = tx, .slot = cold_slot };
+    if (!s_rio_post_send(tx->rio, tx, op_idx, peer, data_buf)) {
+        duct_x_slot_release(&tx->cold, cold_slot);
         return false;
     }
-    --tx->free_count;
-    ++tx->inflight;
     return true;
 }
 
-/** @brief Settle a completed send: return its descriptor and its slot.
- *  The last settled send of a closing state frees it; a live state drains its listener's outbox
- *  again when @p redrain, so a backlog deeper than the send depth refills as each send completes.
- */
-static void s_tx_settle(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_rio_tx_op_t *op, bool redrain)
+/* Retire one completed TX op, release its cold slot or zero-copy span pin, advance
+ * done/gate state, and return the live owning listener (or nullptr when closing). */
+static duct_listener_t *s_tx_settle(duct_rio_tx_op_t *op)
 {
     auto tx = op->tx;
+    uint64_t hw = op->handle;
+    uint32_t dd = op->done_delta;
+    s_rio_op_drop(tx, op);
     duct_at(tx->free_stack)[tx->free_count++] = (unsigned)(op - duct_at(tx->ops));
-    duct_x_slot_put(tx->pools, op->ref);
-    if (--tx->inflight == 0u && tx->closing)
+    duct_io_dgram_tx_settle(hw, dd);
+    auto listener = tx->listener;
+    if (--tx->inflight == 0u && !listener)
         s_tx_release(tx);
-    else if (redrain && !tx->closing)
-        duct_rio_tx_drain(rio, tx->listener);
+    return listener;
 }
 
 void duct_rio_tx_complete(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_rio_tx_op_t *op)
 {
-    s_tx_settle(rio, op, true);
+    auto listener = s_tx_settle(op);
+    if (listener)
+        duct_rio_tx_drain(rio, listener);
 }
 
 /* Both loops below batch, and a completion they hand on can free the ring or
@@ -542,7 +708,7 @@ void duct_rio_cq_flush(const RIO_EXTENSION_FUNCTION_TABLE *rio, RIO_CQ cq)
         for (ULONG i = 0u; i < n; ++i) {
             auto ctx = results[i].RequestContext;
             if (duct_rio_ctx_is_send(ctx)) {
-                s_tx_settle(rio, (duct_rio_tx_op_t *)duct_rio_ctx_slot(ctx), false);
+                duct_discard s_tx_settle((duct_rio_tx_op_t *)duct_rio_ctx_slot(ctx));
                 continue;
             }
             duct_rio_rx_dispatch(rio, (duct_rio_rx_slot_t *)duct_rio_ctx_slot(ctx),

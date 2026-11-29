@@ -29,9 +29,10 @@ static_assert(s_classes < 1u << alloc_arena_bits, "a class number fits the arena
 
 /** @brief Set in a build with AddressSanitizer, which keeps every secret on the heap.
  *  The sanitizer tracks a heap block and reports its use after the release; a slot goes back to
- *  its class at once, inside a mapping the sanitizer does not track.
+ *  its class at once, inside a mapping the sanitizer does not track. GCC spells the build
+ *  __SANITIZE_ADDRESS__; a clang build answers __has_feature instead.
  */
-#ifdef __SANITIZE_ADDRESS__
+#if defined(__SANITIZE_ADDRESS__) || (defined(__has_feature) && __has_feature(address_sanitizer))
 static constexpr bool s_sanitized = true;
 #else
 static constexpr bool s_sanitized = false;

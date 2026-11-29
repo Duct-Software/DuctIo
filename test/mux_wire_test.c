@@ -375,14 +375,14 @@ static const char *sc_dgram_runt(void)
 
 static const char *sc_bounds(void)
 {
-    auto too_big = duct_wire_create_mux(0x1000000u);
-    if (too_big) {
-        duct_wire_destroy(too_big);
-        return "a max_frame past the 24-bit length field was accepted";
+    auto past_ceiling = duct_wire_create_mux(duct_frame_ceiling + 1u);
+    if (past_ceiling) {
+        duct_wire_destroy(past_ceiling);
+        return "a max_frame past the declared ceiling was accepted";
     }
-    auto ok = duct_wire_create_mux(0xFFFFFFu);
+    auto ok = duct_wire_create_mux(duct_frame_ceiling);
     if (!ok)
-        return "the largest encodable max_frame was refused";
+        return "the declared ceiling itself was refused";
     duct_wire_destroy(ok);
 
     auto no_room = duct_wire_create_mux_dgram(mux_dgram_hdr);

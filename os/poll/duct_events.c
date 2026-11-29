@@ -385,6 +385,19 @@ duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
     return (duct_x_slot_hooks_t){};
 }
 
+bool duct_events_dgram_sock_registered([[maybe_unused]] const struct duct_proto *const *protos,
+                                       [[maybe_unused]] unsigned n)
+{
+    return false;
+}
+
+bool duct_events_dgram_reply([[maybe_unused]] const duct_listener_t *listener,
+                             [[maybe_unused]] const duct_peer_t *peer,
+                             [[maybe_unused]] duct_view_u8 payload)
+{
+    return false;
+}
+
 #ifdef _WIN32
 bool duct_events_rio_available(void)
 {

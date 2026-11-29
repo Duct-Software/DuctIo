@@ -6,6 +6,10 @@ add_executable(ductio_example_dual_transport_echo dual_transport_echo.c)
 target_link_libraries(ductio_example_dual_transport_echo PRIVATE DuctIo::ductio)
 target_compile_features(ductio_example_dual_transport_echo PRIVATE c_std_23)
 
+add_executable(ductio_example_relay_chain relay_chain.c)
+target_link_libraries(ductio_example_relay_chain PRIVATE DuctIo::ductio)
+target_compile_features(ductio_example_relay_chain PRIVATE c_std_23)
+
 # Uses the internal Noise handshake primitives, so it includes src/include.
 if(DUCT_WITH_NOISE AND DUCT_WITH_OPENSSL)
     add_executable(ductio_example_noise_register noise_register_service.c)

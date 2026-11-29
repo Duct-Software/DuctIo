@@ -158,23 +158,24 @@ typedef struct {
     OVERLAPPED         ov;
     uint64_t           packed;
     iocp_dgram_tx_t   *st;
-    uint32_t           refs[duct_x_gso_segs_max];
+    duct_span_t        spans[duct_x_gso_segs_max];
+    uint64_t           handles[duct_x_gso_segs_max];
+    uint8_t            hdrs[duct_x_gso_segs_max][wire_tx_hdr_max];
     uint8_t            nrefs;
 } iocp_dgram_tx_ctl_t;
 
 static constexpr unsigned iocp_dgram_tx_pool_depth = 64u;
 
 struct iocp_dgram_tx {
-    duct_listener_t                *listener;
-    duct_x_slot_pool_t             *pools;
+    duct_listener_t                *listener; /* nullptr once closing */
     duct_ptr_t(iocp_dgram_tx_ctl_t) ctls;
     unsigned                       *free_stack,
                                     free_count,
                                     inflight;
-    bool                            closing;
 };
 
-static void s_dgram_tx_settle(iocp_dgram_tx_ctl_t *ctl, bool redrain);
+static bool s_iocp_dgram_tx_alloc(duct_listener_t *listener);
+static iocp_dgram_tx_t *s_dgram_tx_settle(iocp_dgram_tx_ctl_t *ctl);
 
 /** @brief Resolve @p op's OLB header from its embedded address. */
 static inline duct_olb_hdr_t *s_op_hdr(iocp_op_t *op)
@@ -471,7 +472,7 @@ static void s_drain_completions(duct_events_env_t *env, bool armed)
                     /* Pool freed by duct_listener_destroy right after this
                      * drain returns — let it land and do nothing, no
                      * re-drain (the listener is going away). */
-                    s_dgram_tx_settle((iocp_dgram_tx_ctl_t *)op, false);
+                    duct_discard s_dgram_tx_settle((iocp_dgram_tx_ctl_t *)op);
                     break;
                 case iocp_op_rio:
                     duct_rio_cq_flush(s_rio,env->rio_cq);
@@ -806,22 +807,28 @@ static bool s_rio_dgram_init(duct_events_env_t *env, listener_ctx_t *ctx)
     duct_do_if(!ring, return false);
     ctx->rio_rx = ring;
 
+    bool has_tx = ctx->listener->dgram_tx_outbox != nullptr;
+    if (has_tx && !duct_rio_tx_create(s_rio, ctx->listener))
+        goto fail_rx;
+
     unsigned depth = duct_rio_rx_depth(ring);
     DWORD need = depth + duct_rio_tx_depth;
     /* Must match RIOCreateRequestQueue's own MaxOutstandingReceive +
      * MaxOutstandingSend below -- duct_rio_cq_ensure trusts need to
      * already reflect what that call is about to spend. */
     bool sized = duct_rio_cq_ensure(s_rio,env->rio_cq, &env->rio_cq_depth, &env->rio_cq_used, need);
-    duct_do_if(!sized, goto fail);
+    duct_do_if(!sized, goto fail_tx);
     RIO_RQ rq = s_rio->RIOCreateRequestQueue(ctx->listener->listen_fd,
         depth, 1u, duct_rio_tx_depth, 1u, env->rio_cq, env->rio_cq, ctx);
-    duct_do_if(!rq, goto fail);
+    duct_do_if(!rq, goto fail_tx);
     duct_rio_rx_arm(ring, rq);
-    duct_do_if(!ctx->listener->dgram_tx_outbox, return true);
-    bool ok = duct_rio_tx_create(s_rio, rq, ctx->listener);
-    duct_do_if(!ok, goto fail);
+    if (has_tx)
+        duct_rio_tx_arm(ctx->listener, rq);
     return true;
-fail:
+fail_tx:
+    if (has_tx)
+        duct_rio_tx_free(ctx->listener);
+fail_rx:
     duct_rio_rx_destroy(s_rio,ring);
     ctx->rio_rx = nullptr;
     return false;
@@ -840,8 +847,14 @@ static bool s_listener_create(duct_events_env_t *env, duct_sock_t fd,
     duct_do_if(iocp == nullptr, return false);
     auto ctx = s_listener_ctx_new(listener);
     duct_do_if(!ctx, return false);
-    bool use_rio = listener->xport_type == x_udp && listener->dgram_tx_outbox && s_rio;
-    bool ok = !use_rio || s_rio_dgram_init(env, ctx);
+    bool use_rio = listener->xport_type == x_udp && listener->dgram_tx_outbox
+                && s_rio && duct_rio_listener_ok(listener);
+    bool ok = true;
+    if (use_rio && !s_rio_dgram_init(env, ctx)) {
+        /* Degrade per-socket cleanly to plain overlapped WSASendMsg/WSARecvFrom. */
+        use_rio = false;
+        ok = s_iocp_dgram_tx_alloc(listener);
+    }
     if (ok && listener->xport_type == x_udp && !use_rio) {
         ctx->rx_slot = duct_x_slot_acquire(ctx->rx_pool);
         if (ctx->rx_slot == treiber_empty) {
@@ -1114,82 +1127,88 @@ void duct_events_listener_rx_interest(duct_events_env_t *env, duct_listener_t *l
 
 static void s_dgram_tx_release(iocp_dgram_tx_t *st)
 {
-    duct_listener_tx_slots_free(st->pools);
     duct_del(st->ctls);
     duct_del(st->free_stack);
     duct_del(st);
 }
 
-bool duct_events_dgram_tx_pool_alloc(duct_listener_t *listener)
+static bool s_iocp_dgram_tx_alloc(duct_listener_t *listener)
 {
-    if (!listener->dgram_tx_outbox)
-        return true;
-    bool made = duct_listener_tx_slots_new(listener, sizeof(struct sockaddr_storage),
-                                           iocp_dgram_tx_pool_depth);
-    duct_do_if(!made, return false);
-    if (s_rio)
-        return true;
+    duct_do_if(listener->dgram_tx_pool, return true);
     duct_auto_del auto st = duct_new(iocp_dgram_tx_t);
     duct_auto_del auto ctls = duct_new(iocp_dgram_tx_ctl_t, iocp_dgram_tx_pool_depth);
     duct_auto_del auto free_stack = duct_at(duct_new(unsigned, iocp_dgram_tx_pool_depth));
-    duct_do_if(!st || !ctls || !free_stack,
-        duct_listener_tx_slots_free(listener->tx_slots);
-        listener->tx_slots = nullptr;
-        return false
-    );
+    duct_do_if(!st || !ctls || !free_stack, return false);
     for (unsigned i = 0u; i < iocp_dgram_tx_pool_depth; ++i)
         free_stack[i] = i;
     st->free_count = iocp_dgram_tx_pool_depth;
     st->listener = listener;
-    st->pools = listener->tx_slots;
     st->ctls = duct_move(ctls);
     st->free_stack = duct_move(free_stack);
     listener->dgram_tx_pool = duct_move(st);
     return true;
 }
 
+bool duct_events_dgram_tx_pool_alloc(duct_listener_t *listener)
+{
+    if (!listener->dgram_tx_outbox)
+        return true;
+    listener->flags = duct_or(listener->flags, fl_listener_async_outbox);
+    if (s_rio && duct_rio_listener_ok(listener))
+        return true;
+    return s_iocp_dgram_tx_alloc(listener);
+}
+
 void duct_events_dgram_tx_pool_free(duct_listener_t *listener)
 {
-    if (listener->dgram_tx_rio) {
+    listener->flags = duct_and(listener->flags, duct_not(fl_listener_async_outbox));
+    if (listener->dgram_tx_reg) {
         duct_rio_tx_free(listener);
         return;
     }
-    auto pools = listener->tx_slots;
     auto st = (iocp_dgram_tx_t *)listener->dgram_tx_pool;
-    listener->tx_slots = nullptr;
     listener->dgram_tx_pool = nullptr;
-    if (!pools)
-        return;
-    if (!st) {
-        duct_listener_tx_slots_free(pools);
-        return;
-    }
-    st->closing = true;
+    duct_do_if(!st, return);
     st->listener = nullptr;
     if (!st->inflight)
         s_dgram_tx_release(st);
+}
+
+static void s_dgram_tx_span_settle(duct_span_t *span, uint64_t handle)
+{
+    uint32_t dd = duct_span_done_delta(span);
+    duct_span_payload_drop(span);
+    duct_io_dgram_tx_settle(handle, dd);
 }
 
 static unsigned s_dgram_tx_post(void *arg, const duct_dgram_tx_entry_t *const *entries, unsigned n)
 {
     auto st = (iocp_dgram_tx_t *)arg;
     duct_do_if(!st->free_count, return 0u);
-    auto pools = st->pools;
     bool gso_ok = duct_x_has_gso()
         && !atomic_load_explicit(&st->listener->dgram_tx_gso_off, memory_order_relaxed);
-    duct_dgram_out_t msgs[duct_x_gso_segs_max];
-    unsigned scan = gso_ok ? n : 1u;
-    for (unsigned i = 0u; i < scan; ++i) {
-        auto data = duct_x_slot_span(pools, entries[i]->staged.slot);
-        msgs[i] = (duct_dgram_out_t){
-            .peer = entries[i]->peer,
-            .body = { .data = data.data, .size = entries[i]->staged.len },
-        };
-    }
-    unsigned group = gso_ok && scan > 1u ? duct_x_gso_group(msgs, scan) : 1u;
     unsigned at = st->free_stack[--st->free_count];
     auto ctl = &duct_at(st->ctls)[at];
     *ctl = (iocp_dgram_tx_ctl_t){ .packed = s_tag_pack(iocp_op_dgram_tx, nullptr), .st = st };
+
+    duct_dgram_out_t msgs[duct_x_gso_segs_max];
+    unsigned scan = gso_ok ? n : 1u;
+    for (unsigned i = 0u; i < scan; ++i) {
+        duct_span_t span;
+        memcpy(&span, entries[i]->desc + dgram_tx_desc_half, sizeof span);
+        ctl->spans[i] = span;
+        ctl->handles[i] = entries[i]->handle;
+        size_t hlen = duct_span_hdr_len(&span);
+        if (hlen)
+            memcpy(ctl->hdrs[i], entries[i]->desc, hlen);
+        msgs[i] = (duct_dgram_out_t){
+            .peer = entries[i]->peer,
+            .local = entries[i]->local,
+            .hdr = { .data = hlen ? ctl->hdrs[i] : nullptr, .size = hlen },
+            .body = duct_span_body(&ctl->spans[i]),
+        };
+    }
+    unsigned group = gso_ok && scan > 1u ? duct_x_gso_group(msgs, scan) : 1u;
 
     duct_x_gso_msg_t msg;
     int err = s_tx_post_err(WSASendMsg(st->listener->listen_fd,
@@ -1206,12 +1225,10 @@ static unsigned s_dgram_tx_post(void *arg, const duct_dgram_tx_entry_t *const *e
     }
     if (err != NO_ERROR) {
         st->free_stack[st->free_count++] = at;
-        duct_x_slot_put(pools, entries[0]->staged.slot);
+        s_dgram_tx_span_settle(&ctl->spans[0], ctl->handles[0]);
         return 1u;
     }
     ctl->nrefs = (uint8_t)group;
-    for (unsigned i = 0u; i < group; ++i)
-        ctl->refs[i] = entries[i]->staged.slot;
     ++st->inflight;
     return group;
 }
@@ -1221,22 +1238,22 @@ static void s_dgram_tx_drain(iocp_dgram_tx_t *st)
     duct_io_dgram_send_drain(st->listener, s_dgram_tx_post, st, (unsigned)duct_x_gso_segs_max);
 }
 
-static void s_dgram_tx_settle(iocp_dgram_tx_ctl_t *ctl, bool redrain)
+static iocp_dgram_tx_t *s_dgram_tx_settle(iocp_dgram_tx_ctl_t *ctl)
 {
     auto st = ctl->st;
     st->free_stack[st->free_count++] = (unsigned)(ctl - duct_at(st->ctls));
     for (unsigned i = 0u; i < ctl->nrefs; ++i)
-        duct_x_slot_put(st->pools, ctl->refs[i]);
-    if (--st->inflight == 0u && st->closing)
+        s_dgram_tx_span_settle(&ctl->spans[i], ctl->handles[i]);
+    auto live = st->listener ? st : nullptr;
+    if (--st->inflight == 0u && !live)
         s_dgram_tx_release(st);
-    else if (redrain && !st->closing)
-        s_dgram_tx_drain(st);
+    return live;
 }
 
 bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env, duct_listener_t *listener)
 {
     duct_do_if(!listener->dgram_tx_outbox, return true);
-    if (listener->dgram_tx_rio) {
+    if (listener->dgram_tx_reg) {
         duct_rio_tx_drain(s_rio,listener);
         return true;
     }
@@ -1249,6 +1266,19 @@ bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env, duct_lis
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
 {
     return s_rio ? duct_rio_slot_hooks(s_rio) : (duct_x_slot_hooks_t){};
+}
+
+bool duct_events_dgram_sock_registered(const struct duct_proto *const *protos, unsigned n)
+{
+    return s_rio && duct_rio_protos_ok(protos, n);
+}
+
+bool duct_events_dgram_reply(const duct_listener_t *listener,
+                             const duct_peer_t *peer, duct_view_u8 payload)
+{
+    if (!listener->dgram_tx_reg)
+        return false;
+    return duct_rio_tx_send(listener, peer, payload);
 }
 
 /** @brief Result of a read that returned no bytes, by its @p status.
@@ -1472,9 +1502,12 @@ static inline void s_on_completion(duct_events_env_t *env, OVERLAPPED_ENTRY *ent
                 : s_on_accept_completion(ctx, entries[i].Internal);
         }
         break;
-    case iocp_op_dgram_tx:
-        s_dgram_tx_settle((iocp_dgram_tx_ctl_t *)op, true);
+    case iocp_op_dgram_tx: {
+        auto live = s_dgram_tx_settle((iocp_dgram_tx_ctl_t *)op);
+        if (live)
+            s_dgram_tx_drain(live);
         break;
+    }
     case iocp_op_rio:
         duct_rio_cq_drain(s_rio,env->rio_cq);
         break;

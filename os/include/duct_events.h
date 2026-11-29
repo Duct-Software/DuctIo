@@ -274,6 +274,14 @@ duct_events_dgram_tx_kick(duct_events_env_t *env, duct_listener_t *listener);
  */
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void);
 
+struct duct_proto;
+/* True if shared datagram sockets for @p protos qualify for backend kernel-registered I/O. */
+bool duct_events_dgram_sock_registered(const struct duct_proto *const *protos, unsigned n);
+
+/* Send a pre-parse reply on @p listener through backend-registered TX if active; false falls back to plain send. */
+bool duct_events_dgram_reply(const duct_listener_t *listener,
+                             const duct_peer_t *peer, duct_view_u8 payload);
+
 /**
  *  @name Upcalls
  *  Called by events backend to report meaningful I/O observations.

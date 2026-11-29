@@ -61,6 +61,12 @@ static constexpr uint32_t lp_bit_fin  = 1u << 31;
 static constexpr uint32_t lp_bit_rst  = 1u << 30;
 static constexpr uint32_t lp_bit_gso  = 1u << 29;
 static constexpr uint32_t lp_len_mask = lp_bit_gso - 1u;
+
+static_assert(duct_frame_ceiling <= lp_len_mask,
+              "DUCT_CONN_FRAME_MAX exceeds lp_len_mask: the length prefix then "
+              "refuses a wire declaring the ceiling, and the ceiling stops being "
+              "the largest frame a wire may declare — set it at or below "
+              "lp_len_mask");
 /** @} */
 
 /** @brief Frame flags the built-in wires carry, the mask every flags byte
@@ -86,6 +92,11 @@ typedef struct { uint8_t octets[duct_wire_length_prefix_hdr_size]; } lp_hdr_t;
 static constexpr size_t   mux_hdr_size   = 8u;
 static constexpr size_t   mux_dgram_lead = 5u;
 static constexpr uint32_t mux_len_max    = 0xFFFFFFu;
+
+static_assert(duct_frame_ceiling <= mux_len_max,
+              "DUCT_CONN_FRAME_MAX exceeds mux_len_max: the mux wire then refuses "
+              "a frame at the ceiling, and the ceiling stops being the largest "
+              "frame a wire may declare — set it at or below mux_len_max");
 /** @} */
 
 /** @brief Which unit layout the shared parse body below is reading. */
@@ -400,8 +411,11 @@ static void s_lp_destroy(duct_wire_t *self)
     duct_del(self);
 }
 
+/* dgram-batch, mux and mux-dgram all delegate here, so this ceiling compare
+ * covers all four wire creators. */
 duct_wire_t *duct_wire_create_length_prefix(size_t max_frame)
 {
+    duct_do_if(max_frame > duct_frame_ceiling, return nullptr);
     duct_do_if(max_frame > lp_len_mask, return nullptr);
     auto w = duct_new(duct_wire_t);
     duct_do_if(!w, return nullptr);
@@ -409,7 +423,7 @@ duct_wire_t *duct_wire_create_length_prefix(size_t max_frame)
         .name             = "length-prefix",
         .flags            = duct_or(fl_wire_frame_flags, fl_wire_gather),
         .header_size      = sizeof(lp_hdr_t),
-        .max_frame        = max_frame ? max_frame : lp_max_frame,
+        .max_frame        = max_frame ? max_frame : duct_min(lp_max_frame, duct_frame_ceiling),
         .max_batch_frames = duct_conn_rx_olb_cap / sizeof(lp_hdr_t),
         .parser_max       = sizeof(duct_wire_parser_t),
         .destroy          = s_lp_destroy,
@@ -423,7 +437,8 @@ duct_wire_t *duct_wire_create_length_prefix(size_t max_frame)
 
 duct_wire_t *duct_wire_create_dgram_batch(size_t max_dgram, bool framed)
 {
-    auto w = duct_wire_create_length_prefix(max_dgram ? max_dgram : duct_udp4_payload_max);
+    auto w = duct_wire_create_length_prefix(
+        max_dgram ? max_dgram : duct_min(duct_udp4_payload_max, duct_frame_ceiling));
     if (!w)
         return nullptr;
     w->name = framed ? "dgram-framed" : "dgram-batch";
@@ -449,11 +464,14 @@ duct_wire_t *duct_wire_create_dgram_batch(size_t max_dgram, bool framed)
  */
 static duct_wire_t *s_packet_wire;
 
-/** @brief Build the packet wire with its @c destroy cleared, since no holder owns it. */
+/** @brief Build the packet wire with its @c destroy cleared, since no holder owns it.
+ *  The ask is @c duct_ipv4_len_max capped at @c duct_frame_ceiling, so a
+ *  lowered ceiling shrinks the packet wire with it. */
 static void s_packet_wire_ctor(void) __attribute__((constructor(DUCT_CTOR_PRI_STATE)));
 static void s_packet_wire_ctor(void)
 {
-    s_packet_wire = duct_wire_create_dgram_batch(duct_ipv4_len_max, false);
+    s_packet_wire = duct_wire_create_dgram_batch(duct_min(duct_ipv4_len_max, duct_frame_ceiling),
+                                                 false);
     duct_fatal(!s_packet_wire);
     s_packet_wire->destroy = nullptr;
 }

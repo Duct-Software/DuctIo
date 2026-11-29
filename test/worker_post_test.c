@@ -34,6 +34,17 @@ static atomic_int           g_sess_opened;
 static atomic_int           g_sess_closed;
 static duct_proto_t        *g_work_only;
 
+/* The scenarios share one engine and only the last of them stops it, while
+ * a proto's destroy wants every engine dead and joined: each scenario parks
+ * its protos here, and main destroys them once no engine is left. */
+static duct_proto_t *g_parked[4];
+static unsigned      g_parked_n;
+
+static void s_park(duct_proto_t *p)
+{
+    g_parked[g_parked_n++] = p;
+}
+
 static void s_tally_reset(void)
 {
     for (unsigned i = 0u; i < worker_count; ++i)
@@ -240,9 +251,16 @@ static const char *sc_proto_work(void)
     expect(!duct_session_by_handle(stok), "session close walk did not finish");
 
     g_work_only = nullptr;
-    duct_proto_destroy(frame_p);
-    duct_proto_destroy(timer_p);
-    duct_proto_destroy(work_p);
+    /* The closed session's teardown drops its frame-proto holds from the
+     * worker after the handle disappears: land on the hold count as the
+     * balance check — the destroys themselves wait for the engines below. */
+    for (unsigned i = 0u; i < wait_ms && duct_atomic_load(&frame_p->rt->life, acquire) != 0u; ++i)
+        th_sleep_ms(1u);
+    expect(duct_atomic_load(&frame_p->rt->life, acquire) == 0u,
+           "frame-proto holds non-zero after the session teardown");
+    s_park(frame_p);
+    s_park(timer_p);
+    s_park(work_p);
     return nullptr;
 }
 
@@ -338,7 +356,14 @@ static const char *sc_invoke_done(void)
                && atomic_load(&after_close.last_rc) == (int)rc_closed,
            "after-close on_done mismatch");
 
-    duct_proto_destroy(frame_p);
+    /* The closed session's teardown releases its frame-proto holds from the
+     * worker past the close reports: land on the hold count as the balance
+     * check — the destroy itself waits for the engines below. */
+    for (unsigned i = 0u; i < wait_ms && duct_atomic_load(&frame_p->rt->life, acquire) != 0u; ++i)
+        th_sleep_ms(1u);
+    expect(duct_atomic_load(&frame_p->rt->life, acquire) == 0u,
+           "frame-proto holds non-zero after the session teardown");
+    s_park(frame_p);
     return nullptr;
 }
 
@@ -433,6 +458,17 @@ int main(void)
             fprintf(stderr, "worker_post: %s: %s\n", cases[i].name, err);
             ++failed;
         }
+    }
+
+    /* No engine is left alive here: every hold the scenarios saw land has
+     * stayed landed, and the parked protos check it the way stop_race's
+     * does before their destroys. */
+    for (unsigned i = 0u; i < g_parked_n; ++i) {
+        if (duct_atomic_load(&g_parked[i]->rt->life, acquire) != 0u) {
+            fprintf(stderr, "worker_post: parked proto holds leaked\n");
+            ++failed;
+        }
+        duct_proto_destroy(g_parked[i]);
     }
 
     if (failed)

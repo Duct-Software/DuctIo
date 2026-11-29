@@ -263,7 +263,7 @@ static void s_slot_drop(duct_events_env_t *env, unsigned i)
         env->probe_slot = i;
     if (i != last && env->slots[i].fd != duct_sock_bad)
         duct_io_on_relocate(env->slots[i].kind, env->slots[i].tag, &env->slots[i]);
-    if (last != events_max_handles - 1u)
+    if (last != events_watch_ceiling - 1u)
         return;
     for (unsigned k = 1u; k < env->n_entries; ++k) {
         auto slot = &env->slots[k];
@@ -356,22 +356,28 @@ static bool s_rio_dgram_init(duct_events_env_t *env, listener_ctx_t *ctx)
     duct_do_if(!ring, return false);
     ctx->rio_rx = ring;
 
+    bool has_tx = ctx->listener->dgram_tx_outbox != nullptr;
+    if (has_tx && !duct_rio_tx_create(s_rio, ctx->listener))
+        goto fail_rx;
+
     unsigned depth = duct_rio_rx_depth(ring);
     DWORD need = depth + duct_rio_tx_depth;
     /* Must match RIOCreateRequestQueue's own MaxOutstandingReceive +
      * MaxOutstandingSend below -- duct_rio_cq_ensure trusts need to
      * already reflect what that call is about to spend. */
     bool sized = duct_rio_cq_ensure(s_rio,env->rio_cq, &env->rio_cq_depth, &env->rio_cq_used, need);
-    duct_do_if(!sized, goto fail);
+    duct_do_if(!sized, goto fail_tx);
     RIO_RQ rq = s_rio->RIOCreateRequestQueue(ctx->listener->listen_fd,
         depth, 1u, duct_rio_tx_depth, 1u, env->rio_cq, env->rio_cq, ctx);
-    duct_do_if(!rq, goto fail);
+    duct_do_if(!rq, goto fail_tx);
     duct_rio_rx_arm(ring, rq);
-    duct_do_if(!ctx->listener->dgram_tx_outbox, return true);
-    bool ok = duct_rio_tx_create(s_rio, rq, ctx->listener);
-    duct_do_if(!ok, goto fail);
+    if (has_tx)
+        duct_rio_tx_arm(ctx->listener, rq);
     return true;
-fail:
+fail_tx:
+    if (has_tx)
+        duct_rio_tx_free(ctx->listener);
+fail_rx:
     duct_rio_rx_destroy(s_rio,ring);
     ctx->rio_rx = nullptr;
     return false;
@@ -466,12 +472,12 @@ bool duct_events_watch(duct_events_env_t *env, duct_sock_t fd,
     duct_do_if(fd == duct_sock_bad, return false);
     if (kind == io_tag_listener) {
         auto listener = (duct_listener_t *)tag_ptr;
-        if (listener->xport_type == x_udp && listener->dgram_tx_outbox && s_rio)
-            /* Never reaches WSACreateEvent/WSAEventSelect below -- the RIO
-             * completion queue dispatches this listener's RX and TX
-             * instead, so it costs this env none of its events_max_handles
-             * budget. */
-            return s_listener_create_rio(env, listener);
+        if (listener->xport_type == x_udp && listener->dgram_tx_outbox
+            && s_rio && duct_rio_listener_ok(listener)) {
+            if (s_listener_create_rio(env, listener))
+                return true;
+            listener->flags = duct_and(listener->flags, duct_not(fl_listener_async_outbox));
+        }
     }
     if (kind == io_tag_pre_conn && ((duct_pre_conn_t *)tag_ptr)->kind == pre_conn_probe)
         return s_probe_park_watch(env, fd, tag_ptr);
@@ -671,27 +677,22 @@ void duct_events_listener_rx_interest(duct_events_env_t *env, duct_listener_t *l
 
 bool duct_events_dgram_tx_pool_alloc(duct_listener_t *listener)
 {
-    if (!listener->dgram_tx_outbox || !s_rio)
-        return true;
-    return duct_listener_tx_slots_new(listener, sizeof(struct sockaddr_storage), duct_rio_tx_depth);
+    if (listener->dgram_tx_outbox && s_rio && duct_rio_listener_ok(listener))
+        listener->flags = duct_or(listener->flags, fl_listener_async_outbox);
+    return true;
 }
 
 void duct_events_dgram_tx_pool_free(duct_listener_t *listener)
 {
-    if (listener->dgram_tx_rio) {
+    listener->flags = duct_and(listener->flags, duct_not(fl_listener_async_outbox));
+    if (listener->dgram_tx_reg)
         duct_rio_tx_free(listener);
-        return;
-    }
-    auto pools = listener->tx_slots;
-    listener->tx_slots = nullptr;
-    duct_do_if(!pools, return);
-    duct_listener_tx_slots_free(pools);
 }
 
 bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
                                duct_listener_t *listener)
 {
-    if (!listener->dgram_tx_rio)
+    if (!listener->dgram_tx_reg)
         return false;
     duct_rio_tx_drain(s_rio,listener);
     return true;
@@ -700,6 +701,19 @@ bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
 {
     return s_rio ? duct_rio_slot_hooks(s_rio) : (duct_x_slot_hooks_t){};
+}
+
+bool duct_events_dgram_sock_registered(const struct duct_proto *const *protos, unsigned n)
+{
+    return s_rio && duct_rio_protos_ok(protos, n);
+}
+
+bool duct_events_dgram_reply(const duct_listener_t *listener,
+                             const duct_peer_t *peer, duct_view_u8 payload)
+{
+    if (!listener->dgram_tx_reg)
+        return false;
+    return duct_rio_tx_send(listener, peer, payload);
 }
 
 /** @brief Accept from @p listener until its queue is empty, an accept fails, @p env has no room,
@@ -714,7 +728,7 @@ static inline void s_handle_accept(duct_events_env_t *env,
 {
     duct_sock_t fd;
     struct sockaddr_storage addr;
-    while (!duct_listener_held(listener) && env->n_entries < events_max_handles
+    while (!duct_listener_held(listener) && env->n_entries < events_watch_ceiling
            && duct_io_accept(listener, &fd, &addr) == rc_ok) {
         auto peer = duct_io_peer_from_sockaddr((struct sockaddr *)&addr);
         duct_io_on_accept(listener, fd, &peer);

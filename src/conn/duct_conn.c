@@ -32,6 +32,7 @@ typedef struct duct_conn_pool {
     uint64_t _Atomic refused,
                      said_at;
     duct_conn_t *io_head[duct_runtime_max_io_threads];
+    uintptr_t _Atomic mem_regs[duct_max_conns];
 } duct_conn_pool_t;
 
 static constexpr uint32_t conn_pool_floor_blocks = 8u;
@@ -87,6 +88,17 @@ duct_conn_t *duct_conn_block_at(uint32_t idx)
     return (duct_conn_t *)duct_block_pool_at(&s_pool->blocks, idx);
 }
 
+duct_conn_t *duct_conn_block_of(const void *at)
+{
+    auto base = (uintptr_t)s_pool->blocks.vm.base;
+    auto p = (uintptr_t)at;
+    duct_do_if(p < base, return nullptr);
+    size_t delta = p - base;
+    duct_do_if(delta >= (size_t)s_pool->blocks.n_blocks * conn_block_size,
+               return nullptr);
+    return duct_block_pool_at(&s_pool->blocks, (uint32_t)(delta / conn_block_size));
+}
+
 bool duct_conn_block_live(uint32_t idx)
 {
     if (idx >= s_pool->blocks.n_blocks)
@@ -110,9 +122,32 @@ duct_block_pool_t *duct_conn_pool_blocks(void)
     return &s_pool->blocks;
 }
 
+uintptr_t duct_conn_mem_cookie(const duct_conn_t *conn)
+{
+    return duct_atomic_load(&s_pool->mem_regs[duct_conn_block_idx(conn)], acquire);
+}
+
 bool duct_conn_ensure_range(const duct_conn_t *conn, size_t bytes)
 {
     return duct_block_pool_ensure(&s_pool->blocks, duct_conn_block_idx(conn), bytes);
+}
+
+void duct_conn_register_prefix(const duct_conn_t *conn)
+{
+    uint32_t idx = duct_conn_block_idx(conn);
+    auto hooks = duct_events_x_slot_hooks();
+    if (hooks.up && !duct_atomic_load(&s_pool->mem_regs[idx], acquire)) {
+        size_t committed = (size_t)duct_atomic_load(&duct_at(s_pool->blocks.meta)[idx].committed,
+                                                   acquire) * duct_page_size();
+        uintptr_t cookie = 0u;
+        if (hooks.up(hooks.ctx, duct_block_pool_at(&s_pool->blocks, idx), committed, &cookie) == rc_ok
+            && cookie) {
+            uintptr_t expect = 0u;
+            if (!duct_atomic_cas(strong, &s_pool->mem_regs[idx], &expect, cookie, acq_rel, acquire)
+                && hooks.down)
+                hooks.down(hooks.ctx, cookie);
+        }
+    }
 }
 
 void duct_conn_io_list_link(duct_conn_t *conn, unsigned io_id)
@@ -353,6 +388,15 @@ static void s_release_finish(duct_conn_t *conn, uint64_t gen)
                        duct_discard duct_vmq_mpsc_drain(duct_conn_lane(conn),
                                                         duct_conn_inter_slot_release,
                                                         conn));
+            {
+                uintptr_t cookie = duct_atomic_exchange(&s_pool->mem_regs[duct_conn_idx_get(conn)],
+                                                        0u, acq_rel);
+                if (cookie) {
+                    auto hooks = duct_events_x_slot_hooks();
+                    if (hooks.down)
+                        hooks.down(hooks.ctx, cookie);
+                }
+            }
             if (s_gen_ceiling_ok(duct_gen_req_gen(old_word), 2u))
                 s_conn_free_push(conn);
             return;

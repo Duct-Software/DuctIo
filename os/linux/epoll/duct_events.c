@@ -356,6 +356,19 @@ duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
     return (duct_x_slot_hooks_t){};
 }
 
+bool duct_events_dgram_sock_registered([[maybe_unused]] const struct duct_proto *const *protos,
+                                       [[maybe_unused]] unsigned n)
+{
+    return false;
+}
+
+bool duct_events_dgram_reply([[maybe_unused]] const duct_listener_t *listener,
+                             [[maybe_unused]] const duct_peer_t *peer,
+                             [[maybe_unused]] duct_view_u8 payload)
+{
+    return false;
+}
+
 
 /** @brief Accept from @p listener until its queue is empty, an accept fails, a pace holds it or a want of descriptors parks it.
  *  Each accepted fd dispatches through @ref duct_io_on_accept, which starts that pace;
