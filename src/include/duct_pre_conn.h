@@ -44,6 +44,8 @@ typedef union duct_dial_target {
     char        path[duct_local_path_max];  /**< Socket path of an @c x_local dial, NUL included. */
 } duct_dial_target_t;
 
+enum : unsigned { pre_conn_tag_timed_out = 1u };
+
 /** @brief One pending admission: a raw fd + whatever context its terminal
  *  step needs, linked on the owning @c duct_io_t::pre_conns list.
  *
@@ -55,12 +57,6 @@ typedef union duct_dial_target {
 typedef struct duct_pre_conn {
     duct_sock_t            fd;
     duct_pre_conn_kind_t   kind;
-    /** @brief Flag: the dial's deadline already fired.
-     *  Set only by @c s_pre_conn_timeout_fire, which closes the fd. A reactive fire
-     *  resolves on the spot; on IOCP the completion its cancel owes reads this to
-     *  report @c rc_conn_timeout and to touch no socket the fire closed.
-     */
-    bool                    timed_out;
     duct_timer_handle_t     timeout; /**< timer_handle_null if none armed. */
     union {
         struct {

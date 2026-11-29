@@ -44,11 +44,12 @@ static void s_sync_wake(void)
     duct_futex_wake(&s_sync_seq, duct_futex_wake_all);
 }
 
-/* ok is written ahead of the release store of done, which the waiter's acquire
- * load of done pairs with; the duct_del goes last, since it may free the block. */
+/* the outcome tag is written ahead of the release store of done, which the
+ * waiter's acquire load of done pairs with; the duct_del goes last, since it
+ * may free the block. */
 void duct_listener_sync_signal(duct_listener_sync_t *sync, bool ok)
 {
-    sync->ok = ok;
+    duct_tag_set(sync, ok ? listener_sync_tag_ok : 0u);
     duct_atomic_store(&sync->done, 1u, release);
     s_sync_wake();
     duct_del(sync);
@@ -77,7 +78,7 @@ static bool s_listener_sync_wait(duct_listener_sync_t *sync)
 static bool s_sync_finish(duct_listener_sync_t *sync, bool *ok)
 {
     bool signaled = s_listener_sync_wait(sync);
-    *ok = signaled && sync->ok;
+    *ok = signaled && (duct_tag_get(sync) & listener_sync_tag_ok);
     return signaled;
 }
 

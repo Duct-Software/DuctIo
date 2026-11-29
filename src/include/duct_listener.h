@@ -72,11 +72,11 @@ typedef struct duct_listener_cfg duct_listener_cfg_t;
  *  @ref duct_listener_sync_signal drops.
  */
 typedef struct duct_listener_sync {
-    uint32_t _Atomic  done;  /**< Signalled flag, 1 once @c ok is stored.
+    uint32_t _Atomic  done;  /**< Signalled flag, 1 once the outcome tag is stored.
                                *  The signal's release store pairs with the waiter's acquire load. */
-    bool              ok;    /**< Outcome of the op, written ahead of @c done: registered, or a
-                               *  node found to close. */
 } duct_listener_sync_t;
+
+enum : unsigned { listener_sync_tag_ok = 1u };
 
 /** @brief Report the outcome of a posted register or close op to the host thread waiting on @p sync.
  *  Stores @p ok, raises @c done, wakes every listener sync waiter and drops the message's hold

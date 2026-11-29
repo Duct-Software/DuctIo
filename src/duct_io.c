@@ -3044,7 +3044,7 @@ static duct_exec_rc_t s_pre_conn_timeout_fire(void *arg)
     if (cancel)
         cancel(pre_conn->fd);
     if (pre_conn->kind != pre_conn_probe) {
-        pre_conn->timed_out = true;
+        duct_tag_set(pre_conn, duct_tag_get(pre_conn) | pre_conn_tag_timed_out);
         s_close_fd(pre_conn->fd, false);
         if (!cancel)
             s_pre_conn_resolve_timeout(s_io_this, pre_conn);
@@ -3063,7 +3063,7 @@ static duct_exec_rc_t s_pre_conn_timeout_fire(void *arg)
 void duct_io_on_pre_conn_dialed(duct_pre_conn_t *pre_conn, duct_result_t rc)
 {
     auto t = s_io_this;
-    if (pre_conn->timed_out) {
+    if (duct_tag_get(pre_conn) & pre_conn_tag_timed_out) {
         s_pre_conn_resolve_timeout(t, pre_conn);
         return;
     }

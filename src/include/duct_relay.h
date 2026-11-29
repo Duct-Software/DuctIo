@@ -649,7 +649,7 @@ duct_nonnull(1) void duct_io_post_rx_read(const duct_conn_handle_t *conn);
 
 /** @brief Post listener registration to @p listener->io_id.
  *  On successful post, lifecycle of @p listener passes to the target I/O thread.
- *  @c sync->ok is the result, signaled via @c sync->done.
+ *  the sync's outcome tag is the result, signaled via @c sync->done.
  *  A successful post increments the reference count on @p sync with @c duct_share.
  *
  *  @return false on error — caller retains @p listener and sole hold on @p sync.
@@ -658,7 +658,7 @@ duct_nonnull(1, 2) bool
 duct_io_post_listener_register(duct_listener_t *listener, duct_listener_sync_t *sync);
 
 /** @brief Post a listener revocation by socket to @p io_id.
- *  @c sync->ok reports whether a matching node was found, signaled via
+ *  the sync's outcome tag reports whether a matching node was found, signaled via
  *  @c sync->done. A successful post increments the reference count on @p sync
  *  with @c duct_share.
  *

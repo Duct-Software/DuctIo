@@ -633,7 +633,7 @@ typedef struct duct_alloc_hdr {
     uint16_t back          : alloc_back_bits; /**< Offset from the calloc base to the object, in 8-byte units.
                                                 *  1 in a slot of the arena, which starts at the header. */
     uint16_t secret        : 1;               /**< Mark of a @c duct_new_secret block. */
-    uint16_t               : 2;               /**< Free 2 bits. */
+    uint16_t tag           : 2;
     uint8_t _Atomic holders;                  /**< Holder count: 0 free or in the pool, 1 one live holder,
                                                 *  n n holders. */
     uint8_t touched_lo;
@@ -649,6 +649,18 @@ static_assert(offsetof(duct_alloc_hdr_t, holders) == 2u, "the count sits in the 
 static_assert(offsetof(duct_alloc_hdr_t, touched_lo) == 3u, "the touched low half takes the byte after the count");
 static_assert(duct_alloc_align_max / sizeof(duct_alloc_hdr_t) < 1u << alloc_back_bits,
               "the offset to the base fits its field");
+
+enum : unsigned { duct_tag_width = 2u, duct_tag_mask = (1u << duct_tag_width) - 1u };
+
+duct_nonnull(1) static inline unsigned duct_tag_get(const void *obj)
+{
+    return duct_block_hdr(obj)->tag;
+}
+
+duct_nonnull(1) static inline void duct_tag_set(void *obj, unsigned tag)
+{
+    duct_block_hdr(obj)->tag = (uint16_t)(tag & duct_tag_mask);
+}
 
 /** @brief Touched high-water of @p h's block, as the one value its two
  *  storage halves carry. */

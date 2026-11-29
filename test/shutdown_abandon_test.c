@@ -158,7 +158,7 @@ static duct_listener_sync_t *sync_new(void)
 
 static void sync_expect_failed(duct_listener_sync_t *sync, const char *what)
 {
-    if (duct_atomic_load(&sync->done, acquire) != 1u || sync->ok
+    if (duct_atomic_load(&sync->done, acquire) != 1u || (duct_tag_get(sync) & listener_sync_tag_ok)
         || duct_atomic_load(&((duct_alloc_hdr_t *)((uintptr_t)sync - sizeof(duct_alloc_hdr_t)))->holders,
                             relaxed) != 1u) {
         fprintf(stderr, "shutdown_abandon: %s sync not signalled failed with one owner left\n", what);

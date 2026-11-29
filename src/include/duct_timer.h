@@ -177,20 +177,19 @@ struct duct_timer {
                   (*arg_free)(void*);   /**< Releases @c arg at retirement; nullptr for a static arg. */
     duct_exec_fn    exec;               /**< Heap-level callback fired on expiry. */
     uint32_t        iterations;         /**< Remaining fires; zero means unbounded. */
-    bool            fine;               /**< Counted toward
-                                          *   @c duct_timer_hires_refcount;
-                                          *   cleared once unreffed. */
     duct_timer_ctx_t ctx;               /**< Folded payload of the ctx-armed
                                           *   classes, read by @c exec. */
 };
 
-/** @brief Unref @p t once, however it retires — @c fine guards a cancelled
+enum : unsigned { timer_tag_fine = 1u };
+
+/** @brief Unref @p t once, however it retires — the tag guards a cancelled
  *  node later swept by the drain against being unreffed twice.
  */
 static inline void duct_timer_hires_unref_once(duct_timer_t *t)
 {
-    if (t->fine) {
-        t->fine = false;
+    if (duct_tag_get(t) & timer_tag_fine) {
+        duct_tag_set(t, duct_tag_get(t) & (unsigned)~timer_tag_fine);
         duct_timer_hires_unref();
     }
 }
@@ -334,8 +333,9 @@ duct_timer_publish(duct_timers_t *tl, duct_timer_t *t, uint8_t proc_idx,
     t->id         = lid;
     t->deadline   = duct_time_add(duct_time_from_ns(duct_ticks_mono_ns()), duct_time_from_us(delay_us));
     t->interval   = duct_time_from_us(interval_us);
-    t->fine       = duct_timer_is_fine(delay_us, interval_us);
-    if (t->fine)
+    unsigned fine = duct_timer_is_fine(delay_us, interval_us) ? timer_tag_fine : 0u;
+    duct_tag_set(t, (duct_tag_get(t) & (unsigned)~timer_tag_fine) | fine);
+    if (fine)
         duct_timer_hires_ref();
     duct_timer_hash_insert(tl, t->id, &t->hh);
     duct_timer_insert(tl, t);

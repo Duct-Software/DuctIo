@@ -432,6 +432,26 @@ static int t_try_share(void)
     return 0;
 }
 
+static int t_tag(void)
+{
+    auto a = duct_new(obj_t);
+    CHECK(a && duct_tag_get(a) == 0u, "a fresh block reads tag zero");
+    duct_tag_set(a, 3u);
+    CHECK(duct_tag_get(a) == 3u, "the tag round-trips both bits");
+    duct_tag_set(a, duct_tag_get(a) & ~1u);
+    CHECK(duct_tag_get(a) == 2u, "a cleared bit leaves the other one standing");
+    auto held = duct_share(a);
+    CHECK(duct_tag_get(held) == 2u, "the tag survives a share");
+    auto b = duct_new(obj_t);
+    duct_tag_set(b, 1u);
+    CHECK(duct_tag_get(a) == 2u && duct_tag_get(b) == 1u,
+          "two blocks carry their tags apart");
+    duct_del(held);
+    duct_del(b);
+    duct_del(a);
+    return 0;
+}
+
 static int t_touched(void)
 {
     static_assert(sizeof(duct_alloc_hdr_t) == 8u, "the touched halves keep the header at 8 bytes");
@@ -679,7 +699,7 @@ int main(void)
 {
     static int (*const tests[])(void) = {
         t_single, t_array, t_typed, t_align, t_place, t_refuse, t_secret, t_tail, t_share, t_try_share,
-        t_touched, t_threads, t_del_fn, t_auto_del, t_zero, t_decl,
+        t_tag, t_touched, t_threads, t_del_fn, t_auto_del, t_zero, t_decl,
     };
     for (size_t i = 0u; i < sizeof tests / sizeof tests[0]; ++i)
         if (tests[i]())
