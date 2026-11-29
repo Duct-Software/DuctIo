@@ -165,9 +165,9 @@ static size_t s_seal_size(duct_seal_engine_t *eng, size_t ct_len)
  *  checksum-over-decoded-bytes convention), computed incrementally as
  *  each byte is read so no second pass over the chunk is needed. */
 static void s_seal([[maybe_unused]] duct_seal_engine_t *eng,
-                   const duct_view_u8 *spans, size_t n_spans, void *dst)
+                   const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
 {
-    auto out = (uint8_t *)dst;
+    auto out = dst.data;
     size_t total = 0u;
     for (size_t i = 0u; i < n_spans; ++i)
         total += spans[i].size;

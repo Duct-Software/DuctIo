@@ -61,20 +61,16 @@ static void s_reset(void)
     duct_atomic_store(&g_hold, -1, relaxed);
 }
 
-static duct_resolve_disposition_t
-preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-         duct_view_u8 peek, [[maybe_unused]] duct_handle_t *out_tok,
-         [[maybe_unused]] duct_conn_id_t *out_conn_id, void **out_user_ctx,
-         [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size < 8u)
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     uint32_t id;
     memcpy(&id, peek.data, sizeof id);
     if (id >= k_clients)
-        return resolve_reject;
-    *out_user_ctx = &g_clients[id];
-    return resolve_new;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
+    return (duct_preparse_answer_t){ .disp = resolve_new, .user_ctx = &g_clients[id] };
 }
 
 static duct_result_t

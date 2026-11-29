@@ -85,74 +85,97 @@ static void fake_reset(fake_t *f)
 
 /** @brief The keys, the password and the policy both ends are built from. */
 typedef struct {
-    duct_noise_keypair_t kc,
-                         ks;
-    uint8_t              psk[duct_noise_key_size];
-    duct_noise_cfg_t     cli,
-                         srv;
-    unsigned             hello_asked,
-                         verify_asked,
-                         psk_asked;
-    bool                 hello_good,
-                         peer_good;
-    uint8_t              hello_seen[k_hello_len],
-                         hello_stage[k_hello_len]; /**< The client config's own
+    uint8_t                  kc_priv[duct_noise_key_size],
+                             kc_pub[duct_noise_key_size],
+                             ks_priv[duct_noise_key_size],
+                             ks_pub[duct_noise_key_size],
+                             psk[duct_noise_key_size],
+                             bad_psk[duct_noise_key_size],
+                             wire_key[duct_noise_key_size];
+    duct_noise_static_slot_t cli_slot,
+                             srv_slot;
+    duct_noise_cfg_t         cli,
+                             srv;
+    unsigned                 hello_asked,
+                             verify_asked,
+                             psk_asked;
+    bool                     hello_good,
+                             peer_good;
+    uint8_t                  hello_seen[k_hello_len],
+                             hello_stage[k_hello_len]; /**< The client config's own
                               *  storage: the cfg names it by pointer now. */
 } setup_t;
 
-static bool cb_hello_ok(void *ctx, duct_view_u8 hello)
+static bool cb_hello_ok(void *ctx, duct_view_cu8 hello)
 {
     auto s = (setup_t *)ctx;
     ++s->hello_asked;
     /* The view is the payload whole: the hello, then its zero padding. */
-    if (hello.size >= k_hello_len && memcmp(hello.data, s->cli.hello, k_hello_len) == 0)
+    if (hello.size >= k_hello_len && memcmp(hello.data, s->cli.hello.data, k_hello_len) == 0)
         memcpy(s->hello_seen, hello.data, k_hello_len);
     return s->hello_good;
 }
 
-static bool cb_verify(void *ctx, [[maybe_unused]] const uint8_t peer[duct_noise_key_size])
+static bool cb_verify(void *ctx, [[maybe_unused]] duct_view_cu8 peer)
 {
     auto s = (setup_t *)ctx;
     ++s->verify_asked;
     return s->peer_good;
 }
 
-static bool cb_psk(void *ctx, [[maybe_unused]] const uint8_t peer[duct_noise_key_size],
-                   duct_view_u8 hello, uint8_t out[duct_noise_key_size])
+static bool cb_psk(void *ctx, [[maybe_unused]] uint8_t psk_slot,
+                   [[maybe_unused]] duct_view_cu8 peer, duct_view_cu8 hello, duct_view_u8 out)
 {
     auto s = (setup_t *)ctx;
     ++s->psk_asked;
+    if (out.size < duct_noise_key_size)
+        return false;
     /* The first ask reads the zero-filled naming, a rekey's the payload whole;
      * the hello leads either. */
-    bool known = hello.size >= k_hello_len && memcmp(hello.data, s->cli.hello, k_hello_len) == 0;
+    bool known = hello.size >= k_hello_len && memcmp(hello.data, s->cli.hello.data, k_hello_len) == 0;
     if (known)
-        memcpy(out, s->psk, duct_noise_key_size);
+        memcpy(out.data, s->psk, duct_noise_key_size);
     return known;
 }
 
 static bool setup_open(setup_t *s)
 {
     *s = (setup_t){ .hello_good = true, .peer_good = true };
-    if (!duct_noise_keypair_generate(&s->kc) || !duct_noise_keypair_generate(&s->ks)
-        || !duct_random_bytes(s->psk, sizeof s->psk) || !duct_random_bytes(s->hello_stage, k_hello_len))
+    if (!duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ s->kc_priv, sizeof s->kc_priv },
+            (duct_view_u8){ s->kc_pub, sizeof s->kc_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ s->ks_priv, sizeof s->ks_priv },
+            (duct_view_u8){ s->ks_pub, sizeof s->ks_pub }, (duct_view_u8){})
+        || !duct_random_bytes(s->psk, sizeof s->psk)
+        || !duct_random_bytes(s->hello_stage, k_hello_len)
+        || !duct_random_bytes(s->wire_key, sizeof s->wire_key))
         return false;
-    s->cli.local_static = s->kc;
-    memcpy(s->cli.remote_static_pub, s->ks.pub, duct_noise_key_size);
-    memcpy(s->cli.psk, s->psk, sizeof s->psk);
-    s->cli.hello_len = k_hello_len;
-    s->cli.hello = s->hello_stage;
-    s->cli.suite.pattern = noise_pattern_xkpsk3;
-    s->srv.local_static = s->ks;
-    memcpy(s->srv.psk, s->psk, sizeof s->psk);
-    s->srv.hello_len = k_hello_len;
-    s->srv.suite.pattern = noise_pattern_xkpsk3;
-    s->srv.verify_peer = cb_verify;
-    s->srv.peer_psk = cb_psk;
-    s->srv.hello_ok = cb_hello_ok;
-    s->srv.verify_ctx = s;
-    if (!duct_random_bytes(s->cli.wire_key, duct_noise_key_size))
-        return false;
-    memcpy(s->srv.wire_key, s->cli.wire_key, duct_noise_key_size);
+    s->cli_slot = (duct_noise_static_slot_t){
+        .priv       = { s->kc_priv, sizeof s->kc_priv },
+        .pub        = { s->kc_pub, sizeof s->kc_pub },
+        .remote_pub = { s->ks_pub, sizeof s->ks_pub },
+    };
+    s->srv_slot = (duct_noise_static_slot_t){
+        .priv = { s->ks_priv, sizeof s->ks_priv },
+        .pub  = { s->ks_pub, sizeof s->ks_pub },
+    };
+    s->cli.n_static_slots = 1u;
+    s->cli.static_slots   = &s->cli_slot;
+    s->cli.psk            = (duct_view_cu8){ s->psk, sizeof s->psk };
+    s->cli.wire_key       = (duct_view_cu8){ s->wire_key, sizeof s->wire_key };
+    s->cli.hello          = (duct_view_cu8){ s->hello_stage, k_hello_len };
+    s->cli.suite.pattern  = noise_pattern_xkpsk3;
+    s->srv.n_static_slots = 1u;
+    s->srv.static_slots   = &s->srv_slot;
+    s->srv.psk            = (duct_view_cu8){ s->psk, sizeof s->psk };
+    s->srv.wire_key       = (duct_view_cu8){ s->wire_key, sizeof s->wire_key };
+    s->srv.hello          = (duct_view_cu8){ .size = k_hello_len };
+    s->srv.suite.pattern  = noise_pattern_xkpsk3;
+    s->srv.verify_peer    = cb_verify;
+    s->srv.peer_psk       = cb_psk;
+    s->srv.hello_ok       = cb_hello_ok;
+    s->srv.verify_ctx     = s;
     return true;
 }
 
@@ -274,7 +297,7 @@ static const char *carry(const duct_seal_engine_vtbl_t *vt, duct_seal_engine_t *
     if (need == 0u || need > k_cap)
         return "seal_size answered an unusable byte count";
     static uint8_t sealed[4096];
-    vt->seal(from, &((duct_view_u8){ (void *)text, n }), 1u, sealed);
+    vt->seal(from, &((duct_view_u8){ (void *)text, n }), 1u, (duct_view_u8){ sealed, need });
     if (deliver(vt, to, f, need, sealed) != rc_ok)
         return "a sealed message was refused";
     return f->ct_len == n && memcmp(f->ct, text, n) == 0 ? nullptr : "a sealed message did not round-trip";
@@ -302,18 +325,18 @@ static const char *sc_exchange(const duct_seal_engine_vtbl_t *vt)
     if (!err)
         err = flow_m3(&w);
     duct_view_u8 id = vt->peer_identity(w.pair.cli);
-    if (!err && (id.size != duct_noise_key_size || memcmp(id.data, s.ks.pub, id.size) != 0))
+    if (!err && (id.size != duct_noise_key_size || memcmp(id.data, s.ks_pub, id.size) != 0))
         err = "the initiator did not name the responder at message 3";
     if (!err && vt->peer_identity(w.pair.srv).size != 0u)
         err = "the responder named its peer before message 3 read";
     if (!err)
         err = flow_end(&w);
     id = vt->peer_identity(w.pair.srv);
-    if (!err && (id.size != duct_noise_key_size + k_hello_len || memcmp(id.data, s.kc.pub, duct_noise_key_size) != 0
-                 || memcmp((const uint8_t *)id.data + duct_noise_key_size, s.cli.hello, k_hello_len) != 0))
+    if (!err && (id.size != duct_noise_key_size + k_hello_len || memcmp(id.data, s.kc_pub, duct_noise_key_size) != 0
+                 || memcmp((const uint8_t *)id.data + duct_noise_key_size, s.cli.hello.data, k_hello_len) != 0))
         err = "the responder did not name its peer by the key then the hello";
     if (!err && (s.hello_asked != 1u || s.verify_asked != 1u || s.psk_asked != 1u
-                 || memcmp(s.hello_seen, s.cli.hello, k_hello_len) != 0))
+                 || memcmp(s.hello_seen, s.cli.hello.data, k_hello_len) != 0))
         err = "the hello or the peer was not asked once";
     if (!err && (vt->seal_size(w.pair.cli, 8u) == 0u || vt->seal_size(w.pair.srv, 8u) == 0u))
         err = "seal_size still parks after the exchange";
@@ -368,7 +391,9 @@ static const char *sc_password(const duct_seal_engine_vtbl_t *vt)
     flow_t w;
     if (!setup_open(&s))
         return "the setup did not open";
-    s.cli.psk[0] ^= 0x01u;
+    memcpy(s.bad_psk, s.psk, sizeof s.bad_psk);
+    s.bad_psk[0] ^= 0x01u;
+    s.cli.psk = (duct_view_cu8){ s.bad_psk, sizeof s.bad_psk };
     const char *err = flow_to(&w, vt, &s, 2u);
     if (!err && deliver(vt, w.pair.srv, &g_s, w.m3.n, w.m3.bytes) != rc_invalid_arg)
         err = "a message 3 made under another password was taken";
@@ -447,7 +472,7 @@ static const char *sc_reorder(const duct_seal_engine_vtbl_t *vt)
     if (!err && (need == 0u || need > sizeof sealed))
         err = "seal_size answered an unusable byte count";
     if (!err) {
-        vt->seal(w.pair.cli, &((duct_view_u8){ (void *)text, n }), 1u, sealed);
+        vt->seal(w.pair.cli, &((duct_view_u8){ (void *)text, n }), 1u, (duct_view_u8){ sealed, need });
         if (deliver(vt, w.pair.srv, &g_s, need, sealed) != rc_invalid_arg || g_s.ct_len != 0u)
             err = "a data PDU ahead of message 3 was taken";
     }
@@ -546,7 +571,7 @@ static const char *rekey_after(const duct_seal_engine_vtbl_t *vt, bool settled)
             err = "the initiator did not take the answer";
     }
     duct_view_u8 id = vt->peer_identity(w.pair.srv);
-    if (!err && (id.size != duct_noise_key_size + k_hello_len || memcmp(id.data, s.kc.pub, duct_noise_key_size) != 0))
+    if (!err && (id.size != duct_noise_key_size + k_hello_len || memcmp(id.data, s.kc_pub, duct_noise_key_size) != 0))
         err = "the rekey changed the peer's identity";
     if (!err && s.psk_asked != 2u)
         err = "the rekey did not ask the password again";

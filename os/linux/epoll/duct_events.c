@@ -327,13 +327,13 @@ static void s_listener_interest(duct_events_env_t *env, duct_listener_t *listene
 
 void duct_events_dgram_tx_interest(duct_events_env_t *env, duct_listener_t *listener, bool armed)
 {
-    s_listener_interest(env, listener, !listener->rx_parked, armed);
+    s_listener_interest(env, listener, !duct_has(listener->flags, fl_listener_rx_parked), armed);
 }
 
 void duct_events_listener_rx_interest(duct_events_env_t *env, duct_listener_t *listener, bool want)
 {
     s_listener_interest(env, listener, want,
-                        duct_atomic_load(&listener->dgram_tx_write_armed, relaxed));
+                        duct_has(listener->flags, fl_listener_tx_write_armed));
 }
 
 bool duct_events_dgram_tx_pool_alloc([[maybe_unused]] duct_listener_t *listener)

@@ -30,10 +30,11 @@
 #include "duct_wire_codec.h"
 #include "duct_wire_tx.h"
 #include "duct_conn_block.h"
+#include "duct_core.h"
 #include "duct_dgram_rec.h"
 #include "duct_olb_rx.h"
 #include "duct_olb_tx.h"
-#include "duct_core.h"
+#include "duct_proto.h"
 
 #include "duct_types.h"
 #include <stdint.h>
@@ -44,7 +45,9 @@
  *  by pointer. */
 duct_zero_regs void duct_wire_codec_destroy(duct_wire_codec_t *codec)
 {
+    auto proto = codec->proto;
     codec->release(codec);
+    duct_proto_release(proto);
 }
 
 static constexpr size_t lp_max_frame = 1u << 20;

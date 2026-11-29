@@ -206,7 +206,7 @@ s_tls_on_pack(const duct_wire_t *self, [[maybe_unused]] duct_session_t *s,
              const duct_frame_t *frame, duct_wire_tx_t *stage,
              duct_wire_codec_t *codec)
 {
-    if (!codec)
+    if (!codec || codec->tx_resume)
         return rc_again;
     auto tw = DUCT_CAST(duct_wire_tls_t, base, self);
     auto vt = codec->engine->vtbl;
@@ -264,7 +264,8 @@ s_tls_on_pack(const duct_wire_t *self, [[maybe_unused]] duct_session_t *s,
     }
     if (pre)
         memcpy(span, codec->prefix, pre);
-    vt->seal(codec->engine, spans, n_spans, (uint8_t *)span + pre);
+    vt->seal(codec->engine, spans, n_spans,
+             (duct_view_u8){ .data = (uint8_t *)span + pre, .size = sealed_len });
     duct_wire_codec_lead(codec, pre + sealed_len, span);
     return rc_ok;
 }
@@ -528,8 +529,10 @@ duct_zero_regs duct_wire_t *duct_wire_create_sealed(const duct_sealed_wire_cfg_t
      * datagram-only engine carries none. pdu_hdr_size stays meaningful there:
      * s_tls_tx_bound budgets those bytes on either framing, the engine parsing
      * them itself inside unseal. */
-    duct_do_if(!dgram && (!engine->pdu_len || engine->pdu_hdr_size == 0u),
-              return nullptr);
+    bool self_frame = duct_has(engine->flags, fl_seal_stream_self_frame);
+    duct_do_if(self_frame && dgram, return nullptr);
+    duct_do_if(!dgram && !self_frame && (!engine->pdu_len || engine->pdu_hdr_size == 0u),
+               return nullptr);
     /* The lead opens the prefix of the side that writes it, the initiator's, or
      * reads it, the responder's, so that prefix has to hold a lead; an engine
      * without derive has no key to build one from. */
@@ -541,7 +544,8 @@ duct_zero_regs duct_wire_t *duct_wire_create_sealed(const duct_sealed_wire_cfg_t
     duct_do_if(engine->pdu_ct_max == 0u
               || engine->pdu_ct_max > duct_seal_pdu_ct_max,
               return nullptr);
-    duct_do_if(s_tls_ct_cap(inner, engine) > duct_wire_ct_buf_max, return nullptr);
+    size_t ct_cap = s_tls_ct_cap(inner, engine);
+    duct_do_if(ct_cap > duct_wire_ct_buf_max, return nullptr);
     duct_do_if(engine->engine_hs_budget == 0u, return nullptr);
     /* A conn's engine park holds two messages of the budget and flushes whole:
      * the smallest TX ring, which duct_conn_tx_olb_cap sets, has to take it.
@@ -609,7 +613,7 @@ duct_zero_regs duct_wire_t *duct_wire_create_sealed(const duct_sealed_wire_cfg_t
             .inner = inner,
             .tx_bound = s_tls_tx_bound,
             .destroy = s_tls_wire_destroy,
-            .on_parse = s_tls_on_parse,
+            .on_parse = (!dgram && self_frame) ? nullptr : s_tls_on_parse,
             .on_pack = s_tls_on_pack,
             .parser_max = 0u,
             .codec_max = sizeof(duct_wire_codec_t),

@@ -25,6 +25,7 @@
 
 #include "duct_session.h"
 #include "duct_session_block.h"
+#include "duct_proto.h"
 
 #include <limits.h>
 #include <stdatomic.h>
@@ -84,6 +85,8 @@ static unsigned s_shutdown_closes(void)
     auto live = duct_session_acquire(0u);
     auto dead = duct_session_acquire(0u);
     if (!live || !dead)
+        return UINT_MAX;
+    if (!duct_proto_hold_root(proto))
         return UINT_MAX;
     live->proto = proto;
     dead->proto = proto;

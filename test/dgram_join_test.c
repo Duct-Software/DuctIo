@@ -69,23 +69,24 @@ on_join([[maybe_unused]] duct_session_t *s, [[maybe_unused]] duct_conn_id_t cid,
 /** @brief Shared preparse for both the sync-join and async scenarios below;
  *  behavior selected by g_pp_mode so one callback covers all three
  *  dispositions. pp_join reads the ctrl leg's token stashed by on_open. */
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-         [[maybe_unused]] duct_view_u8 peek, duct_handle_t *out_tok,
-         duct_conn_id_t *out_conn_id, [[maybe_unused]] void **out_user_ctx,
-         [[maybe_unused]] size_t *out_lead)
+         [[maybe_unused]] duct_view_u8 peek)
 {
     switch ((enum pp_mode)duct_atomic_load(&g_pp_mode, relaxed)) {
     case pp_join:
-        *out_tok = duct_atomic_load(&g_ctrl_tok, acquire);
-        *out_conn_id = 1u;
-        return s_tok_gen(*out_tok) ? resolve_join : resolve_reject;
+        duct_handle_t tok = duct_atomic_load(&g_ctrl_tok, acquire);
+        return (duct_preparse_answer_t){
+            .disp = s_tok_gen(tok) ? resolve_join : resolve_reject,
+            .tok = tok,
+            .conn_id = 1u,
+        };
     case pp_always_new:
-        return resolve_new;
+        return (duct_preparse_answer_t){ .disp = resolve_new };
     case pp_reject:
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     }
-    return resolve_reject;
+    return (duct_preparse_answer_t){ .disp = resolve_reject };
 }
 
 static void s_reset(enum pp_mode mode)

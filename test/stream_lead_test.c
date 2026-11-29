@@ -61,29 +61,32 @@ static bool s_is(const duct_frame_t *frame, const char *text, size_t size)
 /** @brief Join a dial leading with @c lead to the session conn 0 opened.
  *  An empty read answers resolve_not_me, which the listener's probe wait
  *  retries once. */
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 srv_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-             duct_view_u8 peek, duct_handle_t *out_tok, duct_conn_id_t *out_conn_id,
-             [[maybe_unused]] void **out_user_ctx, size_t *out_lead)
+             duct_view_u8 peek)
 {
     if (peek.size == 0u)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     if (peek.size >= sizeof dial_lead && memcmp(peek.data, dial_lead, sizeof dial_lead) == 0) {
         duct_atomic_fetch(add, &g_dial_leads, 1, acq_rel);
         if (peek.size > sizeof dial_lead)
             duct_atomic_store(&g_dial_whole, 1, release);
-        *out_lead = sizeof dial_lead;
-        return resolve_new;
+        return (duct_preparse_answer_t){
+            .disp = resolve_new,
+            .lead = (uint16_t)sizeof dial_lead,
+        };
     }
     if (peek.size < sizeof lead || memcmp(peek.data, lead, sizeof lead) != 0)
-        return resolve_new;
+        return (duct_preparse_answer_t){ .disp = resolve_new };
     duct_atomic_fetch(add, &g_leads, 1, acq_rel);
     if (peek.size > sizeof lead)
         duct_atomic_store(&g_lead_whole, 1, release);
-    *out_tok = duct_atomic_load(&g_srv_tok, acquire);
-    *out_conn_id = lead[sizeof lead - 1u];
-    *out_lead = sizeof lead;
-    return resolve_join;
+    return (duct_preparse_answer_t){
+        .disp    = resolve_join,
+        .lead    = (uint16_t)sizeof lead,
+        .conn_id = lead[sizeof lead - 1u],
+        .tok     = duct_atomic_load(&g_srv_tok, acquire),
+    };
 }
 
 static duct_result_t
@@ -302,13 +305,12 @@ static const char *s_judge_dial(void)
 }
 
 static const char *sc_lead(scenario_t scenario, duct_resolve_mode_t mode,
-                           const duct_noise_keypair_t *srv_kp, const duct_noise_keypair_t *cli_kp)
+                           const duct_noise_static_slot_t *srv_slot,
+                           const duct_noise_static_slot_t *cli_slot)
 {
     s_reset();
-    duct_noise_cfg_t srv_cfg = {}, cli_cfg = {};
-    srv_cfg.local_static = *srv_kp;
-    cli_cfg.local_static = *cli_kp;
-    memcpy(cli_cfg.remote_static_pub, srv_kp->pub, duct_noise_key_size);
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot },
+                     cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) return "io create failed";
@@ -365,11 +367,9 @@ static duct_result_t s_dial_dead_port(duct_engine_t *io, duct_proto_t *proto, du
 }
 
 /** @brief The prefix argument's bounds, answered where it is passed. */
-static const char *sc_args(const duct_noise_keypair_t *srv_kp, const duct_noise_keypair_t *cli_kp)
+static const char *sc_args(const duct_noise_static_slot_t *cli_slot)
 {
-    duct_noise_cfg_t cli_cfg = {};
-    cli_cfg.local_static = *cli_kp;
-    memcpy(cli_cfg.remote_static_pub, srv_kp->pub, duct_noise_key_size);
+    duct_noise_cfg_t cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) return "io create failed";
@@ -468,12 +468,26 @@ int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    duct_noise_keypair_t srv_kp, cli_kp;
-    if (!duct_noise_keypair_generate(&srv_kp)
-        || !duct_noise_keypair_generate(&cli_kp)) {
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "stream_lead: keypair generation failed\n");
         return 1;
     }
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
 
     int pass = 1;
     static const struct {
@@ -487,10 +501,10 @@ int main(void)
         { "dial, async", scenario_dial, resolve_async },
     };
     for (size_t i = 0u; i < sizeof runs / sizeof runs[0]; ++i) {
-        auto err = sc_lead(runs[i].scenario, runs[i].mode, &srv_kp, &cli_kp);
+        auto err = sc_lead(runs[i].scenario, runs[i].mode, &srv_slot, &cli_slot);
         if (err) { fprintf(stderr, "stream_lead: %s: %s\n", runs[i].name, err); pass = 0; }
     }
-    auto err = sc_args(&srv_kp, &cli_kp);
+    auto err = sc_args(&cli_slot);
     if (err) { fprintf(stderr, "stream_lead: args: %s\n", err); pass = 0; }
     err = sc_plain(plain_bare);
     if (err) { fprintf(stderr, "stream_lead: plain, bare: %s\n", err); pass = 0; }

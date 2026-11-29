@@ -52,6 +52,9 @@ static_assert(sizeof(duct_send_flags_t) == sizeof(uint8_t),
 static constexpr duct_conn_id_t   duct_conn_id_same   = UINT32_MAX;
 static constexpr duct_stream_id_t duct_stream_id_same = UINT32_MAX;
 
+/** Maximum simultaneous live keyed timers per session (`control.timer.key`). */
+static constexpr unsigned duct_session_max_timer_keys = 8u;
+
 /** @brief Close target: nothing, the whole session, or one leg. */
 typedef enum duct_close_target : uint8_t {
     close_target_none    = 0,
@@ -260,8 +263,8 @@ typedef struct duct_response {
                                               *   A start under a key replaces the session's
                                               *   live timer of the same key, which never
                                               *   fires; a zero @c delay_ms cancels it and
-                                              *   starts nothing. Eight keys are live in a
-                                              *   session at most: a start with every slot
+                                              *   starts nothing. At most @ref duct_session_max_timer_keys
+                                              *   keys are live per session: a start with every slot
                                               *   taken is refused with a log line. A
                                               *   one-shot frees its key as it fires, a
                                               *   repeating timer when it is cancelled or
@@ -532,14 +535,19 @@ static_assert(sizeof(duct_resolve_mode_t) == sizeof(uint8_t),
  *         the fd on @c resolve_reject, and on @c resolve_retry answers the peer
  *         through @c duct_proto_cfg_t::preparse_reply first.
  */
-typedef duct_resolve_disposition_t (*duct_preparse_fn)(
+typedef struct duct_preparse_answer {
+    duct_resolve_disposition_t disp;
+    uint16_t                   lead;
+    duct_conn_id_t             conn_id;
+    uint64_t                   route_key;
+    duct_handle_t              tok;
+    void                      *user_ctx;
+} duct_preparse_answer_t;
+
+typedef duct_preparse_answer_t (*duct_preparse_fn)(
     void *ctx,
     const duct_peer_t *peer,
-    duct_view_u8 peek,
-    duct_handle_t *out_tok,
-    duct_conn_id_t *out_conn_id,
-    void **out_user_ctx,
-    size_t *out_lead);
+    duct_view_u8 peek);
 
 /** @brief Bytes to answer @p peer with before the engine acts on a resolve.
  *
@@ -1308,6 +1316,11 @@ typedef duct_result_t (*duct_send_done_fn)(duct_session_t *s,
                                            duct_response_t *out,
                                            void *proto_state);
 
+/* Graceful protocol-disable callback fired once per live session before closing. */
+typedef void (*duct_proto_shutdown_fn)(duct_session_t *s,
+                                       duct_response_t *out,
+                                       void *proto_state);
+
 /* Protocol config */
 
 /** @brief Protocol capability flags. */
@@ -1410,9 +1423,10 @@ typedef struct duct_proto_cfg {
     void (*destroy_state)(duct_session_t *s, void *ctx, void *state);        /**< Release @c proto_state on session teardown. */
 
     /* Session lifecycle. */
-    duct_session_open_fn  on_session_open;  /**< Session established; conn 0 is live. */
-    duct_session_close_fn on_session_close; /**< Terminal session close. */
-    duct_error_fn         on_error;         /**< Transport or runtime error. */
+    duct_session_open_fn   on_session_open;  /**< Session established; conn 0 is live. */
+    duct_session_close_fn  on_session_close; /**< Terminal session close. */
+    duct_proto_shutdown_fn on_shutdown;
+    duct_error_fn          on_error;         /**< Transport or runtime error. */
     duct_send_done_fn     on_send_done;     /**< Pack/enqueue completion for @c fl_send_done responses. */
     duct_timer_fn         on_timer;         /**< Timer fire (keepalive / idle / re-arm); null = no timers. */
     duct_proto_work_fn    on_work;          /**< Worker tour outside a session; null = none. */
@@ -1423,6 +1437,7 @@ typedef struct duct_proto_cfg {
     duct_resolve_mode_t   preparse_mode;    /**< sync / async; ignored when @c preparse is null. */
     void                 *preparse_ctx;     /**< Borrowed; passed to @c preparse (e.g. peer→token map). */
     duct_preparse_reply_fn preparse_reply; /**< Answers a @c resolve_retry, a stream's @c resolve_new ahead of the session's first byte, and a @c resolve_hold the engine waits on; null sends nothing. */
+    uint64_t              route_key;
     duct_conn_join_fn     on_conn_join;     /**< New leg attached to an existing session; null = silent join. */
     duct_conn_lost_fn     on_conn_lost;     /**< Leg detached, any reason; null = silent loss. */
     duct_peer_auth_fn     on_peer_auth;     /**< Sealed leg's peer named; null = silent. */
@@ -1509,6 +1524,29 @@ duct_admit_slots(const duct_proto_cfg_t *cfg)
             ? admit_reserve_with_push : admit_reserve_response;
 }
 
+struct duct_proto_off_waiter;
+
+typedef void (*duct_proto_off_fn)(duct_proto_t *proto, void *ctx);
+
+/** @brief Runtime-owned lifecycle node of a protocol.
+ *
+ *  The hold word and the off-waiter stack live behind this pointer so a
+ *  borrowed @c const @c duct_proto_t handle can hold and release the
+ *  protocol without casting away const. @c owner names the node's own
+ *  protocol for the off callbacks, which re-enable it. Never written by
+ *  callers; @c duct_proto_create embeds the node in the protocol's own
+ *  allocation.
+ */
+typedef struct duct_proto_rt {
+    /** Hold word: the top byte is the proto state, the low bits count
+     *  outstanding @c duct_proto_post holds. A protocol with outstanding
+     *  holds must not be destroyed. */
+    uint64_t _Atomic life;
+    /* Lock-free Treiber stack of waiter nodes drained once life reaches off/0. */
+    struct duct_proto_off_waiter * _Atomic off_waiters;
+    struct duct_proto *owner;
+} duct_proto_rt_t;
+
 /** @brief Protocol handle — the config, borrowed pointers and all, by value.
  *
  *  Completed here (public) so the runtime and worker can read callbacks and
@@ -1529,10 +1567,9 @@ struct duct_proto {
      *  runtime state the author never sets.
      */
     size_t admit_need[2];
-    /** Hold word owned by the runtime: the top byte is the proto state, the low
-     *  bits count outstanding @c duct_proto_post holds. Never written by
-     *  callers; a protocol with outstanding holds must not be destroyed. */
-    uint64_t _Atomic life;
+    /** Runtime-owned lifecycle node of this protocol's own allocation;
+     *  never written by callers. */
+    duct_proto_rt_t *rt;
 };
 
 /** @brief Borrow the live config off a protocol handle. */
@@ -1581,6 +1618,16 @@ duct_proto_t *duct_proto_create_owning(duct_proto_cfg_t *cfg, duct_wire_t *wire)
  *  @c duct_proto_create are caller-owned and not released here.
  */
 void duct_proto_destroy(duct_proto_t *proto);
+
+[[nodiscard]] duct_result_t duct_proto_drain(duct_engine_t *e, duct_proto_t *proto,
+                                             duct_proto_off_fn done, void *ctx);
+
+[[nodiscard]] duct_result_t duct_proto_disable(duct_engine_t *e, duct_proto_t *proto,
+                                               duct_close_reason_t reason,
+                                               duct_proto_off_fn done, void *ctx);
+
+[[nodiscard]] duct_result_t duct_proto_enable(duct_engine_t *e, duct_proto_t *proto,
+                                              const duct_proto_cfg_t *cfg);
 
 /** @brief Build a stream protocol with the built-in length-prefix wire layer.
  *

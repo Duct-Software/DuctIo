@@ -30,6 +30,7 @@
 #define DUCT_LISTENER_H
 
 #include "duct_core.h"
+#include "duct_hash.h"
 #include "duct_msg.h"
 #include "duct_timer.h"
 #include "duct_types.h"
@@ -93,7 +94,8 @@ void duct_listener_sync_signal(duct_listener_sync_t *sync, bool ok);
 typedef struct duct_listener_reg {
     duct_sock_t _Atomic fd;    /**< Registered node's socket, @c duct_sock_bad
                                  *  while the slot is free. */
-    unsigned            io_id; /**< Registered node's io thread. */
+    unsigned _Atomic    io_id; /**< Registered node's io thread. */
+    uint64_t _Atomic    gen;   /**< Non-zero registration token published on release after fd/io_id. */
 } duct_listener_reg_t;
 
 /** @brief Default classification-read cap when @c duct_listener_cfg_t::peek_cap is 0. */
@@ -159,114 +161,100 @@ typedef struct duct_local_bind {
  *  configured anywhere, @c protos[0] claims everything.
  */
 typedef struct duct_listener duct_listener_t;
+typedef struct duct_listener_sync duct_listener_sync_t;
 
-/** @brief Worker→io wake for one listener's @c dgram_tx_outbox, embedded
- *  in @c duct_listener_t.
- *  @c wake_latch already guarantees at most one in flight per listener. */
+typedef struct duct_route_node {
+    duct_hash_handle_t  hh;
+    uint64_t            key;
+    const duct_proto_t *proto;
+} duct_route_node_t;
+
+static_assert(alignof(duct_route_node_t) <= alignof(const duct_proto_t *),
+    "duct_route_node_t aligns cleanly behind protos[] and bucket heads");
+
+typedef struct duct_protos_box {
+    struct duct_protos_box *retired_next;
+    duct_listener_sync_t   *retire_sync;
+    duct_hash_handle_t    **route_buckets;
+    unsigned                n,
+                            inflight,
+                            route_mask;
+    const duct_proto_t     *protos[];
+} duct_protos_box_t;
+
+DUCT_HASH_DECLARE(duct_protos_box_route_hash_find, duct_protos_box_route_hash_insert,
+                  duct_protos_box_t, route_buckets, duct_route_node_t, uint64_t,
+                  node->key == key, o->route_mask)
+
+static inline const duct_proto_t *
+duct_protos_box_route_find(const duct_protos_box_t *box, uint64_t key)
+{
+    if (!box || !box->route_buckets || key == 0u)
+        return nullptr;
+    auto node = duct_protos_box_route_hash_find(box, key);
+    return node ? node->proto : nullptr;
+}
+
+static inline bool
+duct_protos_box_has(const duct_protos_box_t *box, const duct_proto_t *proto)
+{
+    for (unsigned i = 0u; i < box->n; ++i)
+        if (box->protos[i] == proto)
+            return true;
+    return false;
+}
+
 duct_msg_chain_decl(duct_msg_dgram_tx_kick, duct_listener_t *listener);
 
+/* I/O-thread-private state bits of a duct_listener_t node. */
+typedef enum duct_listener_flags : uint8_t {
+    fl_listener_none           = 0u,
+    fl_listener_closing        = 1u << 0,
+    fl_listener_rx_parked      = 1u << 1,
+    fl_listener_tx_write_armed = 1u << 2,
+} duct_listener_flags_t;
+
 typedef struct duct_listener {
-    duct_sock_t           listen_fd; /**< Bound, non-blocking; @c duct_sock_bad once a path
-                                       *  listener has retired. */
-    const duct_proto_t  **protos;    /**< Owned array of borrowed proto pointers; order = priority. */
-    unsigned              n_protos;  /**< Entries in @c protos; at least 1. */
-    size_t       peek_cap;  /**< Stream: probe read cap — a real read,
-                               *  re-injected into the conn's RX later; dgram: max accepted
-                               *  probe payload. 0 = default for either. */
-    uint32_t     probe_wait_ms; /**< Copied from the cfg at registration; 0 = disabled. */
-    uint16_t     bound_port;    /**< Actual port, OS-assigned if @c addr used @c :0. */
-    uint16_t     peek_min;      /**< Copied from the cfg at registration: bytes a stream first read
-                                  *  has to reach before a pre-parse is asked, 0 = none. A bind
-                                  *  keeps it within the probe read span and refuses it without
-                                  *  @c probe_wait_ms. */
-    unsigned     io_id,         /**< Owning I/O thread index. */
-                 worker;        /**< Worker for @c resolve_async pre-parse, the
-                                  *  one whose RX slot pool a datagram node
-                                  *  reads into, and, for a shared bind where
-                                  *  the port spreads, the one its sessions
-                                  *  run on. */
-    duct_xport_t xport_type;    /**< @c x_tcp; @c x_udp for the shared classification
-                                  *  socket per-peer conns spin off from; @c x_local for a
-                                  *  path listener. The conns a stream node accepts take it
-                                  *  as their own. */
-    duct_local_bind_t *local;   /**< Path-listener state, freed with the node; nullptr unless
-                                  *  @c xport_type is @c x_local. */
-    void       *dgram_peers; /**< @c listener_dgram only: peer-address → conn map, owned
-                                *  and typed by the io module,
-                                *  lazily allocated on the first entry. Freed via @ref
-                                *  duct_io_listener_dgram_peers_free at teardown; nullptr
-                                *  for a stream listener. */
-    void       *dgram_tx_outbox; /**< Outbox of @c x_udp_shared datagrams, an opaque
-                                    *  @c duct_vmq_mpsc_t* with one lane per worker.
-                                    *  @c fl_proto_dgram_shared only, allocated at
-                                    *  registration. A worker stages there every datagram
-                                    *  its fast path does not send and wakes this listener's
-                                    *  I/O thread, the lane's only drainer. Freed at
-                                    *  teardown; nullptr without a shared proto bound. */
-    duct_msg_dgram_tx_kick dgram_tx_kick; /**< @c fl_proto_dgram_shared only: embedded kick
-                                            *  message. Posted via @ref duct_io_post_dgram_tx;
-                                            *  fields set once at registration. */
-    void       *dgram_tx_pool; /**< @c fl_proto_dgram_shared only, iocp without RIO: opaque
-                                  *  send state, owned and typed by the IOCP backend. One
-                                  *  overlapped @c WSASendMsg descriptor per send in flight,
-                                  *  each posting from a slot of @c tx_slots. Allocated by
-                                  *  @ref duct_events_dgram_tx_pool_alloc, freed by @ref
-                                  *  duct_events_dgram_tx_pool_free once its last send
-                                  *  settles; nullptr on every other backend and wherever
-                                  *  RIO is in use. */
-    void       *dgram_tx_rio; /**< @c fl_proto_dgram_shared only, iocp and wsaevent where RIO
-                                 *  is in use: opaque @c duct_rio_tx_t pointer, owned by the
-                                 *  RIO module. Made when the listener registers on its io
-                                 *  thread (@c s_rio_dgram_init), since its request queue
-                                 *  needs a completion queue only that thread's env owns.
-                                 *  Freed by @ref duct_events_dgram_tx_pool_free; nullptr
-                                 *  wherever RIO is not in use for this listener. */
-    uint32_t _Atomic wake_latch;    /**< Kick dedup for @c duct_io_post_dgram_tx: only the
-                                      *  0→1 transition posts, a kick already in
-                                      *  flight covers every lane anyway. The I/O thread
-                                      *  clears it right before draining, so a commit racing
-                                      *  in mid-drain still gets a fresh kick. */
-    bool _Atomic dgram_tx_write_armed; /**< Current write-interest state for @c
-                                          *  duct_events_dgram_tx_interest. Written only by
-                                          *  the io thread (relaxed), which also reads it
-                                          *  back itself so the reconcile only calls the
-                                          *  backend on a genuine transition. */
-    unsigned    pre_conn_refs;  /**< "Something outside still points at this listener" count:
-                                   *  probe-wait @c duct_pre_conn_t holders, live
-                                   *  @c x_udp_shared and @c x_local conns, and in-flight async
-                                   *  pre-parse round trips. io-thread-private. */
-    unsigned    probe_parks;    /**< Probe-wait @c duct_pre_conn_t parks this node holds,
-                                   *  bounded by @c DUCT_LISTENER_PROBE_PARK_MAX because a
-                                   *  stranger spends nothing to occupy one. io-thread-private. */
-    bool        closing;        /**< Close requested while @c pre_conn_refs was still
-                                   *  nonzero — the node stays until the last ref drops, and
-                                   *  @c listen_fd with it unless a path listener retired it
-                                   *  (@c duct_listener_release_pre_conn_ref finishes the close
-                                   *  then). io-thread-private, false otherwise. */
-    bool        rx_parked;      /**< Read interest withdrawn on a dry @c rx_slots,
-                                   *  until that pool's resume puts it back.
-                                   *  io-thread-private. */
-    uint8_t _Atomic dgram_tx_gso_off; /**< @c fl_proto_dgram_shared only: set
-                                          *  once the send path learns the
-                                          *  socket's segmentation offload is
-                                          *  off, so every later send of this
-                                          *  listener skips the grouping
-                                          *  attempt. Written by io, read by
-                                          *  both sides relaxed. */
-    duct_x_slot_pool_t *rx_slots; /**< This node's own RX slot pool: the
-                                     *  classification read lands in it, a
-                                     *  datagram arriving before any conn
-                                     *  exists. Retired with the node, and
-                                     *  reaped at the last slot's return, so
-                                     *  a slot held past the close keeps the
-                                     *  pool mapped; null on a stream node. */
-    duct_x_slot_pool_t  *tx_slots; /**< The pair of TX slot pools workers stage sends into, small
-                                     *  class first. Made by @ref duct_listener_tx_slots_new;
-                                     *  nullptr where the listener's TX is not posted from slots. */
-    unsigned             tx_lane;  /**< Lane the next drain of the outbox starts from, rotating so
-                                     *  that no lane is always served first. io-thread-private. */
-    struct duct_listener *next; /**< Owning io thread's singly-linked list. */
+    duct_cacheline_struct(
+        duct_sock_t          listen_fd;
+        void                *dgram_tx_outbox,
+                            *dgram_tx_rio;
+        duct_x_slot_pool_t  *rx_slots,
+                            *tx_slots;
+        size_t               peek_cap;
+        uint32_t             probe_wait_ms;
+        unsigned             io_id,
+                             worker;
+        duct_xport_t         xport_type;
+        uint8_t _Atomic      dgram_tx_gso_off;
+    ); /* CL0: registration constants + 1-shot GSO latch read by workers and I/O */
+
+    duct_cacheline_struct(
+        duct_protos_box_t     *box;
+        duct_local_bind_t     *local;
+        void                  *dgram_peers,
+                              *dgram_tx_pool;
+        struct duct_listener  *next;
+        unsigned               pre_conn_refs,
+                               probe_parks,
+                               tx_lane;
+        uint16_t               peek_min;
+        duct_listener_flags_t  flags;
+    ); /* CL1: I/O-thread-private state */
+
+    duct_cacheline_struct(
+        uint32_t _Atomic       wake_latch;
+        duct_msg_dgram_tx_kick dgram_tx_kick;
+        uint64_t               gen;
+    ); /* CL2: cross-thread dgram TX kick + cold registration token */
 } duct_listener_t;
+
+static_assert(offsetof(duct_listener_t, box) == duct_cacheline_size,
+              "CL0 must fit in one cache line");
+static_assert(offsetof(duct_listener_t, wake_latch) == 2u * duct_cacheline_size,
+              "CL1 must fit in one cache line");
+static_assert(sizeof(duct_listener_t) == 3u * duct_cacheline_size,
+              "CL2 must fit in one cache line");
 
 /** @brief Largest datagram read @p l offers, bytes: its @c peek_cap, or
  *  @c DUCT_LISTENER_DGRAM_DEFAULT when that is unset or larger.
@@ -365,6 +353,21 @@ duct_result_t duct_listener_route_bind(duct_listener_route_t *route, const duct_
  */
 duct_result_t duct_listener_route_close(duct_listener_route_t *route, duct_sock_t fd);
 
+duct_result_t duct_listener_route_protos_set(duct_listener_route_t *route, duct_sock_t fd,
+                                             const duct_proto_t *const *protos, unsigned n);
+
+bool duct_listener_protos_fit_xport(duct_xport_t xport,
+                                    const duct_proto_t *const *protos, unsigned n);
+
+bool duct_listener_box_fits_xport(duct_xport_t xport, const duct_protos_box_t *box);
+
+bool duct_listener_protos_has_shared(const duct_proto_t *const *protos, unsigned n);
+
+duct_protos_box_t *duct_protos_box_create(const duct_proto_t *const *protos, unsigned n);
+
+bool duct_io_post_listener_protos(unsigned io_id, duct_sock_t fd, uint64_t gen,
+                                  duct_protos_box_t *box, duct_listener_sync_t *sync);
+
 /** @brief Tear down and free every node on @p head. Whole-engine teardown
  *  only (@c s_engine_destroy, after @ref duct_io_listeners_detach).
  */
@@ -398,19 +401,20 @@ void duct_listener_destroy(duct_listener_t *l);
  *  posting, so that path always passes false.
  */
 duct_msg_chain_decl(duct_msg_pre_parse,
-    duct_listener_t              *listener;
     duct_sock_t                   fd;
+    duct_listener_t              *listener;
+    duct_protos_box_t            *box;
+    const duct_proto_t           *proto;         /**< Matched protocol, if any. */
+    duct_handle_t                  join_tok;     /**< Valid if @c resolve_join. */
+    void                         *user_ctx;      /**< Valid if @c resolve_new. */
+    uint32_t                      payload_len;   /**< Bytes of @c payload. */
+    duct_conn_id_t                join_conn_id;  /**< Valid if @c resolve_join. */
     duct_peer_t                   peer;
     duct_peer_t                   local;
-    bool                           fd_registered;
-    duct_resolve_disposition_t    decision;    /**< resolve_new / resolve_join / resolve_reject / resolve_not_me. */
-    uint16_t                      lead;        /**< Leading bytes of @c payload the preparse consumed. */
-    uint32_t                      payload_len; /**< Bytes of @c payload. */
-    const duct_proto_t           *proto;       /**< Matched protocol, if any. */
-    duct_handle_t                  join_tok;    /**< Valid if @c resolve_join. */
-    duct_conn_id_t                join_conn_id; /**< Valid if @c resolve_join. */
-    void                         *user_ctx;   /**< Valid if @c resolve_new. */
-    uint8_t                       payload[]);  /**< Classification bytes, @c payload_len of them. */
+    uint16_t                      lead;          /**< Leading bytes of @c payload the preparse consumed. */
+    duct_resolve_disposition_t    decision;      /**< resolve_new / resolve_join / resolve_reject / resolve_not_me. */
+    bool                          fd_registered;
+    uint8_t                       payload[]);    /**< Classification bytes, @c payload_len of them. */
 
 /** @brief Drop one @c pre_conn_refs reference.
  *  Destroys @p listener, its socket included while still open, when the count

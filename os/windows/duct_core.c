@@ -211,8 +211,15 @@ void duct_vm_discard(void *base, size_t size)
 
 duct_result_t duct_vm_commit(void *base, size_t size)
 {
-    duct_do_if(!VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE), return rc_no_memory);
+    void *ok = VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE);
+    duct_do_if(!ok, return rc_no_memory);
     return rc_ok;
+}
+
+void duct_vm_decommit(void *base, size_t size)
+{
+    if (size)
+        duct_discard VirtualFree(base, size, MEM_DECOMMIT);
 }
 
 void duct_vm_reuse([[maybe_unused]] void *base, [[maybe_unused]] size_t size)

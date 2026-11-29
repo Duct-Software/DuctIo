@@ -99,31 +99,31 @@ on_frame([[maybe_unused]] duct_session_t *s, [[maybe_unused]] duct_conn_id_t cid
 
 /** @brief Matches only once real bytes have arrived — resolve_not_me on a
  *  literally empty peek is exactly the condition probe_wait_ms waits out. */
-static duct_resolve_disposition_t
-content_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek,
-                 [[maybe_unused]] duct_handle_t *out_tok, [[maybe_unused]] duct_conn_id_t *out_conn_id,
-                 [[maybe_unused]] void **out_user_ctx, [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+content_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
-    return peek.size > 0u ? resolve_new : resolve_not_me;
+    return (duct_preparse_answer_t){
+        .disp = peek.size > 0u ? resolve_new : resolve_not_me,
+    };
 }
 
 /** @brief Takes a read that leads with @c lead_tag and consumes the lead; every
  *  read shorter than the lead is counted, which a listener holding its first
  *  read to the lead's width never lets happen before its deadline. */
-static duct_resolve_disposition_t
-lead_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek,
-              [[maybe_unused]] duct_handle_t *out_tok, [[maybe_unused]] duct_conn_id_t *out_conn_id,
-              [[maybe_unused]] void **out_user_ctx, size_t *out_lead)
+static duct_preparse_answer_t
+lead_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size < sizeof lead_tag) {
         duct_atomic_fetch(add, &g_short_asks, 1, relaxed);
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     }
     if (memcmp(peek.data, lead_tag, sizeof lead_tag) != 0)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     duct_atomic_fetch(add, &g_lead_seen, 1, relaxed);
-    *out_lead = sizeof lead_tag;
-    return resolve_new;
+    return (duct_preparse_answer_t){
+        .disp = resolve_new,
+        .lead = (uint16_t)sizeof lead_tag,
+    };
 }
 
 static void s_reset(void)
@@ -479,25 +479,25 @@ static void s_record_fill(uint8_t out[], size_t n)
  *  byte: @c resolve_hold for any read the record has not filled, resolve_new
  *  consuming it once whole, resolve_not_me for anything a record never was.
  *  Every hold is counted. */
-static duct_resolve_disposition_t
-record_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek,
-                [[maybe_unused]] duct_handle_t *out_tok, [[maybe_unused]] duct_conn_id_t *out_conn_id,
-                [[maybe_unused]] void **out_user_ctx, size_t *out_lead)
+static duct_preparse_answer_t
+record_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size == 0u)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     size_t want = peek.data[0];
     if (want < 4u || want > 64u)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     if (peek.size < want) {
         duct_atomic_fetch(add, &g_holds, 1, relaxed);
-        return resolve_hold;
+        return (duct_preparse_answer_t){ .disp = resolve_hold };
     }
     for (size_t i = 1u; i < want; ++i)
         if (peek.data[i] != 'R')
-            return resolve_not_me;
-    *out_lead = want;
-    return resolve_new;
+            return (duct_preparse_answer_t){ .disp = resolve_not_me };
+    return (duct_preparse_answer_t){
+        .disp = resolve_new,
+        .lead = (uint16_t)want,
+    };
 }
 
 /** @brief A record and a frame behind it dripped a byte at a time: every short read holds, the
@@ -597,30 +597,30 @@ static void s_wide_record_fill(uint8_t out[], size_t len, size_t width)
  *  first two bytes: @c resolve_hold for any read short of the width,
  *  resolve_new consuming it once whole, resolve_not_me for anything a record
  *  never was. Every hold is counted. */
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 wide_record_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-                     duct_view_u8 peek, [[maybe_unused]] duct_handle_t *out_tok,
-                     [[maybe_unused]] duct_conn_id_t *out_conn_id,
-                     [[maybe_unused]] void **out_user_ctx, size_t *out_lead)
+                     duct_view_u8 peek)
 {
     if (peek.size == 0u)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     if (peek.size < 2u) {
         duct_atomic_fetch(add, &g_holds, 1, relaxed);
-        return resolve_hold;
+        return (duct_preparse_answer_t){ .disp = resolve_hold };
     }
     size_t want = (size_t)peek.data[0] << 8 | peek.data[1];
     if (want < 4u || want > 4096u)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     if (peek.size < want) {
         duct_atomic_fetch(add, &g_holds, 1, relaxed);
-        return resolve_hold;
+        return (duct_preparse_answer_t){ .disp = resolve_hold };
     }
     for (size_t i = 2u; i < want; ++i)
         if (peek.data[i] != 'R')
-            return resolve_not_me;
-    *out_lead = want;
-    return resolve_new;
+            return (duct_preparse_answer_t){ .disp = resolve_not_me };
+    return (duct_preparse_answer_t){
+        .disp = resolve_new,
+        .lead = (uint16_t)want,
+    };
 }
 
 /** @brief The hold boundary at the largest span a listener takes: a record one
@@ -689,25 +689,25 @@ static bool hold_answer([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_
 }
 
 /** @brief Holds a short record the way @c record_preparse does, its reply staged for the park. */
-static duct_resolve_disposition_t
-answer_hold_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek,
-                     [[maybe_unused]] duct_handle_t *out_tok, [[maybe_unused]] duct_conn_id_t *out_conn_id,
-                     [[maybe_unused]] void **out_user_ctx, size_t *out_lead)
+static duct_preparse_answer_t
+answer_hold_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size == 0u)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     size_t want = peek.data[0];
     if (want < 4u || want > 64u)
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     if (peek.size < want) {
         duct_atomic_fetch(add, &g_holds, 1, relaxed);
-        return resolve_hold;
+        return (duct_preparse_answer_t){ .disp = resolve_hold };
     }
     for (size_t i = 1u; i < want; ++i)
         if (peek.data[i] != 'R')
-            return resolve_not_me;
-    *out_lead = want;
-    return resolve_new;
+            return (duct_preparse_answer_t){ .disp = resolve_not_me };
+    return (duct_preparse_answer_t){
+        .disp = resolve_new,
+        .lead = (uint16_t)want,
+    };
 }
 
 /** @brief A record stopped short is answered at the park: the reply is the socket's first
@@ -787,15 +787,13 @@ static atomic_int g_retried;
 
 /** @brief Answers a stream that opens on the probe byte with @c resolve_retry;
  *  anything else is none of this protocol's. */
-static duct_resolve_disposition_t
-probe_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek,
-               [[maybe_unused]] duct_handle_t *out_tok, [[maybe_unused]] duct_conn_id_t *out_conn_id,
-               [[maybe_unused]] void **out_user_ctx, [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+probe_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size < 1u || peek.data[0] != 'P')
-        return resolve_not_me;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
     duct_atomic_fetch(add, &g_retried, 1, relaxed);
-    return resolve_retry;
+    return (duct_preparse_answer_t){ .disp = resolve_retry };
 }
 
 /** @brief The stateless answer a retried stranger's probe earns. */
@@ -862,15 +860,15 @@ static bool sc_retry_answer(void)
 static atomic_int g_new_opens;
 
 /** @brief Admits any non-empty read as a new session, naming a user ctx the open sees. */
-static duct_resolve_disposition_t
-admit_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek,
-               [[maybe_unused]] duct_handle_t *out_tok, [[maybe_unused]] duct_conn_id_t *out_conn_id,
-               void **out_user_ctx, [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+admit_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size < 1u)
-        return resolve_not_me;
-    *out_user_ctx = (void *)1;
-    return resolve_new;
+        return (duct_preparse_answer_t){ .disp = resolve_not_me };
+    return (duct_preparse_answer_t){
+        .disp     = resolve_new,
+        .user_ctx = (void *)1,
+    };
 }
 
 /** @brief Counts the opens that carried the preparse's user ctx. */

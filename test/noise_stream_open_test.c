@@ -65,13 +65,13 @@ static uint8_t so_byte(unsigned idx, size_t j)
     return (uint8_t)(0xA0u + 29u * idx + 5u * j);
 }
 
-static size_t so_next([[maybe_unused]] void *ctx, unsigned idx, uint8_t *out, size_t cap)
+static size_t so_next([[maybe_unused]] void *ctx, unsigned idx, duct_view_u8 out)
 {
     if (idx >= s_count)
         return 0u;
     size_t n = so_len[idx % so_lens];
-    for (size_t j = 0u; j < n && n <= cap; ++j)
-        out[j] = so_byte(idx, j);
+    for (size_t j = 0u; j < n && n <= out.size; ++j)
+        out.data[j] = so_byte(idx, j);
     return n;
 }
 
@@ -129,10 +129,12 @@ static size_t so_read_pdu(duct_sock_t fd, uint8_t *buf, size_t cap)
 }
 
 /** @brief The PSK of the one peer there is. */
-static bool so_psk_for(void *ctx, [[maybe_unused]] const uint8_t remote[duct_noise_key_size],
-                       uint8_t out[duct_noise_key_size])
+static bool so_psk_for(void *ctx, [[maybe_unused]] uint8_t psk_slot,
+                       [[maybe_unused]] duct_view_cu8 remote, duct_view_u8 out)
 {
-    memcpy(out, ctx, duct_noise_key_size);
+    if (!ctx || out.size < duct_noise_key_size)
+        return false;
+    memcpy(out.data, ctx, duct_noise_key_size);
     return true;
 }
 
@@ -141,7 +143,7 @@ static bool so_psk_for(void *ctx, [[maybe_unused]] const uint8_t remote[duct_noi
  *  message 3.
  *  @return nullptr when each held, else what failed. */
 static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
-                           const duct_noise_keypair_t *srv_kp, const uint8_t *psk,
+                           const duct_noise_static_slot_t *srv_slot, const uint8_t *psk,
                            duct_noise_pattern_t pattern)
 {
     struct pollfd pfd = { .fd = lfd, .events = POLLIN };
@@ -153,7 +155,7 @@ static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
 
     const char *err = nullptr;
     duct_noise_hs_t *hs = nullptr;
-    duct_noise_transport_t tp = {};
+    duct_noise_transport_t *tp = nullptr;
     uint8_t buf[2048],
             out[2048],
             learned[duct_noise_key_size],
@@ -188,18 +190,22 @@ static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
         goto done;
     }
 #endif
-    hs = duct_noise_hs_create_for(pattern, srv_kp, nullptr, psk, false, (duct_view_u8){});
+    const duct_noise_suite_t hs_suite = { .pattern = pattern };
+    const duct_view_cu8 psk_v = { psk, duct_noise_key_size };
+    hs = duct_noise_hs_create(&hs_suite, seal_framing_stream, 1u, srv_slot,
+                              psk ? 1u : 0u, psk ? &psk_v : nullptr,
+                              (duct_view_cu8){}, false, (duct_view_cu8){});
     if (!hs) { err = "responder handshake create failed"; goto done; }
-    ok = pattern == noise_pattern_xkpsk3
-        ? duct_noise_hs_read_msg1_xk(hs, (duct_view_u8){ buf, len }, sizeof offer, offer, &offer_len)
-        : duct_noise_hs_read_msg1(hs, (duct_view_u8){ buf, len }, learned, sizeof offer, offer, &offer_len);
+    ok = duct_noise_hs_read_step(hs, (duct_view_cu8){ buf, len }, nullptr,
+                                 pattern == noise_pattern_xkpsk3 ? (duct_view_u8){}
+                                                                 : (duct_view_u8){ learned, sizeof learned },
+                                 nullptr, (duct_view_u8){ offer, sizeof offer }, &offer_len);
     if (!ok) {
         err = "message 1 did not parse behind the opening";
         goto done;
     }
-    ok = pattern == noise_pattern_xkpsk3
-        ? duct_noise_hs_write_msg2_xk(hs, (duct_view_u8){}, sizeof out - 2u, out + 2u, &len)
-        : duct_noise_hs_write_msg2(hs, (duct_view_u8){}, sizeof out - 2u, out + 2u, &len);
+    ok = duct_noise_hs_write_step(hs, (duct_view_cu8){},
+                                  (duct_view_u8){ out + 2u, sizeof out - 2u }, &len);
     if (!ok) {
         err = "write_msg2 failed";
         goto done;
@@ -216,8 +222,10 @@ static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
             err = "the client's message 3 never arrived";
             goto done;
         }
-        if (!duct_noise_hs_read_msg3_xk(hs, (duct_view_u8){ buf, len }, so_psk_for, (void *)psk, learned,
-                                        sizeof offer, offer, &offer_len)) {
+        const duct_noise_read_policy_t pol = { .ctx = (void *)psk, .psk_for = so_psk_for };
+        if (!duct_noise_hs_read_step(hs, (duct_view_cu8){ buf, len }, psk ? &pol : nullptr,
+                                     (duct_view_u8){ learned, sizeof learned }, nullptr,
+                                     (duct_view_u8){ offer, sizeof offer }, &offer_len)) {
             err = "message 3 did not read";
             goto done;
         }
@@ -230,12 +238,13 @@ static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
         err = "the client's key confirmation never arrived";
         goto done;
     }
-    if (!duct_noise_transport_unseal(&tp, (duct_view_u8){ buf, len }, sizeof out, out, &plen))
+    if (!duct_noise_transport_unseal(tp, (duct_view_cu8){ buf, len },
+                                     (duct_view_u8){ out, sizeof out }, &plen))
         err = "the key confirmation did not unseal";
 
 done:
     duct_noise_hs_destroy(hs);
-    duct_noise_transport_destroy(&tp);
+    duct_noise_transport_destroy(tp);
     duct_sock_close(fd);
     return err;
 }
@@ -246,15 +255,30 @@ int main(int argc, char **argv)
     duct_noise_pattern_t pattern = argc > 1 && strcmp(argv[1], "xk") == 0 ? noise_pattern_xkpsk3
                                                                           : noise_pattern_ikpsk2;
 
-    duct_noise_keypair_t srv_kp, cli_kp;
-    if (!duct_noise_keypair_generate(&srv_kp) || !duct_noise_keypair_generate(&cli_kp)) {
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "noise_stream_open: keypair generation failed\n");
         return 1;
     }
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
     uint8_t psk[duct_noise_key_size] = {};
-    duct_noise_cfg_t cli_cfg = { .local_static = cli_kp, .opening_next = so_next,
+    duct_noise_cfg_t cli_cfg = { .n_static_slots = 1u, .static_slots = &cli_slot,
+                                 .opening_next = so_next,
                                  .suite = { .pattern = pattern } };
-    memcpy(cli_cfg.remote_static_pub, srv_kp.pub, duct_noise_key_size);
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) {
@@ -295,7 +319,7 @@ int main(int argc, char **argv)
         if (duct_io_connect(io, addr, cli[i], nullptr, x_tcp) != rc_ok)
             err = "connect failed";
         else
-            err = so_peer(lfd, &so_cases[i], &srv_kp, psk, pattern);
+            err = so_peer(lfd, &so_cases[i], &srv_slot, psk, pattern);
         duct_sock_close(lfd);
         if (err)
             fprintf(stderr, "noise_stream_open: case \"%s\"\n", so_cases[i].name);

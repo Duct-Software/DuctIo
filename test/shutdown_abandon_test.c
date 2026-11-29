@@ -247,7 +247,7 @@ static void io_stack_sweep(duct_vmq_mpsc_t *wfq)
     auto reg_sync = sync_new();
     assert(duct_io_post_listener_register(reg_listener, reg_sync));
     auto close_sync = sync_new();
-    assert(duct_io_post_listener_close(0u, duct_sock_bad, close_sync));
+    assert(duct_io_post_listener_close(0u, duct_sock_bad, 0u, close_sync));
 
     assert(duct_io_post_attach_inter(0u, &tok, 1u, nullptr));
 

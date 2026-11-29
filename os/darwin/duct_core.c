@@ -115,6 +115,11 @@ duct_result_t duct_vm_commit([[maybe_unused]] void *base, [[maybe_unused]] size_
     return rc_ok;
 }
 
+void duct_vm_decommit(void *base, size_t size)
+{
+    duct_vm_discard(base, size);
+}
+
 void duct_vm_reuse(void *base, size_t size)
 {
     if (size)

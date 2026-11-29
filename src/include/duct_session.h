@@ -99,6 +99,7 @@ typedef enum duct_session_flags : uint8_t {
 
     /** @brief The session block's streams region is initialized. */
     fl_session_multiplexed = 1u << 0,
+    fl_session_shutdown_sent = 1u << 1,
 } duct_session_flags_t;
 
 static_assert(sizeof(duct_session_flags_t) == sizeof(uint8_t),
@@ -354,6 +355,12 @@ duct_nonnull(1) bool duct_session_dead_tick(duct_session_t *s);
  */
 void duct_sessions_reclaim_shutdown(void);
 
+typedef void (*duct_session_walk_fn)(duct_session_t *s, void *ctx);
+
+void duct_sessions_for_each_worker_proto(unsigned worker_id, const duct_proto_t *proto,
+                                         duct_session_state_t max_state, duct_session_walk_fn fn,
+                                         void *ctx);
+
 /** @brief Take a session block and publish it attached to @p worker_id.
  *  The owner's id is stored ahead of the @c sess_attached release, so a
  *  later join leg always routes to it; the generation bumps, the body
@@ -386,9 +393,9 @@ struct duct_block_pool *duct_session_pool_blocks(void);
 duct_nonnull(1) duct_conn_counters_t *duct_session_counters(const duct_session_t *s);
 
 /** @brief Keyed timers a session holds live at once.
- *  The public contract of @c duct_response_t's timer key states this figure.
+ *  Mirrors the public contract @ref duct_session_max_timer_keys.
  */
-static constexpr unsigned session_timer_keys = 8u;
+static constexpr unsigned session_timer_keys = duct_session_max_timer_keys;
 
 /** @brief One slot of a session's keyed timers. */
 typedef struct duct_session_timer_key {

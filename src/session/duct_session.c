@@ -15,6 +15,7 @@
 #include "duct_dgram_rec.h"
 #include "duct_relay.h"
 #include "duct_protocol.h"
+#include "duct_proto.h"
 #include "duct_stream_ctx.h"
 #include "duct_hash.h"
 #include "duct_core.h"
@@ -48,9 +49,11 @@ void duct_session_close_walk(duct_session_t *s, duct_close_reason_t reason)
      * session that is already tearing down. The shared switch ctx goes with
      * it — a session past attached drops its whole switch in
      * duct_session_apply_switch's state check. */
+    auto abandoned = s->switch_next;
     s->switch_next = nullptr;
     s->switch_ctx = nullptr;
     s->switch_stage = switch_none;
+    duct_proto_release(abandoned);
     /* Close requests only: detach runs from duct_session_exec_conn_lost once
      * each leg's fence quiesces, so its discard and cancel steps see the leg
      * still attached. A close_normal leg's request waits behind the leg's
@@ -161,6 +164,17 @@ duct_exec_rc_t duct_session_exec_open(void *self)
     if (!conn) {
         if (msg->dialed)
             duct_session_dial_lost(cfg, msg->user_ctx, rc_closed);
+        duct_proto_release(msg->proto);
+        return duct_msg_done(msg);
+    }
+    auto st = duct_proto_state_of(msg->proto);
+    if (st >= proto_closing || (!msg->dialed && st != proto_on)) {
+        rc_open_refused:
+        s_worker_retire_pre_open(conn);
+        duct_conn_release(conn);
+        if (msg->dialed)
+            duct_session_dial_lost(cfg, msg->user_ctx, rc_invalid_order);
+        duct_proto_release(msg->proto);
         return duct_msg_done(msg);
     }
     size_t need = duct_worker_admit_need(msg->proto, duct_admit_slots(cfg));
@@ -168,6 +182,10 @@ duct_exec_rc_t duct_session_exec_open(void *self)
         return exec_defer;
     if (!duct_worker_admit_leg(msg->conn, need))
         return exec_defer;
+
+    st = duct_proto_state_of(msg->proto);
+    if (st >= proto_closing || (!msg->dialed && st != proto_on))
+        goto rc_open_refused;
 
     duct_result_t rc = rc_no_memory;
     auto s = duct_session_acquire(conn->worker_id);
@@ -189,10 +207,12 @@ duct_exec_rc_t duct_session_exec_open(void *self)
         /* The open never ran, so the session rolls back with no session
          * callback; the conn, already bound, closes by request and its
          * conn_lost fence finds no session. */
+        s->proto = nullptr;
         duct_session_release(s);
         duct_io_post_close_request(&msg->conn, close_protocol_error);
         if (msg->dialed)
             duct_session_dial_lost(cfg, msg->user_ctx, rc_invalid_arg);
+        duct_proto_release(msg->proto);
         return duct_msg_done(msg);
     }
     if (cfg->create_state) {
@@ -216,12 +236,14 @@ duct_exec_rc_t duct_session_exec_open(void *self)
     return duct_msg_done(msg);
 
 fail_release:
+    s->proto = nullptr;
     duct_session_release(s);
 fail_retire:
     s_worker_retire_pre_open(conn);
     duct_conn_release(conn);
     if (msg->dialed)
         duct_session_dial_lost(cfg, msg->user_ctx, rc);
+    duct_proto_release(msg->proto);
     return duct_msg_done(msg);
 }
 
@@ -651,6 +673,8 @@ duct_result_t duct_proto_switch(duct_session_t *s, const duct_proto_t *next,
 {
     duct_do_if(!s || !next || !next->cfg.on_frame, return rc_invalid_arg);
     duct_do_if(s->switch_next, return rc_again);
+    bool held = duct_proto_hold_root(next);
+    duct_do_if(!held, return rc_invalid_order);
     s->switch_next = next;
     s->switch_ctx = migration_ctx;
     return rc_ok;
@@ -674,7 +698,10 @@ static void s_session_finish_switch(duct_session_t *s, const duct_proto_t *next,
     void *new_state = nullptr;
     if (next_cfg->create_state) {
         auto rc = next_cfg->create_state(s, next_cfg->create_state_ctx, &new_state);
-        duct_do_if(rc != rc_ok, return); /* abort, stay on old proto */
+        if (rc != rc_ok) {
+            duct_proto_release(next);
+            return;
+        }
     }
     /* Leave phase: old proto sees its live streams. */
     duct_leave_t disp = leave_destroy;
@@ -683,6 +710,7 @@ static void s_session_finish_switch(duct_session_t *s, const duct_proto_t *next,
     if (disp == leave_reject) {
         if (next_cfg->destroy_state && new_state)
             next_cfg->destroy_state(s, next_cfg->create_state_ctx, new_state);
+        duct_proto_release(next);
         return; /* abort, stay on old proto */
     }
     /* Teardown old live streams (on_stream_close fires on the old proto). */
@@ -703,6 +731,7 @@ static void s_session_finish_switch(duct_session_t *s, const duct_proto_t *next,
     if (erc != rc_ok) {
         if (next_cfg->destroy_state && new_state)
             next_cfg->destroy_state(s, next_cfg->create_state_ctx, new_state);
+        duct_proto_release(next);
         duct_session_close_walk(s, close_protocol_error);
         return;
     }
@@ -711,6 +740,15 @@ static void s_session_finish_switch(duct_session_t *s, const duct_proto_t *next,
         old_cfg->destroy_state(s, old_cfg->create_state_ctx, s->proto_state);
     s->proto = next;
     s->proto_state = new_state;
+    if (old_cfg->wire == next_cfg->wire) {
+        duct_conn_handle_t handle;
+        duct_session_for_each_leg(s, i, handle) {
+            auto conn = duct_conn_by_handle(handle);
+            if (conn)
+                duct_conn_proto_swap(conn, next);
+        }
+    }
+    duct_proto_release(old);
     duct_worker_idle_arm(s);
 }
 
@@ -728,7 +766,10 @@ duct_result_t duct_session_apply_switch(duct_session_t *s)
     /* Abandon the switch if the session is no longer live (e.g. the same
      * callback also declared close_target=session). */
     auto st = duct_atomic_load(&s->state, acquire);
-    duct_do_if(st != sess_attached, return rc_closed);
+    if (st != sess_attached) {
+        duct_proto_release(next);
+        return rc_closed;
+    }
     if (duct_worker_session_tx_parked(s)) {
         s->switch_next = next;
         s->switch_ctx = ctx;
@@ -758,8 +799,10 @@ duct_result_t duct_session_apply_switch(duct_session_t *s)
         /* Refused: a leg wire that the rebind replaces with the incoming proto's,
          * and a leg that needs a wire, left by the rebind with none. */
         if ((conn->wire && conn->wire != cur_cfg->wire)
-            || (duct_xport_needs_wire(conn->xport_type) && !next_cfg->wire))
+            || (duct_xport_needs_wire(conn->xport_type) && !next_cfg->wire)) {
+            duct_proto_release(next);
             return rc_invalid_order;
+        }
         ++pending;
     }
     if (pending == 0u) {

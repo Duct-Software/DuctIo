@@ -29,7 +29,7 @@ endif()
 duct_cache_uint(DUCT_SESSION_MAX_LEGS 16 "Maximum concurrent legs (bound conns) per session")
 duct_cache_uint(DUCT_SESSION_MAX_STREAMS 128 "Maximum concurrent streams per multiplexed session")
 duct_cache_uint(DUCT_CONN_TX_OLB_CAP 65536 "Per-conn TX OLB capacity in bytes, the floor a protocol's tx_olb_cap raises")
-duct_cache_uint(DUCT_CONN_RX_OLB_CAP 196608 "Per-conn RX OLB capacity in bytes")
+duct_cache_uint(DUCT_CONN_RX_OLB_CAP 131072 "Per-conn RX OLB capacity in bytes")
 duct_cache_uint(DUCT_DGRAM_TX_OUTBOX_LANE_CAP 131072 "Per-worker lane capacity for a listener's dgram_tx_outbox, bytes")
 duct_cache_uint(DUCT_DGRAM_SOCK_RCVBUF 8388608 "Kernel SO_RCVBUF requested for datagram sockets, bytes: what a socket holds while its RX slot pool is stalled, ~64 ms of a 1 Gbit/s socket")
 duct_cache_uint(DUCT_DGRAM_SOCK_SNDBUF 4194304 "Kernel SO_SNDBUF requested for datagram listener sockets and a Windows x_udp_peer dial, bytes")
@@ -113,6 +113,18 @@ option(DUCT_WITH_OPENSSL
 option(DUCT_WITH_NOISE
     "Build the Noise protocol engines (IKpsk2, XKpsk3) and tests"
     OFF)
+
+if(DUCT_WITH_OPENSSL)
+    set(DUCT_BUILD_WITH_OPENSSL 1)
+else()
+    set(DUCT_BUILD_WITH_OPENSSL 0)
+endif()
+
+if(DUCT_WITH_NOISE)
+    set(DUCT_BUILD_WITH_NOISE 1)
+else()
+    set(DUCT_BUILD_WITH_NOISE 0)
+endif()
 
 include(CheckCSourceCompiles)
 set(_duct_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")

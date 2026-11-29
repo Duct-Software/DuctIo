@@ -356,7 +356,8 @@ void duct_events_dgram_tx_interest(duct_events_env_t *env, duct_listener_t *list
 {
     unsigned i = s_find_slot(env, listener->listen_fd);
     duct_do_if(i == UINT_MAX, return);
-    env->fds[i].events = (short)((listener->rx_parked ? 0 : POLLIN) | (armed ? POLLOUT : 0));
+    env->fds[i].events = (short)((duct_has(listener->flags, fl_listener_rx_parked) ? 0 : POLLIN)
+                                 | (armed ? POLLOUT : 0));
 }
 
 void duct_events_listener_rx_interest(duct_events_env_t *env, duct_listener_t *listener, bool want)

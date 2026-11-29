@@ -169,6 +169,8 @@ s_retry_save(const duct_wfq_route_t *route, duct_frame_rx_ctx_t *ctx,
 {
     auto conn = duct_conn_by_handle(handle);
     duct_do_if(!conn || n > duct_wfq_quota_norm, return false);
+    if (!duct_conn_ensure_tail(conn))
+        return false;
     auto node = duct_conn_retry_node(conn);
     node->worker_id = worker_id;
     node->from = 0u;
@@ -518,17 +520,21 @@ void duct_frame_rx_post(const duct_wfq_route_t *route, duct_frame_rx_ctx_t *ctx,
     auto lane = duct_wfq_pri_lane(wfq_pri_norm, conn->worker_id, route->n_workers,
                                   route->thread_id, route->n_io);
 
-    if (conn->wire && conn->wire_parser) {
+    if (conn->wire && conn->wire_parser && conn->wire->on_parse) {
         s_frame_rx_post_wire(route, ctx, conn, rx, handle, lane, tail, off);
         return;
     }
 
     /* Raw path: one read span posted as a single-frame batch, so a WFQ-full
-     * push shares the same retry mechanism as the wire path. */
+     * push shares the same retry mechanism as the wire path. Self-framing
+     * sealed stream wires (on_parse == nullptr, unseal != nullptr) ride the
+     * same zero-parse handoff with their sealed_epoch stamped. */
+    uint8_t sealed_epoch = (conn->wire && conn->wire->unseal) ? conn->wire_epoch : 0u;
     duct_msg_frame_t desc = {
-        .offset      = (uint32_t)off,
-        .len         = (uint32_t)avail,
-        .stream_id   = duct_stream_id_default
+        .offset       = (uint32_t)off,
+        .len          = (uint32_t)avail,
+        .stream_id    = duct_stream_id_default,
+        .sealed_epoch = sealed_epoch,
     };
     if (s_batch_push_shrink(route, lane, handle, &desc, 1u, ctx->batch_buf) > 0u)
         rx->posted_off = tail;

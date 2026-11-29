@@ -377,19 +377,29 @@ duct_timer_add(duct_timers_t *tl, uint8_t proc_idx,
  *  @return Self-routing handle or @ref timer_handle_null on OOM.
  */
 duct_nonnull(1, 8) static inline duct_timer_handle_t
-duct_timer_add_ctx(duct_timers_t *tl, uint8_t proc_idx,
-                   uint8_t worker_slot, uint64_t delay_us, uint64_t interval_us,
-                   uint32_t iterations, duct_exec_fn exec,
-                   const duct_timer_ctx_t *ctx)
+duct_timer_add_ctx_owned(duct_timers_t *tl, uint8_t proc_idx,
+                         uint8_t worker_slot, uint64_t delay_us, uint64_t interval_us,
+                         uint32_t iterations, duct_exec_fn exec,
+                         const duct_timer_ctx_t *ctx, void (*arg_free)(void *))
 {
     auto t = duct_timer_new(tl);
     duct_do_if(!t, return timer_handle_null);
     t->exec       = exec;
     t->ctx        = *ctx;
     t->arg        = t;
-    t->arg_free   = nullptr;
+    t->arg_free   = arg_free;
     t->iterations = iterations;
     return duct_timer_publish(tl, t, proc_idx, worker_slot, delay_us, interval_us);
+}
+
+duct_nonnull(1, 8) static inline duct_timer_handle_t
+duct_timer_add_ctx(duct_timers_t *tl, uint8_t proc_idx,
+                   uint8_t worker_slot, uint64_t delay_us, uint64_t interval_us,
+                   uint32_t iterations, duct_exec_fn exec,
+                   const duct_timer_ctx_t *ctx)
+{
+    return duct_timer_add_ctx_owned(tl, proc_idx, worker_slot, delay_us, interval_us,
+                                    iterations, exec, ctx, nullptr);
 }
 
 /** @brief Cancel a timer by handle: release its arg and remove the id-hash

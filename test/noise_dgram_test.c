@@ -167,7 +167,7 @@ static const char *nd_budget_cap(duct_noise_cfg_t *cfg)
     for (unsigned i = 0u; i < sizeof cases / sizeof cases[0]; ++i)
         for (size_t past = 0u; past < 2u; ++past) {
             duct_seal_engine_vtbl_t vt;
-            duct_noise_vtbl_make(&vt, cases[i].cap + past);
+            duct_noise_vtbl_make(&vt, cases[i].framing, cases[i].cap + past);
             auto wire = duct_wire_create_sealed(&(duct_sealed_wire_cfg_t){
                 .engine = &vt, .engine_cfg = cfg,
                 .role = seal_role_initiator, .framing = cases[i].framing,
@@ -193,7 +193,7 @@ static const char *nd_budget_cap(duct_noise_cfg_t *cfg)
 static const char *nd_framing_half(duct_noise_cfg_t *cfg)
 {
     duct_seal_engine_vtbl_t vt;
-    duct_noise_vtbl_make(&vt, duct_noise_vtbl()->engine_hs_budget);
+    duct_noise_vtbl_make(&vt, seal_framing_datagram, duct_noise_vtbl()->engine_hs_budget);
     vt.pdu_len = nullptr;
     vt.pdu_hdr_size = 0u;
 
@@ -364,36 +364,40 @@ static ssize_t nd_peer_recv(duct_sock_t fd, uint8_t *buf, size_t cap,
 }
 
 /** @brief The pre-shared key of the one peer there is, @p ctx being that key. */
-static bool nd_psk_for(void *ctx, [[maybe_unused]] const uint8_t remote[duct_noise_key_size],
-                       uint8_t out[duct_noise_key_size])
+static bool nd_psk_for(void *ctx, [[maybe_unused]] uint8_t slot,
+                       [[maybe_unused]] duct_view_cu8 remote, duct_view_u8 out)
 {
-    memcpy(out, ctx, duct_noise_key_size);
+    if (!ctx || out.size < duct_noise_key_size)
+        return false;
+    memcpy(out.data, ctx, duct_noise_key_size);
     return true;
 }
 
 /** @brief The responder's handshake under the pattern of the run. */
-static duct_noise_hs_t *nd_resp_new(const duct_noise_keypair_t *srv_kp, const uint8_t *psk)
+static duct_noise_hs_t *nd_resp_new(const duct_noise_static_slot_t *srv_slot, const uint8_t *psk)
 {
-    return duct_noise_hs_create_for(g_pattern, srv_kp, nullptr, psk, false, (duct_view_u8){});
+    const duct_noise_suite_t s = { .pattern = g_pattern };
+    const duct_view_cu8 psk_v = { psk, duct_noise_key_size };
+    return duct_noise_hs_create(&s, seal_framing_stream, 1u, srv_slot,
+                                psk ? 1u : 0u, psk ? &psk_v : nullptr,
+                                (duct_view_cu8){}, false, (duct_view_cu8){});
 }
 
 /** @brief The responder reads message 1. */
-static bool nd_resp_read1(duct_noise_hs_t *hs, duct_view_u8 msg)
+static bool nd_resp_read1(duct_noise_hs_t *hs, duct_view_cu8 msg)
 {
     uint8_t learned[duct_noise_key_size],
             offer[duct_noise_hs_pad_max];
     size_t offer_len = 0u;
-    return g_pattern == noise_pattern_xkpsk3
-         ? duct_noise_hs_read_msg1_xk(hs, msg, sizeof offer, offer, &offer_len)
-         : duct_noise_hs_read_msg1(hs, msg, learned, sizeof offer, offer, &offer_len);
+    return duct_noise_hs_read_step(hs, msg, nullptr,
+                                   (duct_view_u8){ learned, sizeof learned }, nullptr,
+                                   (duct_view_u8){ offer, sizeof offer }, &offer_len);
 }
 
 /** @brief The responder writes message 2 around no payload. */
 static bool nd_resp_write2(duct_noise_hs_t *hs, uint8_t *out, size_t cap, size_t *len)
 {
-    return g_pattern == noise_pattern_xkpsk3
-         ? duct_noise_hs_write_msg2_xk(hs, (duct_view_u8){}, cap, out, len)
-         : duct_noise_hs_write_msg2(hs, (duct_view_u8){}, cap, out, len);
+    return duct_noise_hs_write_step(hs, (duct_view_cu8){}, (duct_view_u8){ out, cap }, len);
 }
 
 /** @brief Under XKpsk3 take message 3 off @p fd, each PDU leading with @p prefix
@@ -411,9 +415,11 @@ static const char *nd_resp_last(duct_sock_t fd, duct_noise_hs_t *hs, const uint8
     ssize_t got = nd_peer_recv(fd, buf, sizeof buf, peer);
     if (got < (ssize_t)prefix || (prefix != 0u && nd_get_len(buf) != (size_t)got - prefix))
         return "message 3 never arrived as one framed datagram";
-    return duct_noise_hs_read_msg3_xk(hs, (duct_view_u8){ buf + prefix, (size_t)got - prefix },
-                                      nd_psk_for, (void *)psk, learned, sizeof offer, offer,
-                                      &offer_len)
+    const duct_noise_read_policy_t pol = { .ctx = (void *)psk, .psk_for = nd_psk_for };
+    return duct_noise_hs_read_step(hs, (duct_view_cu8){ buf + prefix, (size_t)got - prefix },
+                                   psk ? &pol : nullptr,
+                                   (duct_view_u8){ learned, sizeof learned }, nullptr,
+                                   (duct_view_u8){ offer, sizeof offer }, &offer_len)
          ? nullptr : "read_msg3 failed";
 }
 
@@ -432,7 +438,7 @@ static const char *nd_resp_last(duct_sock_t fd, duct_noise_hs_t *hs, const uint8
  *  The conn stays open past the scenario, so its protocol goes to @p keep for
  *  main to release once the engine stops, and its wire borrows @p cfg.
  */
-static const char *nd_forgery(duct_engine_t *io, const duct_noise_keypair_t *srv_kp,
+static const char *nd_forgery(duct_engine_t *io, const duct_noise_static_slot_t *srv_slot,
                               duct_noise_cfg_t *cfg, const uint8_t *psk, duct_proto_t **keep)
 {
     uint16_t port = 0u;
@@ -442,7 +448,7 @@ static const char *nd_forgery(duct_engine_t *io, const duct_noise_keypair_t *srv
 
     const char *err = nullptr;
     duct_proto_t *proto = nullptr;
-    duct_noise_transport_t tp = {};
+    duct_noise_transport_t *tp = nullptr;
     duct_noise_hs_t *hs = nullptr;
     uint8_t buf[512];
     struct sockaddr_in peer = {};
@@ -482,10 +488,10 @@ static const char *nd_forgery(duct_engine_t *io, const duct_noise_keypair_t *srv
         err = "message 1 never arrived as one framed datagram";
         goto done;
     }
-    hs = nd_resp_new(srv_kp, psk);
+    hs = nd_resp_new(srv_slot, psk);
     if (!hs) { err = "responder handshake create failed"; goto done; }
-    if (!nd_resp_read1(hs, (duct_view_u8){ buf + nd_prefix, (size_t)got - nd_prefix })) {
-        err = "read_msg1 failed";
+    if (!nd_resp_read1(hs, (duct_view_cu8){ buf + nd_prefix, (size_t)got - nd_prefix })) {
+        err = "read_step(msg1) failed";
         goto done;
     }
     if (!nd_resp_write2(hs, buf + 1u + nd_prefix, sizeof buf - 1u - nd_prefix, &len)) {
@@ -522,9 +528,9 @@ static const char *nd_forgery(duct_engine_t *io, const duct_noise_keypair_t *srv
     }
 
     {
-        size_t sealed = duct_noise_transport_seal(&tp,
+        size_t sealed = duct_noise_transport_seal(tp,
             &(duct_view_u8){ (void *)probe, sizeof probe - 1u }, 1u,
-            sizeof buf - 1u - nd_prefix, buf + 1u + nd_prefix);
+            (duct_view_u8){ buf + 1u + nd_prefix, sizeof buf - 1u - nd_prefix });
         if (!sealed) { err = "probe seal failed"; goto done; }
         buf[0] = 0u;
         nd_put_len(buf + 1u, sealed);
@@ -541,7 +547,7 @@ static const char *nd_forgery(duct_engine_t *io, const duct_noise_keypair_t *srv
 
 done:
     duct_noise_hs_destroy(hs);
-    duct_noise_transport_destroy(&tp);
+    duct_noise_transport_destroy(tp);
     duct_sock_close(fd);
     return err;
 }
@@ -751,12 +757,13 @@ typedef struct {
 /** @brief Echo one @c fl_frame_gso frame between an inner-framed shared listener
  *  and an inner-framed x_udp_peer client.
  *  @return nullptr on success, else what failed. */
-static const char *nd_inner(duct_engine_t *io, const duct_noise_keypair_t *srv_kp,
-                            const duct_noise_keypair_t *cli_kp, nd_inner_t *keep)
+static const char *nd_inner(duct_engine_t *io, const duct_noise_static_slot_t *srv_slot,
+                            const duct_noise_static_slot_t *cli_slot, nd_inner_t *keep)
 {
-    keep->srv_cfg = (duct_noise_cfg_t){ .local_static = *srv_kp, .suite.pattern = g_pattern };
-    keep->cli_cfg = (duct_noise_cfg_t){ .local_static = *cli_kp, .suite.pattern = g_pattern };
-    memcpy(keep->cli_cfg.remote_static_pub, srv_kp->pub, duct_noise_key_size);
+    keep->srv_cfg = (duct_noise_cfg_t){ .n_static_slots = 1u, .static_slots = srv_slot,
+                                        .suite.pattern = g_pattern };
+    keep->cli_cfg = (duct_noise_cfg_t){ .n_static_slots = 1u, .static_slots = cli_slot,
+                                        .suite.pattern = g_pattern };
     keep->inner = duct_wire_create_length_prefix(0u);
     keep->srv = keep->inner
         ? nd_inner_proto(duct_noise_vtbl(), keep->inner, &keep->srv_cfg,
@@ -809,12 +816,12 @@ static uint8_t nd_open_byte(unsigned idx, size_t j)
 
 /** @brief The client's opening source: packet @p idx into @p out.
  *  @return its length, 0 past the last packet or where it does not fit @p cap. */
-static size_t nd_open_next([[maybe_unused]] void *ctx, unsigned idx, uint8_t *out, size_t cap)
+static size_t nd_open_next([[maybe_unused]] void *ctx, unsigned idx, duct_view_u8 out)
 {
-    if (idx >= nd_open_n || nd_open_len[idx] > cap)
+    if (idx >= nd_open_n || nd_open_len[idx] > out.size)
         return 0u;
     for (size_t j = 0u; j < nd_open_len[idx]; ++j)
-        out[j] = nd_open_byte(idx, j);
+        out.data[j] = nd_open_byte(idx, j);
     return nd_open_len[idx];
 }
 
@@ -872,8 +879,8 @@ static const char *nd_open_recv(duct_sock_t fd, duct_noise_transport_t *tp)
         if (n < (ssize_t)nd_prefix || nd_get_len(dgram) != (size_t)n - nd_prefix)
             return "a datagram did not arrive as one framed PDU";
         size_t plen = 0u;
-        if (!duct_noise_transport_unseal(tp, (duct_view_u8){ dgram + nd_prefix, (size_t)n - nd_prefix },
-                                         sizeof plain, plain, &plen))
+        if (!duct_noise_transport_unseal(tp, (duct_view_cu8){ dgram + nd_prefix, (size_t)n - nd_prefix },
+                                         (duct_view_u8){ plain, sizeof plain }, &plen))
             return "a datagram did not unseal";
         if (!plen)
             continue;
@@ -888,7 +895,7 @@ static const char *nd_open_recv(duct_sock_t fd, duct_noise_transport_t *tp)
  *  check the client's first frame.
  *  @return nullptr on success, else what failed. */
 static const char *nd_open_from(duct_engine_t *io, duct_proto_t *cli,
-                                const duct_noise_keypair_t *srv_kp, const uint8_t *psk)
+                                const duct_noise_static_slot_t *srv_slot, const uint8_t *psk)
 {
     uint16_t port = 0u;
     duct_sock_t fd = uc_bind(&port);
@@ -897,7 +904,7 @@ static const char *nd_open_from(duct_engine_t *io, duct_proto_t *cli,
 
     const char *err = nullptr;
     duct_noise_hs_t *hs = nullptr;
-    duct_noise_transport_t tp = {};
+    duct_noise_transport_t *tp = nullptr;
     struct sockaddr_in peer = {};
     uint8_t buf[2048];
     ssize_t got = 0;
@@ -927,10 +934,10 @@ static const char *nd_open_from(duct_engine_t *io, duct_proto_t *cli,
         err = "the datagrams ahead of message 1 are not all the opening source's";
         goto done;
     }
-    hs = nd_resp_new(srv_kp, psk);
+    hs = nd_resp_new(srv_slot, psk);
     if (!hs) { err = "responder handshake create failed"; goto done; }
-    if (!nd_resp_read1(hs, (duct_view_u8){ buf + nd_prefix, (size_t)got - nd_prefix })) {
-        err = "read_msg1 failed";
+    if (!nd_resp_read1(hs, (duct_view_cu8){ buf + nd_prefix, (size_t)got - nd_prefix })) {
+        err = "read_step(msg1) failed";
         goto done;
     }
     if (!nd_resp_write2(hs, buf + nd_prefix, sizeof buf - nd_prefix, &len)) {
@@ -950,11 +957,11 @@ static const char *nd_open_from(duct_engine_t *io, duct_proto_t *cli,
         err = "responder connect failed";
         goto done;
     }
-    err = nd_open_recv(fd, &tp);
+    err = nd_open_recv(fd, tp);
 
 done:
     duct_noise_hs_destroy(hs);
-    duct_noise_transport_destroy(&tp);
+    duct_noise_transport_destroy(tp);
     duct_sock_close(fd);
     return err;
 }
@@ -969,45 +976,47 @@ typedef struct {
 /** @brief Dial a hand-driven responder with a client whose config names an
  *  opening source and whose wire has an opening ceiling.
  *  @return nullptr on success, else what failed. */
-static const char *nd_open(duct_engine_t *io, const duct_noise_keypair_t *srv_kp,
-                           const duct_noise_keypair_t *cli_kp, const uint8_t *psk,
+static const char *nd_open(duct_engine_t *io, const duct_noise_static_slot_t *srv_slot,
+                           const duct_noise_static_slot_t *cli_slot, const uint8_t *psk,
                            nd_open_t *keep)
 {
-    keep->cli_cfg = (duct_noise_cfg_t){ .local_static = *cli_kp, .opening_next = nd_open_next,
+    keep->cli_cfg = (duct_noise_cfg_t){ .n_static_slots = 1u, .static_slots = cli_slot,
+                                        .opening_next = nd_open_next,
                                         .suite.pattern = g_pattern };
-    memcpy(keep->cli_cfg.remote_static_pub, srv_kp->pub, duct_noise_key_size);
     keep->cli = nd_inner_proto(duct_noise_vtbl(), nullptr, &keep->cli_cfg,
                                seal_role_initiator, (duct_proto_cfg_t){
         .name = "noise-dgram-open-cli", .on_frame = nd_open_frame,
         .on_session_open = nd_open_first, .max_response = 2048u }, nd_open_ceiling);
     if (!keep->cli)
         return "opening protocol did not build";
-    return nd_open_from(io, keep->cli, srv_kp, psk);
+    return nd_open_from(io, keep->cli, srv_slot, psk);
 }
 
 /** @brief The hand-driven client: one handshake, then three sealed rounds. */
 static const char *nd_run(uint16_t port,
-                          const duct_noise_keypair_t *cli_kp,
-                          const uint8_t *srv_pub, const uint8_t *psk)
+                          const duct_noise_static_slot_t *cli_slot,
+                          const uint8_t *psk)
 {
     duct_sock_t fd = uc_connect(port);
     if (fd == duct_sock_bad)
         return "client socket failed";
 
     const char *err = nullptr;
-    duct_noise_transport_t tp = {};
+    duct_noise_transport_t *tp = nullptr;
     uint8_t buf[512];
     ssize_t got = 0;
     size_t len = 0u;
 
     bool xk = g_pattern == noise_pattern_xkpsk3;
-    auto hs = duct_noise_hs_create_for(g_pattern, cli_kp, srv_pub, psk, true, (duct_view_u8){});
+    const duct_noise_suite_t cs = { .pattern = g_pattern };
+    const duct_view_cu8 psk_v = { psk, duct_noise_key_size };
+    auto hs = duct_noise_hs_create(&cs, seal_framing_stream, 1u, cli_slot,
+                                   psk ? 1u : 0u, psk ? &psk_v : nullptr,
+                                   (duct_view_cu8){}, true, (duct_view_cu8){});
     if (!hs) { err = "handshake create failed"; goto done; }
 
-    if (!(xk ? duct_noise_hs_write_msg1_xk(hs, (duct_view_u8){}, sizeof buf - nd_prefix,
-                                           buf + nd_prefix, &len)
-             : duct_noise_hs_write_msg1(hs, (duct_view_u8){}, sizeof buf - nd_prefix,
-                                        buf + nd_prefix, &len))) {
+    if (!duct_noise_hs_write_step(hs, (duct_view_cu8){},
+                                  (duct_view_u8){ buf + nd_prefix, sizeof buf - nd_prefix }, &len)) {
         err = "write_msg1 failed";
         goto done;
     }
@@ -1021,15 +1030,18 @@ static const char *nd_run(uint16_t port,
         goto done;
     }
     {
-        duct_view_u8 msg2 = { buf + nd_prefix, (size_t)got - nd_prefix };
-        if (!(xk ? duct_noise_hs_read_msg2_xk(hs, msg2) : duct_noise_hs_read_msg2(hs, msg2))) {
+        duct_view_cu8 msg2 = { buf + nd_prefix, (size_t)got - nd_prefix };
+        uint8_t m2_pay[duct_noise_hs_pad_max];
+        size_t m2_plen = 0u;
+        if (!duct_noise_hs_read_step(hs, msg2, nullptr, (duct_view_u8){}, nullptr,
+                                     (duct_view_u8){ m2_pay, sizeof m2_pay }, &m2_plen)) {
             err = "read_msg2 failed";
             goto done;
         }
     }
     if (xk) {
-        if (!duct_noise_hs_write_msg3_xk(hs, (duct_view_u8){}, sizeof buf - nd_prefix,
-                                         buf + nd_prefix, &len)) {
+        if (!duct_noise_hs_write_step(hs, (duct_view_cu8){},
+                                      (duct_view_u8){ buf + nd_prefix, sizeof buf - nd_prefix }, &len)) {
             err = "write_msg3 failed";
             goto done;
         }
@@ -1043,9 +1055,9 @@ static const char *nd_run(uint16_t port,
     for (unsigned round = 0u; round < 3u; ++round) {
         char plain[32];
         int plen = snprintf(plain, sizeof plain, "dgram-round-%u", round);
-        size_t sealed = duct_noise_transport_seal(&tp,
-            &(duct_view_u8){ plain, (size_t)plen }, 1u, sizeof buf - nd_prefix,
-            buf + nd_prefix);
+        size_t sealed = duct_noise_transport_seal(tp,
+            &(duct_view_u8){ (uint8_t *)plain, (size_t)plen }, 1u,
+            (duct_view_u8){ buf + nd_prefix, sizeof buf - nd_prefix });
         if (!sealed) { err = "seal failed"; goto done; }
         nd_put_len(buf, sealed);
         if (uc_send(fd, buf, nd_prefix + sealed) != 0) {
@@ -1060,9 +1072,9 @@ static const char *nd_run(uint16_t port,
         }
         char back[64];
         size_t back_len = 0u;
-        if (!duct_noise_transport_unseal(&tp,
-                (duct_view_u8){ buf + nd_prefix, (size_t)got - nd_prefix },
-                sizeof back, (uint8_t *)back, &back_len)) {
+        if (!duct_noise_transport_unseal(tp,
+                (duct_view_cu8){ buf + nd_prefix, (size_t)got - nd_prefix },
+                (duct_view_u8){ (uint8_t *)back, sizeof back }, &back_len)) {
             err = "echo unseal failed";
             goto done;
         }
@@ -1103,9 +1115,9 @@ static const char *nd_run(uint16_t port,
 
     {
         static const char after[] = "after-oversize";
-        size_t sealed = duct_noise_transport_seal(&tp,
+        size_t sealed = duct_noise_transport_seal(tp,
             &(duct_view_u8){ (void *)after, sizeof after - 1u }, 1u,
-            sizeof buf - nd_prefix, buf + nd_prefix);
+            (duct_view_u8){ buf + nd_prefix, sizeof buf - nd_prefix });
         if (!sealed) { err = "post-oversize seal failed"; goto done; }
         nd_put_len(buf, sealed);
         if (uc_send(fd, buf, nd_prefix + sealed) != 0) {
@@ -1120,7 +1132,7 @@ static const char *nd_run(uint16_t port,
 
 done:
     duct_noise_hs_destroy(hs);
-    duct_noise_transport_destroy(&tp);
+    duct_noise_transport_destroy(tp);
     duct_sock_close(fd);
     return err;
 }
@@ -1186,7 +1198,7 @@ typedef struct {
  *  Message 1 and the client's first payload parse bare, and the echo sealed bare
  *  reaches the client.
  *  @return nullptr on success, else what failed. */
-static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_keypair_t *srv_kp,
+static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_static_slot_t *srv_slot,
                                  const uint8_t *psk, nd_dgram_t *keep)
 {
     uint16_t port = 0u;
@@ -1196,7 +1208,7 @@ static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_keypair_t *
 
     const char *err = nullptr;
     duct_noise_hs_t *hs = nullptr;
-    duct_noise_transport_t tp = {};
+    duct_noise_transport_t *tp = nullptr;
     struct sockaddr_in peer = {};
     uint8_t buf[512],
             plain[512];
@@ -1218,9 +1230,9 @@ static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_keypair_t *
     }
 
     got = nd_peer_recv(fd, buf, sizeof buf, &peer);
-    hs = nd_resp_new(srv_kp, psk);
+    hs = nd_resp_new(srv_slot, psk);
     if (!hs) { err = "responder handshake create failed"; goto done; }
-    if (got <= 0 || !nd_resp_read1(hs, (duct_view_u8){ buf, (size_t)got })) {
+    if (got <= 0 || !nd_resp_read1(hs, (duct_view_cu8){ buf, (size_t)got })) {
         err = "message 1 did not parse as the bare datagram";
         goto done;
     }
@@ -1233,13 +1245,13 @@ static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_keypair_t *
     if (err) goto done;
     if (!duct_noise_hs_split(hs, &tp)) { err = "responder split failed"; goto done; }
     /* The datagram form leads its PDU with the counter's low four bytes. */
-    tp.counter_size = duct_noise_counter_compact_size;
+    tp->counter_size = duct_noise_counter_compact_size;
 
     do {
         got = nd_peer_recv(fd, buf, sizeof buf, &peer);
         if (got <= 0
-            || !duct_noise_transport_unseal(&tp, (duct_view_u8){ buf, (size_t)got },
-                                            sizeof plain, plain, &plen)) {
+            || !duct_noise_transport_unseal(tp, (duct_view_cu8){ buf, (size_t)got },
+                                            (duct_view_u8){ plain, sizeof plain }, &plen)) {
             err = "a datagram did not unseal as one bare PDU";
             goto done;
         }
@@ -1248,7 +1260,8 @@ static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_keypair_t *
         err = "the client's first payload came out altered";
         goto done;
     }
-    len = duct_noise_transport_seal(&tp, &(duct_view_u8){ plain, plen }, 1u, sizeof buf, buf);
+    len = duct_noise_transport_seal(tp, &(duct_view_u8){ plain, plen }, 1u,
+                                    (duct_view_u8){ buf, sizeof buf });
     if (!len || sendto(fd, (char *)buf, (int)len, 0, (struct sockaddr *)&peer,
                        sizeof peer) < 0) {
         err = "echo send failed";
@@ -1259,7 +1272,7 @@ static const char *nd_dgram_hand(duct_engine_t *io, const duct_noise_keypair_t *
 
 done:
     duct_noise_hs_destroy(hs);
-    duct_noise_transport_destroy(&tp);
+    duct_noise_transport_destroy(tp);
     duct_sock_close(fd);
     return err;
 }
@@ -1299,17 +1312,18 @@ static const char *nd_dgram_pair(duct_engine_t *io, nd_dgram_t *keep)
 
 /** @brief Hold the datagram engine to its shape, its bytes and its two ends.
  *  @return nullptr on success, else what failed. */
-static const char *nd_dgram(duct_engine_t *io, const duct_noise_keypair_t *srv_kp,
-                            const duct_noise_keypair_t *cli_kp, const uint8_t *psk,
+static const char *nd_dgram(duct_engine_t *io, const duct_noise_static_slot_t *srv_slot,
+                            const duct_noise_static_slot_t *cli_slot, const uint8_t *psk,
                             nd_dgram_t *keep)
 {
-    keep->srv_cfg = (duct_noise_cfg_t){ .local_static = *srv_kp, .suite.pattern = g_pattern };
-    keep->cli_cfg = (duct_noise_cfg_t){ .local_static = *cli_kp, .suite.pattern = g_pattern };
-    memcpy(keep->cli_cfg.remote_static_pub, srv_kp->pub, duct_noise_key_size);
+    keep->srv_cfg = (duct_noise_cfg_t){ .n_static_slots = 1u, .static_slots = srv_slot,
+                                        .suite.pattern = g_pattern };
+    keep->cli_cfg = (duct_noise_cfg_t){ .n_static_slots = 1u, .static_slots = cli_slot,
+                                        .suite.pattern = g_pattern };
     keep->hand_cfg = keep->cli_cfg;
     auto err = nd_dgram_vtbl(&keep->cli_cfg);
     if (!err)
-        err = nd_dgram_hand(io, srv_kp, psk, keep);
+        err = nd_dgram_hand(io, srv_slot, psk, keep);
     return err ? err : nd_dgram_pair(io, keep);
 }
 
@@ -1319,17 +1333,33 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "xk") == 0)
         g_pattern = noise_pattern_xkpsk3;
 
-    duct_noise_keypair_t srv_kp, cli_kp;
-    if (!duct_noise_keypair_generate(&srv_kp)
-        || !duct_noise_keypair_generate(&cli_kp)) {
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "noise_dgram: keypair generation failed\n");
         return 1;
     }
     uint8_t psk[duct_noise_key_size] = {};
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
 
-    duct_noise_cfg_t srv_cfg = {};
-    srv_cfg.local_static = srv_kp;
-    srv_cfg.suite.pattern = g_pattern;
+    duct_noise_cfg_t srv_cfg = {
+        .n_static_slots = 1u,
+        .static_slots   = &srv_slot,
+        .suite.pattern  = g_pattern,
+    };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) {
@@ -1384,11 +1414,11 @@ int main(int argc, char **argv)
     }
     running = true;
 
-    err = nd_run(port, &cli_kp, srv_kp.pub, psk);
+    err = nd_run(port, &cli_slot, psk);
     if (err) goto done;
 
-    cli_cfg.local_static = cli_kp;
-    memcpy(cli_cfg.remote_static_pub, srv_kp.pub, duct_noise_key_size);
+    cli_cfg.n_static_slots = 1u;
+    cli_cfg.static_slots   = &cli_slot;
     cli_wire = duct_wire_create_sealed(&(duct_sealed_wire_cfg_t){
         .engine = duct_noise_vtbl(), .engine_cfg = &cli_cfg,
         .role = seal_role_initiator, .framing = seal_framing_datagram });
@@ -1422,15 +1452,15 @@ int main(int argc, char **argv)
     if (!err)
         err = nd_framing_half(&cli_cfg);
     if (!err)
-        err = nd_forgery(io, &srv_kp, &cli_cfg, psk, &forge_proto);
+        err = nd_forgery(io, &srv_slot, &cli_cfg, psk, &forge_proto);
     if (!err)
         err = nd_ctl_framing(&cli_cfg);
     if (!err)
-        err = nd_inner(io, &srv_kp, &cli_kp, &inner_keep);
+        err = nd_inner(io, &srv_slot, &cli_slot, &inner_keep);
     if (!err)
-        err = nd_open(io, &srv_kp, &cli_kp, psk, &open_keep);
+        err = nd_open(io, &srv_slot, &cli_slot, psk, &open_keep);
     if (!err)
-        err = nd_dgram(io, &srv_kp, &cli_kp, psk, &dgram_keep);
+        err = nd_dgram(io, &srv_slot, &cli_slot, psk, &dgram_keep);
     if (!err) {
         /* The dial is checked for its return value because duct_io_connect
          * answers before any bind runs: a refusal deferred to the io thread

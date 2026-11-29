@@ -316,6 +316,13 @@ target_compile_features(ductio_dgram_env_test PRIVATE c_std_23)
 add_test(NAME dgram_env COMMAND ductio_dgram_env_test)
 set_tests_properties(dgram_env PROPERTIES TIMEOUT 30)
 
+add_executable(ductio_dgram_frag_sdk_test dgram_frag_sdk_test.c)
+target_link_libraries(ductio_dgram_frag_sdk_test PRIVATE DuctIo::ductio)
+target_compile_features(ductio_dgram_frag_sdk_test PRIVATE c_std_23)
+target_compile_options(ductio_dgram_frag_sdk_test PRIVATE -Wall -Wextra -Wenum-conversion)
+add_test(NAME dgram_frag_sdk COMMAND ductio_dgram_frag_sdk_test)
+set_tests_properties(dgram_frag_sdk PROPERTIES TIMEOUT 30)
+
 add_executable(ductio_mux_wire_test mux_wire_test.c)
 target_link_libraries(ductio_mux_wire_test PRIVATE DuctIo::ductio)
 target_include_directories(ductio_mux_wire_test PRIVATE
@@ -849,7 +856,7 @@ set_tests_properties(park_control PROPERTIES TIMEOUT 30)
 add_executable(ductio_tcp_cycle_test tcp_cycle_test.c)
 target_link_libraries(ductio_tcp_cycle_test PRIVATE DuctIo::ductio)
 target_compile_features(ductio_tcp_cycle_test PRIVATE c_std_23)
-if(DUCT_WITH_NOISE)
+if(DUCT_WITH_NOISE AND DUCT_WITH_OPENSSL)
     target_compile_definitions(ductio_tcp_cycle_test PRIVATE TCP_CYCLE_NOISE)
     target_link_libraries(ductio_tcp_cycle_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
@@ -971,6 +978,37 @@ target_compile_features(ductio_dgram_prefix_roam_test PRIVATE c_std_23)
 add_test(NAME dgram_prefix_roam COMMAND ductio_dgram_prefix_roam_test)
 set_tests_properties(dgram_prefix_roam PROPERTIES TIMEOUT 30)
 
+add_executable(ductio_hmac_sha256_test hmac_sha256_test.c)
+target_link_libraries(ductio_hmac_sha256_test PRIVATE DuctIo::ductio)
+target_compile_features(ductio_hmac_sha256_test PRIVATE c_std_23)
+add_test(NAME hmac_sha256 COMMAND ductio_hmac_sha256_test)
+set_tests_properties(hmac_sha256 PROPERTIES TIMEOUT 10)
+
+add_executable(ductio_crypto_suite_test crypto_suite_test.c)
+target_link_libraries(ductio_crypto_suite_test PRIVATE DuctIo::ductio)
+target_compile_features(ductio_crypto_suite_test PRIVATE c_std_23)
+target_compile_options(ductio_crypto_suite_test PRIVATE -Wall -Wextra -Wenum-conversion)
+if(DUCT_WITH_OPENSSL)
+    target_compile_definitions(ductio_crypto_suite_test PRIVATE DUCT_TEST_WITH_OPENSSL=1)
+    target_link_libraries(ductio_crypto_suite_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+add_test(NAME crypto_suite COMMAND ductio_crypto_suite_test)
+set_tests_properties(crypto_suite PROPERTIES TIMEOUT 10)
+
+add_executable(ductio_seal_mux_test seal_mux_test.c)
+target_link_libraries(ductio_seal_mux_test PRIVATE DuctIo::ductio)
+target_compile_features(ductio_seal_mux_test PRIVATE c_std_23)
+target_compile_options(ductio_seal_mux_test PRIVATE -Wall -Wextra -Wenum-conversion)
+if(DUCT_WITH_NOISE)
+    target_compile_definitions(ductio_seal_mux_test PRIVATE DUCT_TEST_WITH_NOISE=1)
+endif()
+if(DUCT_WITH_OPENSSL)
+    target_compile_definitions(ductio_seal_mux_test PRIVATE DUCT_TEST_WITH_OPENSSL=1)
+    target_link_libraries(ductio_seal_mux_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+add_test(NAME seal_mux COMMAND ductio_seal_mux_test)
+set_tests_properties(seal_mux PROPERTIES TIMEOUT 15)
+
 add_executable(ductio_tls_null_test tls_null_test.c tls_engine_null.c)
 target_link_libraries(ductio_tls_null_test PRIVATE DuctIo::ductio)
 target_include_directories(ductio_tls_null_test PRIVATE
@@ -989,6 +1027,77 @@ if(DUCT_WITH_OPENSSL)
 endif()
 
 if(DUCT_WITH_NOISE)
+    add_executable(ductio_noise_suite_test noise_suite_test.c)
+    target_link_libraries(ductio_noise_suite_test PRIVATE DuctIo::ductio)
+    target_include_directories(ductio_noise_suite_test PRIVATE ${DUCT_INTERNAL_INCLUDE_DIRS})
+    target_compile_features(ductio_noise_suite_test PRIVATE c_std_23)
+    target_compile_options(ductio_noise_suite_test PRIVATE -Wall -Wextra -Wenum-conversion)
+    if(DUCT_WITH_OPENSSL)
+        target_compile_definitions(ductio_noise_suite_test PRIVATE DUCT_TEST_WITH_OPENSSL=1)
+        target_link_libraries(ductio_noise_suite_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    add_test(NAME noise_suite COMMAND ductio_noise_suite_test)
+    set_tests_properties(noise_suite PROPERTIES TIMEOUT 15)
+
+    add_executable(ductio_stream_self_frame_test stream_self_frame_test.c)
+    target_link_libraries(ductio_stream_self_frame_test PRIVATE DuctIo::ductio)
+    target_compile_features(ductio_stream_self_frame_test PRIVATE c_std_23)
+    target_compile_options(ductio_stream_self_frame_test PRIVATE -Wall -Wextra -Wenum-conversion)
+    if(DUCT_WITH_OPENSSL)
+        target_compile_definitions(ductio_stream_self_frame_test PRIVATE DUCT_TEST_WITH_OPENSSL=1)
+        target_link_libraries(ductio_stream_self_frame_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    add_test(NAME stream_self_frame COMMAND ductio_stream_self_frame_test)
+    set_tests_properties(stream_self_frame PROPERTIES TIMEOUT 20)
+
+    add_executable(ductio_suite_mux_dos_test suite_mux_dos_test.c)
+    target_link_libraries(ductio_suite_mux_dos_test PRIVATE DuctIo::ductio)
+    target_compile_features(ductio_suite_mux_dos_test PRIVATE c_std_23)
+    target_compile_options(ductio_suite_mux_dos_test PRIVATE -Wall -Wextra -Wenum-conversion)
+    if(DUCT_WITH_OPENSSL)
+        target_compile_definitions(ductio_suite_mux_dos_test PRIVATE DUCT_TEST_WITH_OPENSSL=1)
+        target_link_libraries(ductio_suite_mux_dos_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    add_test(NAME suite_mux_dos COMMAND ductio_suite_mux_dos_test)
+    set_tests_properties(suite_mux_dos PROPERTIES TIMEOUT 15)
+
+    add_executable(ductio_noise_kem_frag_test noise_kem_frag_test.c)
+    target_link_libraries(ductio_noise_kem_frag_test PRIVATE DuctIo::ductio)
+    target_include_directories(ductio_noise_kem_frag_test PRIVATE ${DUCT_INTERNAL_INCLUDE_DIRS})
+    target_compile_features(ductio_noise_kem_frag_test PRIVATE c_std_23)
+    target_compile_options(ductio_noise_kem_frag_test PRIVATE -Wall -Wextra -Wenum-conversion)
+    if(DUCT_WITH_OPENSSL)
+        target_compile_definitions(ductio_noise_kem_frag_test PRIVATE DUCT_TEST_WITH_OPENSSL=1)
+        target_link_libraries(ductio_noise_kem_frag_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    add_test(NAME noise_kem_frag COMMAND ductio_noise_kem_frag_test)
+    set_tests_properties(noise_kem_frag PROPERTIES TIMEOUT 15)
+
+    add_executable(ductio_noise_slot_test noise_slot_test.c)
+    target_link_libraries(ductio_noise_slot_test PRIVATE DuctIo::ductio)
+    target_include_directories(ductio_noise_slot_test PRIVATE ${DUCT_INTERNAL_INCLUDE_DIRS})
+    target_compile_features(ductio_noise_slot_test PRIVATE c_std_23)
+    target_compile_options(ductio_noise_slot_test PRIVATE -Wall -Wextra -Wenum-conversion)
+    if(DUCT_WITH_OPENSSL)
+        target_compile_definitions(ductio_noise_slot_test PRIVATE DUCT_TEST_WITH_OPENSSL=1)
+        target_link_libraries(ductio_noise_slot_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    add_test(NAME noise_slot COMMAND ductio_noise_slot_test)
+    set_tests_properties(noise_slot PROPERTIES TIMEOUT 15)
+
+    add_executable(ductio_noise_public_api_test noise_public_api_test.c)
+    target_link_libraries(ductio_noise_public_api_test PRIVATE DuctIo::ductio)
+    target_compile_features(ductio_noise_public_api_test PRIVATE c_std_23)
+    target_compile_options(ductio_noise_public_api_test PRIVATE -Wall -Wextra -Wenum-conversion)
+    if(DUCT_WITH_OPENSSL)
+        target_compile_definitions(ductio_noise_public_api_test PRIVATE DUCT_TEST_WITH_OPENSSL=1)
+        target_link_libraries(ductio_noise_public_api_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    add_test(NAME noise_public_api COMMAND ductio_noise_public_api_test)
+    set_tests_properties(noise_public_api PROPERTIES TIMEOUT 15)
+endif()
+
+if(DUCT_WITH_NOISE AND DUCT_WITH_OPENSSL)
     add_executable(ductio_noise_engine_test noise_engine_test.c)
     target_link_libraries(ductio_noise_engine_test PRIVATE DuctIo::ductio OpenSSL::SSL OpenSSL::Crypto)
     target_compile_features(ductio_noise_engine_test PRIVATE c_std_23)
@@ -1001,32 +1110,11 @@ if(DUCT_WITH_NOISE)
     add_test(NAME noise_keypair COMMAND ductio_noise_keypair_test)
     set_tests_properties(noise_keypair PROPERTIES TIMEOUT 10)
 
-    # noise_kat_test includes ../src/wire/duct_noise.c directly to swap the ephemeral
-    # key generator for a table. Exclude duct_noise.c from the source list to avoid
-    # duplicate symbols, as handler_dispatch_test does with duct_worker.c below.
-    set(DUCTIO_SRC_NOISE_KAT ${DUCTIO_SRC})
-    list(REMOVE_ITEM DUCTIO_SRC_NOISE_KAT "${PROJECT_SOURCE_DIR}/src/wire/duct_noise.c")
-    add_executable(ductio_noise_kat_test
-        noise_kat_test.c
-        ${DUCTIO_SRC_NOISE_KAT}
-        ${DUCTIO_SRC_OS}
-    )
-    duct_platform_configure(ductio_noise_kat_test)
-    target_link_libraries(ductio_noise_kat_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-    target_include_directories(ductio_noise_kat_test PRIVATE
-        "${PROJECT_SOURCE_DIR}/include"
-        "${DUCT_GENERATED_INCLUDE_DIR}"
-        ${DUCT_INTERNAL_INCLUDE_DIRS}
-    )
+    add_executable(ductio_noise_kat_test noise_kat_test.c)
+    target_link_libraries(ductio_noise_kat_test PRIVATE DuctIo::ductio OpenSSL::SSL OpenSSL::Crypto)
+    target_include_directories(ductio_noise_kat_test PRIVATE ${DUCT_INTERNAL_INCLUDE_DIRS})
     target_compile_features(ductio_noise_kat_test PRIVATE c_std_23)
-    target_compile_options(ductio_noise_kat_test PRIVATE
-        -Wall -Wextra -Wenum-conversion -Wformat=2
-    )
-    if(DUCT_ENABLE_RUNTIME_STATS)
-        target_compile_definitions(ductio_noise_kat_test PRIVATE DUCT_RUNTIME_STATS=1)
-    else()
-        target_compile_definitions(ductio_noise_kat_test PRIVATE DUCT_RUNTIME_STATS=0)
-    endif()
+    target_compile_options(ductio_noise_kat_test PRIVATE -Wall -Wextra -Wenum-conversion)
     add_test(NAME noise_kat COMMAND ductio_noise_kat_test)
     set_tests_properties(noise_kat PROPERTIES TIMEOUT 10)
 
@@ -1036,12 +1124,6 @@ if(DUCT_WITH_NOISE)
     target_compile_features(ductio_noise_peer_psk_test PRIVATE c_std_23)
     add_test(NAME noise_peer_psk COMMAND ductio_noise_peer_psk_test)
     set_tests_properties(noise_peer_psk PROPERTIES TIMEOUT 20)
-
-    add_executable(ductio_hmac_sha256_test hmac_sha256_test.c)
-    target_link_libraries(ductio_hmac_sha256_test PRIVATE DuctIo::ductio OpenSSL::SSL OpenSSL::Crypto)
-    target_compile_features(ductio_hmac_sha256_test PRIVATE c_std_23)
-    add_test(NAME hmac_sha256 COMMAND ductio_hmac_sha256_test)
-    set_tests_properties(hmac_sha256 PROPERTIES TIMEOUT 10)
 
     add_executable(ductio_seal_prefix_test seal_prefix_test.c)
     target_link_libraries(ductio_seal_prefix_test PRIVATE DuctIo::ductio OpenSSL::SSL OpenSSL::Crypto)
@@ -1202,7 +1284,7 @@ add_executable(ductio_handler_dispatch_test
     ${DUCTIO_SRC_OS}
 )
 duct_platform_configure(ductio_handler_dispatch_test)
-if(DUCT_WITH_OPENSSL OR DUCT_WITH_NOISE)
+if(DUCT_WITH_OPENSSL)
     target_link_libraries(ductio_handler_dispatch_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 target_include_directories(ductio_handler_dispatch_test PRIVATE
@@ -1230,7 +1312,7 @@ add_executable(ductio_retry_drain_quota_test
     ${DUCTIO_SRC_OS}
 )
 duct_platform_configure(ductio_retry_drain_quota_test)
-if(DUCT_WITH_OPENSSL OR DUCT_WITH_NOISE)
+if(DUCT_WITH_OPENSSL)
     target_link_libraries(ductio_retry_drain_quota_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 target_include_directories(ductio_retry_drain_quota_test PRIVATE
@@ -1258,7 +1340,7 @@ add_executable(ductio_retry_frame_ordering_test
     ${DUCTIO_SRC_OS}
 )
 duct_platform_configure(ductio_retry_frame_ordering_test)
-if(DUCT_WITH_OPENSSL OR DUCT_WITH_NOISE)
+if(DUCT_WITH_OPENSSL)
     target_link_libraries(ductio_retry_frame_ordering_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 target_include_directories(ductio_retry_frame_ordering_test PRIVATE
@@ -1286,7 +1368,7 @@ add_executable(ductio_tx_hold_multi_leg_test
     ${DUCTIO_SRC_OS}
 )
 duct_platform_configure(ductio_tx_hold_multi_leg_test)
-if(DUCT_WITH_OPENSSL OR DUCT_WITH_NOISE)
+if(DUCT_WITH_OPENSSL)
     target_link_libraries(ductio_tx_hold_multi_leg_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 target_include_directories(ductio_tx_hold_multi_leg_test PRIVATE
@@ -1316,7 +1398,7 @@ add_executable(ductio_sealed_vnet_tx_test
     ${DUCTIO_SRC_OS}
 )
 duct_platform_configure(ductio_sealed_vnet_tx_test)
-if(DUCT_WITH_OPENSSL OR DUCT_WITH_NOISE)
+if(DUCT_WITH_OPENSSL)
     target_link_libraries(ductio_sealed_vnet_tx_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 target_include_directories(ductio_sealed_vnet_tx_test PRIVATE
@@ -1343,6 +1425,18 @@ target_compile_features(ductio_pmtu_test PRIVATE c_std_23)
 add_test(NAME pmtu COMMAND ductio_pmtu_test)
 set_tests_properties(pmtu PROPERTIES TIMEOUT 10)
 
+add_executable(ductio_live_protos_test live_protos_test.c)
+target_link_libraries(ductio_live_protos_test PRIVATE DuctIo::ductio)
+target_compile_features(ductio_live_protos_test PRIVATE c_std_23)
+add_test(NAME live_protos COMMAND ductio_live_protos_test)
+set_tests_properties(live_protos PROPERTIES TIMEOUT 20)
+
+add_executable(ductio_proto_life_test proto_life_test.c)
+target_link_libraries(ductio_proto_life_test PRIVATE DuctIo::ductio)
+target_compile_features(ductio_proto_life_test PRIVATE c_std_23)
+add_test(NAME proto_life COMMAND ductio_proto_life_test)
+set_tests_properties(proto_life PROPERTIES TIMEOUT 30)
+
 add_executable(ductio_xopening_test xopening_test.c)
 target_link_libraries(ductio_xopening_test PRIVATE DuctIo::ductio)
 target_include_directories(ductio_xopening_test PRIVATE ${DUCT_INTERNAL_INCLUDE_DIRS})
@@ -1359,7 +1453,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         ${DUCTIO_SRC_OS}
     )
     duct_platform_configure(ductio_vnet_train_test)
-    if(DUCT_WITH_OPENSSL OR DUCT_WITH_NOISE)
+    if(DUCT_WITH_OPENSSL)
         target_link_libraries(ductio_vnet_train_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     endif()
     target_include_directories(ductio_vnet_train_test PRIVATE
@@ -1396,7 +1490,7 @@ if(NOT WIN32)
             ${DUCTIO_SRC_OS}
         )
         duct_platform_configure(ductio_${_io_test}_test)
-        if(DUCT_WITH_OPENSSL OR DUCT_WITH_NOISE)
+        if(DUCT_WITH_OPENSSL)
             target_link_libraries(ductio_${_io_test}_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
         endif()
         target_include_directories(ductio_${_io_test}_test PRIVATE
@@ -1516,7 +1610,7 @@ endif()
 # must not silently compile a second engine with different tunables/backend.
 find_program(DUCT_CARGO cargo)
 set(_duct_rust_default OFF)
-if(DUCT_WITH_NOISE AND DUCT_CARGO AND NOT CMAKE_CROSSCOMPILING AND NOT WIN32)
+if(DUCT_WITH_NOISE AND DUCT_CARGO AND NOT CMAKE_CROSSCOMPILING)
     set(_duct_rust_default ON)
 endif()
 option(DUCT_BUILD_RUST_TESTS "Run the Rust workspace in the native CTest suite"
@@ -1539,9 +1633,11 @@ if(DUCT_BUILD_RUST_TESTS)
     add_test(NAME rust_sdk COMMAND "${CMAKE_COMMAND}" -E env
         "CC=${CMAKE_C_COMPILER}" "AR=${CMAKE_AR}"
         "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
-        "DUCTIO_SYS_LIB_DIR=$<TARGET_FILE_DIR:ductio>"
-        "DUCTIO_SYS_INCLUDE_DIR=${PROJECT_SOURCE_DIR}/include"
-        "DUCTIO_SYS_GENERATED_INCLUDE_DIR=${DUCT_GENERATED_INCLUDE_DIR}"
+        "DUCT_FFI_LIB_DIR=$<TARGET_FILE_DIR:ductio>"
+        "DUCT_FFI_NATIVE_DIR=$<TARGET_FILE_DIR:duct_ffi>"
+        "DUCT_FFI_INCLUDE_DIR=${PROJECT_SOURCE_DIR}/include"
+        "DUCT_FFI_DIR=${PROJECT_SOURCE_DIR}/bindings/ffi/include"
+        "DUCT_FFI_GENERATED_INCLUDE_DIR=${DUCT_GENERATED_INCLUDE_DIR}"
         "OPENSSL_LIB_DIR=${_duct_crypto_libdir}"
         "OPENSSL_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}"
         "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/rust"
@@ -1582,3 +1678,24 @@ target_compile_definitions(ductio_layer_dag_test PRIVATE
     DUCT_LAYER_ROOT="${PROJECT_SOURCE_DIR}")
 target_compile_features(ductio_layer_dag_test PRIVATE c_std_23)
 add_test(NAME layer_dag COMMAND ductio_layer_dag_test)
+
+if(TARGET duct_ffi)
+    add_executable(ductio_ffi_test ffi_test.c)
+    target_link_libraries(ductio_ffi_test PRIVATE DuctIo::ffi)
+    if(DUCT_WITH_OPENSSL)
+        target_link_libraries(ductio_ffi_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    duct_platform_configure(ductio_ffi_test)
+    target_compile_features(ductio_ffi_test PRIVATE c_std_23)
+    target_compile_options(ductio_ffi_test PRIVATE -UNDEBUG)
+    add_test(NAME ffi COMMAND ductio_ffi_test)
+endif()
+
+if(TARGET duct_ffi_shared)
+    find_program(DUCT_PYTHON3 python3 python)
+    if(DUCT_PYTHON3)
+        add_test(NAME ffi_python COMMAND "${DUCT_PYTHON3}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ffi_python_test.py"
+            "$<TARGET_FILE:duct_ffi_shared>")
+    endif()
+endif()

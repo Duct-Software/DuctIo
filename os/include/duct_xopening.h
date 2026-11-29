@@ -37,10 +37,10 @@
 #include <stdint.h>
 
 /** @brief Source of a conn's opening packets.
- *  Writes packet @p idx, counting from 0, into the @p cap bytes at @p out and
- *  returns its length. A length of 0 ends the opening, and so does one past @p cap.
+ *  Writes packet @p idx, counting from 0, into @p out and returns its length.
+ *  A length of 0 ends the opening, and so does one past @c out.size.
  */
-typedef size_t (*duct_x_opening_next_t)(void *ctx, unsigned idx, uint8_t *out, size_t cap);
+typedef size_t (*duct_x_opening_next_t)(void *ctx, unsigned idx, duct_view_u8 out);
 
 /** @brief Sink of a conn's opening packets.
  *  Takes the bytes of one, whole, and answers false once the conn takes no more.
@@ -79,20 +79,20 @@ duct_x_opening_count(const duct_x_opening_t *o)
     return n;
 }
 
-/** @brief Hand @p sink the packets @p next supplies, each in @p buf.
- *  The source writes into the @p room bytes at @p buf, and what it returns goes to
- *  @p put as it is. The opening ends at a length of 0, at one past @p room and at
+/** @brief Hand @p sink the packets @p next supplies, each staged in @p buf.
+ *  The source writes into @p buf, and what it returns goes to
+ *  @p put as it is. The opening ends at a length of 0, at one past @c buf.size and at
  *  the first packet @p put refuses.
  *  @return the packets @p put took.
  */
 static inline unsigned
-duct_x_opening_emit(duct_x_opening_next_t next, void *ctx, uint8_t *buf, size_t room,
+duct_x_opening_emit(duct_x_opening_next_t next, void *ctx, duct_view_u8 buf,
                     duct_x_opening_put_t put, void *sink)
 {
     unsigned taken = 0u;
     for (;; ++taken) {
-        size_t n = next(ctx, taken, buf, room);
-        if (n == 0u || n > room || !put(sink, (duct_view_u8){ .data = buf, .size = n }))
+        size_t n = next(ctx, taken, buf);
+        if (n == 0u || n > buf.size || !put(sink, (duct_view_u8){ .data = buf.data, .size = n }))
             return taken;
     }
 }

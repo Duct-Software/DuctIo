@@ -265,10 +265,9 @@ typedef struct duct_unseal_ctx {
      */
     bool  (*tx_append_bare)(struct duct_unseal_ctx *self, duct_view_u8 bytes);
 
-    /** @brief Largest opening packet, bytes: the wire's @c opening_ceiling.
-     *  An engine clamps it to the room its own buffers leave. Set in a context
-     *  built outside an inbound PDU, zero in the one @c unseal receives; 0 asks
-     *  for no opening packets.
+    /** @brief Largest datagram packet ceiling, bytes: the wire's @c opening_ceiling.
+     *  An engine clamps fragmented flights and opening packets to this cap; 0 asks
+     *  for no opening packets and falls back to the fragmenter's default MTU cap.
      */
     uint16_t opening_ceiling;
 
@@ -284,10 +283,18 @@ typedef struct duct_unseal_ctx {
      */
     duct_result_t (*arm)(struct duct_unseal_ctx *self, uint32_t delay_ms);
 
+    size_t stream_consumed;
+
     /** @brief Set by @c unseal when an authenticated datagram arrived out of
      *  order (behind the engine's highest accepted sequence number). Cleared at
      *  the start of every @c unseal call. */
     bool rx_stale;
+    /** @brief Set by a mux wrapper around @c emit_offer so a datagram responder sends its
+     *  initial offer reply unfragmented through @c duct_frag_tx_emit unless needed.
+     *  Input hint from caller/mux to engine for the current call; false by default. */
+    bool tx_no_frag;
+    /** @brief Set by engine @c start/@c unseal/@c tx_flush when chunked egress still holds pending bytes. */
+    bool tx_more;
 } duct_unseal_ctx_t;
 
 /** @brief What a wire carries beyond payload bytes, fixed at construction. */

@@ -79,8 +79,8 @@ void duct_worker_thread_entry(unsigned worker_id);
  */
 int duct_worker_thread_cpu(unsigned worker_id);
 
-bool duct_proto_hold_root(duct_proto_t *p);
-void duct_proto_release(duct_proto_t *p);
+duct_result_t duct_worker_post_proto_disable(unsigned worker_id, const duct_proto_t *proto,
+                                             duct_close_reason_t reason);
 
 #if DUCT_RUNTIME_STATS
 typedef struct duct_worker_rt duct_worker_rt_t;

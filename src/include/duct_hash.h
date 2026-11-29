@@ -54,7 +54,7 @@ static constexpr size_t duct_siphash_key_size = 16u;
  *  defines them.
  *  @{
  */
-static inline uint64_t duct_sip_le64(size_t n, const uint8_t p[static n])
+static inline uint64_t duct_sip_le64(size_t n, const uint8_t *p)
 {
     uint64_t v = 0u;
     for (size_t i = 0u; i < n; ++i)

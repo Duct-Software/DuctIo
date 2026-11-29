@@ -201,6 +201,9 @@ duct_result_t duct_listener_bind(duct_engine_t *e, const duct_listener_cfg_t *cf
                                   duct_sock_t *out_fds, unsigned max_fds,
                                   unsigned *out_n_fds);
 
+duct_result_t duct_listener_protos_set(duct_engine_t *e, duct_sock_t fd,
+                                       const duct_proto_t *const *protos, unsigned n);
+
 /** @brief Open an outbound connection; one session for the link.
  *
  *  A call returning @c rc_ok ends in @c on_session_open, or with a null session

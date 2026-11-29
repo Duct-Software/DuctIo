@@ -82,15 +82,11 @@ static duct_result_t s_nop_timer([[maybe_unused]] duct_session_t *s,
     return rc_ok;
 }
 
-static duct_resolve_disposition_t s_nop_preparse([[maybe_unused]] void *ctx,
-                                                 [[maybe_unused]] const duct_peer_t *peer,
-                                                 [[maybe_unused]] duct_view_u8 peek,
-                                                 [[maybe_unused]] duct_handle_t *out_tok,
-                                                 [[maybe_unused]] duct_conn_id_t *out_conn_id,
-                                                 [[maybe_unused]] void **out_user_ctx,
-                                                 [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t s_nop_preparse([[maybe_unused]] void *ctx,
+                                             [[maybe_unused]] const duct_peer_t *peer,
+                                             [[maybe_unused]] duct_view_u8 peek)
 {
-    return resolve_not_me;
+    return (duct_preparse_answer_t){ .disp = resolve_not_me };
 }
 
 static void s_nop_coro([[maybe_unused]] void *arg) {}
@@ -220,9 +216,9 @@ static const char *sc_proto_work(void)
     expect(atomic_load(&g_tally.bad_self) == 0 && atomic_load(&g_tally.bad_engine) == 0
                && atomic_load(&g_tally.bad_ctx) == 0 && atomic_load(&g_tally.bad_arg) == 0,
            "proto_post callback saw wrong arguments");
-    for (unsigned i = 0u; i < 100u && duct_atomic_load(&work_p->life, acquire) != 0u; ++i)
+    for (unsigned i = 0u; i < 100u && duct_atomic_load(&work_p->rt->life, acquire) != 0u; ++i)
         th_sleep_ms(1u);
-    expect(duct_atomic_load(&work_p->life, acquire) == 0u,
+    expect(duct_atomic_load(&work_p->rt->life, acquire) == 0u,
            "proto hold count non-zero after proto_post execution");
 
     port = 0u;
@@ -408,7 +404,7 @@ static const char *sc_stop_race(void)
            "stopped engine on_done mismatch");
 
     duct_engine_destroy(race_e);
-    expect(duct_atomic_load(&race_p->life, acquire) == 0u,
+    expect(duct_atomic_load(&race_p->rt->life, acquire) == 0u,
            "proto holds leaked across stop/destroy race");
     duct_proto_destroy(race_p);
     return nullptr;
