@@ -31,6 +31,9 @@ target_link_libraries(duct_ffi PUBLIC DuctIo::ductio)
 _duct_ffi_configure_target(duct_ffi)
 
 if(DUCT_BUILD_FFI_SHARED)
+    # The whole-archive pull of libductio.a into the shared object needs every
+    # member PIC: non-PIC TLS relocations are rejected by the ELF linker.
+    set_property(TARGET ductio PROPERTY POSITION_INDEPENDENT_CODE ON)
     add_library(duct_ffi_shared SHARED src/duct_ffi.c)
     add_library(DuctIo::ffi_shared ALIAS duct_ffi_shared)
     set_target_properties(duct_ffi_shared PROPERTIES
