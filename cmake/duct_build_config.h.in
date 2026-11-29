@@ -39,6 +39,7 @@
    (duct_olb_rx_threshold_set) clears a full datagram without relying on
    the olb_rx_th_div cap to shrink it first. */
 [[maybe_unused]] constexpr size_t   duct_conn_rx_olb_cap       = @DUCT_CONN_RX_OLB_CAP@u;
+[[maybe_unused]] constexpr size_t   duct_frame_ceiling         = @DUCT_CONN_FRAME_MAX@u;
 /* Per-worker lane capacity for a listener's dgram_tx_outbox. Under
    sustained load this lane fills and every worker's commit hits
    commit_internal, so its size gates achievable throughput directly,

@@ -571,6 +571,9 @@ duct_proto_t *duct_forward_proto_create(const duct_forward_cfg_t *cfg)
         bound = duct_min(bound, (size_t)duct_udp4_payload_max);
     if (need_ep_tcp)
         bound = duct_min(bound, (size_t)kbytes(1024u));
+    /* The wire creators refuse sizes above duct_frame_ceiling, so the bound is
+     * clamped to it before the creates run. */
+    bound = duct_min(bound, duct_frame_ceiling);
     duct_do_if(bound < duct_forward_floor_record, return nullptr);
 
     duct_auto_del auto ctx = duct_new(fwd_proto_ctx_t);

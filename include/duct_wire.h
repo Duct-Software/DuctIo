@@ -517,8 +517,8 @@ duct_nonnull(1) duct_result_t duct_wire_tx_stage(duct_wire_tx_t *stage,
  *  ownership to a protocol through @c owned_wire and let @c duct_proto_destroy
  *  do it.
  *
- *  @param max_frame  Maximum payload per frame; 0 = default, 1 MiB. From
- *                    2^29 up there is no room left for the flag bits.
+ *  @param max_frame  Maximum payload per frame; 0 = the 1 MiB default, capped
+ *                    at @c duct_frame_ceiling.
  *  @return Wire handle, or @c nullptr on allocation failure or a refused
  *          @p max_frame.
  */
@@ -530,8 +530,8 @@ duct_wire_t *duct_wire_create_length_prefix(size_t max_frame);
  *  prefix the io thread writes; that prefix is internal and never reaches the
  *  peer. Ownership is @ref duct_wire_create_length_prefix's.
  *
- *  @param max_dgram  Maximum bytes per datagram; 0 takes
- *                    @ref duct_udp4_payload_max.
+ *  @param max_dgram  Maximum bytes per datagram; 0 = @ref duct_udp4_payload_max,
+ *                    capped at @c duct_frame_ceiling.
  *  @param framed     @c false leaves every byte a peer sees as payload, so a
  *                    raw device leg's packets and a foreign peer's datagrams
  *                    cross unchanged — and there is nowhere to put fin and
@@ -539,16 +539,18 @@ duct_wire_t *duct_wire_create_length_prefix(size_t max_frame);
  *                    @c true prepends one @ref duct_frame_flags_t byte to each
  *                    datagram, raising it; a datagram has no length field of
  *                    its own to carry the flags in, so they cost a byte here.
- *  @return Wire handle, or @c nullptr on allocation failure.
+ *  @return Wire handle, or @c nullptr on allocation failure or a refused
+ *          @p max_dgram.
  */
 duct_wire_t *duct_wire_create_dgram_batch(size_t max_dgram, bool framed);
 
 /** @brief Return the process-wide wire of packet-fd legs, one frame per packet.
  *
- *  A frame is one whole IP packet of up to @ref duct_ipv4_len_max bytes with no
- *  framing byte: @ref duct_wire_create_dgram_batch at that size with @c framed
- *  false. The library builds it before @c main and keeps it to process exit, so
- *  every leg, protocol and engine binds the same wire and nothing releases it.
+ *  A frame is one whole IP packet of up to @ref duct_ipv4_len_max bytes, capped
+ *  at @c duct_frame_ceiling, with no framing byte:
+ *  @ref duct_wire_create_dgram_batch at that size with @c framed false. The
+ *  library builds it before @c main and keeps it to process exit, so every
+ *  leg, protocol and engine binds the same wire and nothing releases it.
  *  Pass it as @c leg_wire to @ref duct_conn_attach_packet_fd.
  *
  *  @return the wire, never @c nullptr.
@@ -567,9 +569,10 @@ const duct_wire_t *duct_wire_packet(void);
  *  with one reservation: 0 is the connection-level stream and never claims a
  *  slot. Who may assign which ids is @ref fl_proto_multiplexed's own contract.
  *
- *  @param max_frame  Maximum payload per frame; 0 = default, 1 MiB. Past
- *                    2^24 there is no room in the length field, and the call
- *                    answers @c nullptr.
+ *  @param max_frame  Maximum payload per frame; 0 = the 1 MiB default, capped
+ *                    at @c duct_frame_ceiling. Past 2^24 there is no room in
+ *                    the length field, and above the ceiling the call answers
+ *                    @c nullptr.
  *  @return Wire handle, or @c nullptr on allocation failure.
  */
 duct_wire_t *duct_wire_create_mux(size_t max_frame);
@@ -581,10 +584,12 @@ duct_wire_t *duct_wire_create_mux(size_t max_frame);
  *  and a 32-bit stream id, and the rest is payload. A datagram too short to
  *  hold those five bytes is dropped whole, costing itself and not the conn.
  *
- *  @param max_dgram  Maximum bytes per datagram, header included; 0 takes
- *                    @ref duct_udp4_payload_max. At or below the 5-byte header
- *                    the call answers @c nullptr, no payload being encodable.
- *  @return Wire handle, or @c nullptr on allocation failure.
+ *  @param max_dgram  Maximum bytes per datagram, header included; 0 =
+ *                    @ref duct_udp4_payload_max, capped at
+ *                    @c duct_frame_ceiling. At or below the 5-byte header the
+ *                    call answers @c nullptr, no payload being encodable.
+ *  @return Wire handle, or @c nullptr on allocation failure or a refused
+ *          @p max_dgram.
  */
 duct_wire_t *duct_wire_create_mux_dgram(size_t max_dgram);
 

@@ -331,6 +331,24 @@ target_compile_features(ductio_mux_wire_test PRIVATE c_std_23)
 add_test(NAME mux_wire COMMAND ductio_mux_wire_test)
 set_tests_properties(mux_wire PROPERTIES TIMEOUT 30)
 
+add_executable(ductio_cap_range_test cap_range_test.c)
+target_link_libraries(ductio_cap_range_test PRIVATE DuctIo::ductio)
+target_include_directories(ductio_cap_range_test PRIVATE
+    ${DUCT_INTERNAL_INCLUDE_DIRS})
+target_compile_features(ductio_cap_range_test PRIVATE c_std_23)
+add_test(NAME cap_range COMMAND ductio_cap_range_test)
+set_tests_properties(cap_range PROPERTIES TIMEOUT 30)
+
+add_test(NAME cap_range_violations
+    COMMAND ${CMAKE_COMMAND}
+        -DVIO_SRC_DIR=${CMAKE_SOURCE_DIR}
+        -DVIO_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+        -DVIO_GEN_DIR=${DUCT_GENERATED_INCLUDE_DIR}
+        -DVIO_PLATFORM_DIR=${CMAKE_SOURCE_DIR}/${DUCT_PLATFORM_OS_DIR}/include
+        -DVIO_CC=${CMAKE_C_COMPILER}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cap_range_violation.cmake)
+set_tests_properties(cap_range_violations PROPERTIES TIMEOUT 600)
+
 add_executable(ductio_stream_close_target_test stream_close_target_test.c)
 target_link_libraries(ductio_stream_close_target_test PRIVATE DuctIo::ductio)
 target_include_directories(ductio_stream_close_target_test PRIVATE

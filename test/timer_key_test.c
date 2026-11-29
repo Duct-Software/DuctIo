@@ -55,7 +55,7 @@ static constexpr uint32_t sends   = 1u << 17;
  *  per-conn ceiling, which a carved tx region can never exceed. */
 static constexpr size_t   ring_cap = duct_conn_tx_olb_cap;
 /** @brief Reply payload an 'f' command sends back, bytes. */
-static constexpr size_t   chunk    = 65536u;
+static constexpr size_t   chunk    = duct_frame_ceiling;
 /** @brief Kernel window the fill run must outgrow: the autotune maxima a
  *  Linux peer that reads nothing reaches on both ends of the loopback — six
  *  mebibytes of receive plus four of send, read off the runner's own sysctl —
@@ -410,7 +410,7 @@ static bool s_drain(duct_sock_t fd, unsigned n)
     int cap = 2 * 1024 * 1024;
     duct_discard setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char *)&cap, sizeof cap);
 #endif
-    char buf[65536];
+    char buf[chunk];
     for (unsigned i = 0u; i < n; ++i) {
         uint8_t fl = 0u;
         auto got = th_recv_flags(fd, sizeof buf, buf, &fl);
@@ -518,7 +518,7 @@ int main(void)
         { "parked",   sc_parked },
         { "pinned",   sc_pinned },
     };
-    auto wire = duct_wire_create_length_prefix(0u);
+    auto wire = duct_wire_create_length_prefix(duct_frame_ceiling);
     auto proto = wire ? duct_proto_create(&(duct_proto_cfg_t){
         .name = "timer-key", .wire = wire, .on_frame = on_frame, .on_timer = on_timer,
         .on_session_open = on_session_open, .max_response = chunk, .tx_olb_cap = ring_cap,

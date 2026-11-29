@@ -182,9 +182,37 @@ static_assert((size_t)conn_page0_hard + conn_rx_region_max + conn_tx_region_max
                   + conn_wire_region_max <= conn_block_size,
               "the OLB branch of the union tail fits the block");
 
-/** @brief Arena capacity of one @c x_inter or @c x_udp_shared conn's ingress
- *  lane, the bound the lane branch of the union tail serves. */
-static constexpr size_t duct_inter_lane_cap = kbytes(144u);
+/** @brief Floor of @c duct_conn_rx_olb_cap, bytes: twice the worst read — one
+ *  datagram at min(@c duct_frame_ceiling, @c duct_udp4_payload_max) plus its
+ *  @c duct_dgram_record_hdr_size. */
+static constexpr size_t duct_conn_rx_floor =
+    2u * (duct_dgram_record_hdr_size
+          + (duct_frame_ceiling < duct_udp4_payload_max ? duct_frame_ceiling
+                                                        : duct_udp4_payload_max));
+
+static_assert(duct_conn_rx_olb_cap >= duct_conn_rx_floor,
+              "DUCT_CONN_RX_OLB_CAP below its floor: the compaction threshold is "
+              "half the ring and must clear the worst datagram (the declared "
+              "DUCT_CONN_FRAME_MAX capped by duct_udp4_payload_max, the record "
+              "header rides on top); below the floor even a fully compacted ring "
+              "cannot take the next worst datagram, so the read loop stalls — "
+              "raise the knob or lower DUCT_CONN_FRAME_MAX");
+
+/** @brief Floor of the inter lane, bytes: the worst staged inter message —
+ *  the @c duct_msg_inter_batch_t header, its @c duct_msg_inter_pkt_t entry,
+ *  and one device packet at @c duct_frame_ceiling. */
+static constexpr size_t duct_inter_lane_floor = sizeof(duct_msg_inter_batch_t)
+                                              + sizeof(duct_msg_inter_pkt_t)
+                                              + duct_frame_ceiling;
+/** @brief Ingress lane capacity of one @c x_inter or @c x_udp_shared conn,
+ *  bytes: @c duct_conn_rx_olb_cap raised by its 16 KiB policy slack;
+ *  @c duct_conn_carve_lane carves the lane at this size. */
+static constexpr size_t duct_inter_lane_cap   = duct_conn_rx_olb_cap + kbytes(16u);
+
+static_assert(duct_inter_lane_cap >= duct_inter_lane_floor,
+              "the lane, derived as the rx knob plus its slack, no longer holds "
+              "the worst staged inter message for the declared "
+              "DUCT_CONN_FRAME_MAX — raise the rx knob or lower the ceiling");
 
 static_assert(duct_inter_lane_cap <= conn_rx_region_max + conn_tx_region_max,
               "the lane branch of the union tail fits the rx and tx ceilings it shares");
