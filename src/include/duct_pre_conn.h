@@ -44,6 +44,9 @@ typedef union duct_dial_target {
     char        path[duct_local_path_max];  /**< Socket path of an @c x_local dial, NUL included. */
 } duct_dial_target_t;
 
+/** @brief Pre-conn block tag bit: the dial's deadline already fired. The timeout
+ *  fire sets it and closes the fd; the dialed completion reads it and reports
+ *  @c rc_conn_timeout. */
 enum : unsigned { pre_conn_tag_timed_out = 1u };
 
 /** @brief One pending admission: a raw fd + whatever context its terminal

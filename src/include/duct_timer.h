@@ -181,6 +181,8 @@ struct duct_timer {
                                           *   classes, read by @c exec. */
 };
 
+/** @brief Timer block tag bit: the node counts toward @c duct_timer_hires_refcount.
+ *  Publish sets it, the unref clears it. */
 enum : unsigned { timer_tag_fine = 1u };
 
 /** @brief Unref @p t once, however it retires — the tag guards a cancelled

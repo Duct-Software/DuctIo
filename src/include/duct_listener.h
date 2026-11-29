@@ -76,6 +76,8 @@ typedef struct duct_listener_sync {
                                *  The signal's release store pairs with the waiter's acquire load. */
 } duct_listener_sync_t;
 
+/** @brief Listener sync block tag bit: the posted op's outcome, stored ahead of
+ *  @c done, whose release pairs with the waiter's acquire. */
 enum : unsigned { listener_sync_tag_ok = 1u };
 
 /** @brief Report the outcome of a posted register or close op to the host thread waiting on @p sync.

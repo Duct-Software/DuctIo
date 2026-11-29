@@ -633,7 +633,7 @@ typedef struct duct_alloc_hdr {
     uint16_t back          : alloc_back_bits; /**< Offset from the calloc base to the object, in 8-byte units.
                                                 *  1 in a slot of the arena, which starts at the header. */
     uint16_t secret        : 1;               /**< Mark of a @c duct_new_secret block. */
-    uint16_t tag           : 2;
+    uint16_t tag           : 2;               /**< The block's tag, zero at duct_new. */
     uint8_t _Atomic holders;                  /**< Holder count: 0 free or in the pool, 1 one live holder,
                                                 *  n n holders. */
     uint8_t touched_lo;
@@ -650,13 +650,23 @@ static_assert(offsetof(duct_alloc_hdr_t, touched_lo) == 3u, "the touched low hal
 static_assert(duct_alloc_align_max / sizeof(duct_alloc_hdr_t) < 1u << alloc_back_bits,
               "the offset to the base fits its field");
 
-enum : unsigned { duct_tag_width = 2u, duct_tag_mask = (1u << duct_tag_width) - 1u };
+enum : unsigned { duct_tag_width = 2u /**< Width of @c duct_alloc_hdr_t::tag, bits. */ };
+enum : unsigned { duct_tag_mask = (1u << duct_tag_width) - 1u /**< The tag's full value. */ };
 
+/** @brief The tag of the heap block @p obj points at: two bits, zero at duct_new,
+ *  kept across @c duct_share, cleared at @c duct_del. */
 duct_nonnull(1) static inline unsigned duct_tag_get(const void *obj)
 {
     return duct_block_hdr(obj)->tag;
 }
 
+/** @brief Store @p tag over the tag of the heap block @p obj points at, masked to
+ *  @c duct_tag_mask.
+ *
+ *  The header word is written once at allocation, so the tag is the word's only
+ *  late writer. A tag lives on a heap block; an arena slot keeps its pool's owner
+ *  word in those 8 bytes.
+ */
 duct_nonnull(1) static inline void duct_tag_set(void *obj, unsigned tag)
 {
     duct_block_hdr(obj)->tag = (uint16_t)(tag & duct_tag_mask);
