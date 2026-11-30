@@ -1660,10 +1660,6 @@ if(DUCT_BUILD_RUST_TESTS)
         message(FATAL_ERROR "DUCT_BUILD_RUST_TESTS=ON needs cargo on PATH")
     endif()
     get_filename_component(_duct_crypto_libdir "${OPENSSL_CRYPTO_LIBRARY}" DIRECTORY)
-    set(_duct_rust_features)
-    if(DUCT_WITH_OPENSSL)
-        list(APPEND _duct_rust_features --all-features)
-    endif()
     add_test(NAME rust_sdk COMMAND "${CMAKE_COMMAND}" -E env
         "CC=${CMAKE_C_COMPILER}" "AR=${CMAKE_AR}"
         "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
@@ -1675,7 +1671,7 @@ if(DUCT_BUILD_RUST_TESTS)
         "OPENSSL_LIB_DIR=${_duct_crypto_libdir}"
         "OPENSSL_INCLUDE_DIR=${OPENSSL_INCLUDE_DIR}"
         "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/rust"
-        "${DUCT_CARGO}" test --locked --workspace ${_duct_rust_features}
+        "${DUCT_CARGO}" test --locked --workspace --all-features
         --manifest-path "${PROJECT_SOURCE_DIR}/bindings/rust/Cargo.toml"
         -- --test-threads=1)
     set_tests_properties(rust_sdk PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE LABELS "rust;sdk")

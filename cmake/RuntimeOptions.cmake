@@ -115,6 +115,11 @@ option(DUCT_WITH_NOISE
     "Build the Noise protocol engines (IKpsk2, XKpsk3) and tests"
     OFF)
 
+if(DUCT_WITH_NOISE AND NOT DUCT_WITH_OPENSSL)
+    set(DUCT_WITH_OPENSSL ON CACHE BOOL "Build the OpenSSL TLS 1.3 engine adapter and tests" FORCE)
+    message(STATUS "DuctIo: DUCT_WITH_NOISE=ON turns DUCT_WITH_OPENSSL on")
+endif()
+
 if(DUCT_WITH_OPENSSL)
     set(DUCT_BUILD_WITH_OPENSSL 1)
 else()
