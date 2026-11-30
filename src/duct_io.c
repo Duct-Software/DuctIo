@@ -22,6 +22,7 @@
 #include "duct_hash.h"
 #include "duct_join.h"
 #include "duct_listener.h"
+#include "duct_log.h"
 #include "duct_olb_rx.h"
 #include "duct_olb_tx.h"
 #include "duct_pre_conn.h"
@@ -6372,11 +6373,13 @@ void duct_io_thread_entry(unsigned io_id)
         return;
     }
     s_io_this = t;
+    duct_log_way(duct_log_way_handoff);
     /* The statistics shards number the I/O threads first, then the workers. */
     duct_stats_bind(io_id);
     duct_atomic_store(&t->started, 1u, release);
     duct_futex_wake(&t->started, 1);
     duct_events_run_loop(t->trunk.events, &t->shutdown);
+    duct_log_way(duct_log_way_now);
     s_io_this = nullptr;
     duct_stats_unbind();
 }

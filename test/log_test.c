@@ -18,14 +18,23 @@
  *  logger to take every line, whole, in place of the stream while it stands, a later one
  *  to take over, a finished one that is no longer installed to leave the installed one
  *  alone, a logger with no write function to be ignored, and the stream to take the lines
- *  again once the last logger is finished. A host that gives no temporary
+ *  again once the last logger is finished. @c sc_concurrent expects lines written at once by
+ *  the engine's workers and by hand-off threads to come out whole, none lost, repeated or out
+ *  of order, one writer's lines never joined to another's, and every write and flush of the
+ *  logger to happen on a worker thread. A host that gives no temporary
  *  file skips the stream checks with a note and passes.
  */
 
 #include "duct_core.h"
+#include "duct.h"
+#include "duct_log.h"
+#include "duct_ticks.h"
+#include "test_helpers.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -307,6 +316,243 @@ static const char *sc_logger(void)
     return nullptr;
 }
 
+/** @brief Workers the engine runs and threads that write the hand-off way, at once. */
+static constexpr unsigned log_workers  = 4u;
+static constexpr unsigned log_hands    = 2u;
+/** @brief Milliseconds the concurrent check waits for the last lines to land. */
+static constexpr unsigned log_wait_ms  = 5000u;
+
+/** @brief Rows of the concurrent tally: a worker's lines at 0, a hand-off thread's at 1. */
+enum : unsigned { batch_worker = 0u, batch_hand = 1u, batch_kinds = 2u };
+
+/** @brief What the concurrent tally counts: the tagged lines, the anomalies, the writes off a worker, the flushes and each writer's lines seen. */
+typedef struct {
+    atomic_uint     lines;      /**< Tagged lines taken. */
+    atomic_ullong   bad;        /**< Lines repeated, out of order where order holds, or a writer's lines joined to another's. */
+    atomic_ullong   off_worker; /**< Write calls made off a worker thread. */
+    atomic_ullong   flushes;    /**< Flush calls of the logger. */
+    atomic_ullong   runs;       /**< Posted worker writers that ran. */
+    pthread_mutex_t lock;       /**< Guards the tally of lines. */
+    unsigned        last[log_workers]; /**< Last sequence of a worker's writer, UINT_MAX before its first line. */
+    bool            seen[batch_kinds][log_workers][log_lines]; /**< Whether a writer's line of a sequence came out. */
+} batch_t;
+
+/** @brief Streams the concurrent writers take, one each. */
+static FILE *s_batch_out[log_workers + log_hands];
+
+/** @brief The concurrent tally. */
+static batch_t got;
+
+static void batch_write(void *ctx, FILE *, const char *lines, size_t len)
+{
+    auto got = (batch_t *)ctx;
+    if (duct_worker_self() == duct_worker_none)
+        duct_atomic_fetch(add, &got->off_worker, 1ull, relaxed);
+    unsigned kind0 = UINT_MAX, id0 = 0u;
+    for (size_t at = 0u; at < len;) {
+        const char *line = lines + at;
+        const char *stop = (const char *)memchr(line, '\n', len - at);
+        size_t wide = stop ? (size_t)(stop - line) : len - at;
+        at += wide + 1u;
+        unsigned id, seq, kind;
+        if (wide > 24u && sscanf(line + 24u, "w%u n%u", &id, &seq) == 2)
+            kind = batch_worker;
+        else if (wide > 24u && sscanf(line + 24u, "h%u n%u", &id, &seq) == 2)
+            kind = batch_hand;
+        else
+            continue;
+        if (kind0 == UINT_MAX) {
+            kind0 = kind;
+            id0 = id;
+        } else if (kind0 != kind || id0 != id)
+            duct_atomic_fetch(add, &got->bad, 1ull, relaxed);
+        pthread_mutex_lock(&got->lock);
+        if (kind == batch_worker) {
+            unsigned prev = got->last[id];
+            if (prev == UINT_MAX ? seq != 0u : seq != prev + 1u)
+                duct_atomic_fetch(add, &got->bad, 1ull, relaxed);
+            got->last[id] = seq;
+        }
+        if (got->seen[kind][id][seq])
+            duct_atomic_fetch(add, &got->bad, 1ull, relaxed);
+        got->seen[kind][id][seq] = true;
+        pthread_mutex_unlock(&got->lock);
+        duct_atomic_fetch(add, &got->lines, 1u, release);
+    }
+}
+
+static void batch_flush(void *ctx)
+{
+    duct_atomic_fetch(add, &((batch_t *)ctx)->flushes, 1ull, relaxed);
+}
+
+static void work_writer(duct_engine_t *, unsigned, void *ctx)
+{
+    duct_atomic_fetch(add, &got.runs, 1ull, relaxed);
+    unsigned at = (unsigned)(uintptr_t)ctx;
+    for (unsigned n = 0u; n < log_lines; ++n)
+        duct_log(s_batch_out[at], "w%u n%u", at, n);
+}
+
+static void *hand_writer(void *ctx)
+{
+    unsigned at = (unsigned)(uintptr_t)ctx;
+    duct_log_way(duct_log_way_handoff);
+    for (unsigned n = 0u; n < log_lines; ++n)
+        duct_log(s_batch_out[log_workers + at], "h%u n%u", at, n);
+    duct_log_way(duct_log_way_now);
+    return nullptr;
+}
+
+static const char *sc_concurrent(void)
+{
+    memset(got.last, 0xff, sizeof got.last);
+    expect(pthread_mutex_init(&got.lock, nullptr) == 0, "the tally's lock does not open");
+    unsigned outs = 0u;
+    for (; outs < log_workers + log_hands && (s_batch_out[outs] = tmpfile()); ++outs) {}
+    if (outs != log_workers + log_hands) {
+        g_skipped = true;
+        while (outs--)
+            fclose(s_batch_out[outs]);
+        pthread_mutex_destroy(&got.lock);
+        return nullptr;
+    }
+    auto engine = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1u, .workers = log_workers });
+    expect(engine, "the engine does not launch");
+    const duct_logger_t logger = { .write = batch_write, .flush = batch_flush, .ctx = &got };
+    duct_logger_init(&logger);
+    for (unsigned i = 0u; i < log_workers; ++i)
+        expect(duct_worker_post_work(i, engine, work_writer, (void *)(uintptr_t)i) == rc_ok, "a worker's writing is not posted");
+    pthread_t hands[log_hands];
+    unsigned started = 0u;
+    for (; started < log_hands; ++started)
+        if (pthread_create(&hands[started], nullptr, hand_writer, (void *)(uintptr_t)started) != 0)
+            break;
+    for (unsigned i = 0u; i < started; ++i)
+        pthread_join(hands[i], nullptr);
+    expect(started == log_hands, "a hand-off thread does not start");
+    unsigned waited = 0u;
+    while (duct_atomic_load(&got.lines, acquire) < (log_workers + log_hands) * log_lines && waited < log_wait_ms) {
+        th_sleep_ms(5u);
+        waited += 5u;
+    }
+    expect(duct_atomic_load(&got.lines, acquire) == (log_workers + log_hands) * log_lines, "a line written at once is lost");
+    expect(duct_atomic_load(&got.off_worker, relaxed) == 0u, "the logger wrote off a worker thread");
+    expect(duct_atomic_load(&got.bad, relaxed) == 0u, "lines written at once came out twice, out of order or with a writer's lines joined to another's");
+    expect(duct_atomic_load(&got.runs, relaxed) == log_workers, "a posted worker writer did not run");
+    for (unsigned i = 0u; i < log_workers; ++i)
+        expect(got.last[i] == log_lines - 1u, "a worker's lines did not all come out in order");
+    for (unsigned k = 0u; k < batch_kinds; ++k)
+        for (unsigned i = 0u; i < (k == batch_worker ? log_workers : log_hands); ++i)
+            for (unsigned n = 0u; n < log_lines; ++n)
+                expect(got.seen[k][i][n], "a line written at once is lost");
+    expect(duct_atomic_load(&got.flushes, relaxed) != 0u, "the logger was never flushed");
+    duct_logger_fini(&logger);
+    expect(duct_engine_stop(engine) == rc_ok, "the engine does not stop");
+    duct_engine_destroy(engine);
+    for (unsigned i = 0u; i < log_workers + log_hands; ++i)
+        fclose(s_batch_out[i]);
+    pthread_mutex_destroy(&got.lock);
+    return nullptr;
+}
+
+/** @brief Calls the bench warms up with and times per way. */
+static constexpr unsigned bench_warm  = 500u;
+static constexpr unsigned bench_calls = 10000u;
+
+/** @brief Nanoseconds of one call, the bench's samples, reused per way. */
+static uint32_t bench_samples[bench_calls];
+
+/** @brief Stream the bench's calls take. */
+static FILE *s_bench_out;
+
+/** @brief Median and min the worker's bench answers, and the flag it sets. */
+static uint32_t s_bench_cell,
+                s_bench_cell_min;
+static atomic_uint s_bench_done;
+
+static int bench_cmp(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static uint32_t bench_median(void)
+{
+    qsort(bench_samples, bench_calls, sizeof bench_samples[0], bench_cmp);
+    return bench_samples[bench_calls / 2u];
+}
+
+static uint32_t bench_time(atomic_uint *done)
+{
+    for (unsigned n = 0u; n < bench_warm; ++n)
+        duct_log(s_bench_out, "bench warm %u", n);
+    for (unsigned n = 0u; n < bench_calls; ++n) {
+        uint64_t at = duct_ticks_mono_ns();
+        duct_log(s_bench_out, "bench %u", n);
+        bench_samples[n] = (uint32_t)(duct_ticks_mono_ns() - at);
+    }
+    uint32_t med = bench_median();
+    if (!done)
+        return med;
+    s_bench_cell = med;
+    s_bench_cell_min = bench_samples[0];
+    duct_atomic_store(done, 1u, release);
+    return med;
+}
+
+static void *bench_hand(void *ctx)
+{
+    duct_log_way(duct_log_way_handoff);
+    bench_time(nullptr);
+    duct_log_way(duct_log_way_now);
+    return ctx;
+}
+
+static void bench_worker(duct_engine_t *, unsigned, void *ctx)
+{
+    bench_time((atomic_uint *)ctx);
+}
+
+static const char *sc_bench(void)
+{
+    s_bench_out = tmpfile();
+    if (!s_bench_out) {
+        g_skipped = true;
+        return nullptr;
+    }
+    auto engine = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1u, .workers = log_workers });
+    expect(engine, "the engine does not launch");
+
+    pthread_t hand;
+    expect(pthread_create(&hand, nullptr, bench_hand, nullptr) == 0, "the bench thread does not start");
+    pthread_join(hand, nullptr);
+    uint32_t hand_med = bench_median(), hand_min = bench_samples[0];
+
+    atomic_uint cell_done;
+    atomic_init(&cell_done, 0u);
+    expect(duct_worker_post_work(0u, engine, bench_worker, &cell_done) == rc_ok, "the worker's bench is not posted");
+    unsigned waited = 0u;
+    while (duct_atomic_load(&cell_done, acquire) == 0u && waited < log_wait_ms) {
+        th_sleep_ms(5u);
+        waited += 5u;
+    }
+    expect(duct_atomic_load(&cell_done, acquire) == 1u, "the worker's bench did not run");
+    uint32_t cell_med = s_bench_cell, cell_min = s_bench_cell_min;
+
+    bench_time(nullptr);
+    uint32_t now_med = bench_median(), now_min = bench_samples[0];
+
+    printf("log: bench handoff %u/%uns cell %u/%uns now %u/%uns (median/min of %u calls)\n",
+           hand_med, hand_min, cell_med, cell_min, now_med, now_min, bench_calls);
+
+    expect(duct_engine_stop(engine) == rc_ok, "the engine does not stop");
+    duct_engine_destroy(engine);
+    fclose(s_bench_out);
+    s_bench_out = nullptr;
+    return nullptr;
+}
+
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -323,10 +569,14 @@ int main(void)
         err = sc_error();
     if (!err)
         err = sc_logger();
+    if (!err)
+        err = sc_concurrent();
+    if (!err)
+        err = sc_bench();
     if (err) {
         fprintf(stderr, "log: %s\n", err);
         return 1;
     }
-    printf("log: OK (stamp, cut, threads, local time, error text, logger)%s\n", g_skipped ? "; stream checks skipped, no temporary file" : "");
+    printf("log: OK (stamp, cut, threads, local time, error text, logger, concurrent)%s\n", g_skipped ? "; stream checks skipped, no temporary file" : "");
     return 0;
 }

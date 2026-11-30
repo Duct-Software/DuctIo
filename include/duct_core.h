@@ -97,6 +97,7 @@ duct_nonnull(1, 2) void duct_log(FILE *out, const char *fmt, ...) duct_printf_li
 typedef struct {
     void (*write)(void *ctx, FILE *out, const char *line, size_t len); /**< One finished line of @c duct_log, stamp and newline
                                                                         *   included, not NUL-terminated. */
+    void (*flush)(void *ctx);
     void  *ctx;                                                        /**< First argument of @c write. */
 } duct_logger_t;
 

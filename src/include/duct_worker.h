@@ -15,6 +15,7 @@
 #include "duct.h"
 #include "duct_types.h"
 #include "duct_core.h"
+#include "duct_log.h"
 #include "duct_protocol.h"
 #include "duct_relay.h"
 
@@ -45,6 +46,8 @@ bool duct_worker_module_init(unsigned n_workers, unsigned n_io,
                              uint64_t seal_key_lifetime_ms);
 
 bool duct_worker_module_alive(void);
+
+duct_log_handoff_fn duct_worker_log_handoff(void);
 
 /** @brief Spawn worker threads + rendezvous on @c started flag. */
 bool duct_worker_module_start_threads(void);

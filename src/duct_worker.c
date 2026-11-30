@@ -26,6 +26,7 @@
 #include "duct_conn_block.h"
 #include "duct_session_block.h"
 #include "duct_block_pool.h"
+#include "duct_log.h"
 #include "duct_relay.h"
 #include "duct_dgram_out.h"
 #include "duct_protocol.h"
@@ -188,6 +189,7 @@ static duct_tx_hold_t *s_conn_tx_hold(const duct_conn_t *conn)
 /** @brief Unbounded drain quota sentinel. */
 static constexpr size_t   wfq_quota_none          = SIZE_MAX;
 static constexpr unsigned worker_ext_drain_quota  = 16u;
+static constexpr unsigned worker_log_lines_quota  = 256u;
 static constexpr size_t   egress_lane_cap = kbytes(256u);
 
 /** @brief Fraction of the key lifetime each arm pulls its fire forward within. */
@@ -487,10 +489,71 @@ typedef struct {
     duct_worker_t   *workers;
     pthread_t       *threads;
     unsigned         n_workers;
+    uint64_t _Atomic warm;
     uint64_t         seal_key_lifetime_ms;
 } duct_worker_module_state_t;
 
 static duct_worker_module_state_t s_wmod;
+
+duct_msg_chain_decl(duct_msg_log_line,
+    FILE    *out;
+    uint32_t len;
+    char     text[];
+);
+
+static duct_exec_rc_t s_msg_exec_log_line(void *self)
+{
+    auto m = (duct_msg_log_line *)self;
+    duct_log_cell_put(m->out, m->text, m->len);
+    return duct_msg_done(m);
+}
+
+static thread_local unsigned s_log_pick;
+static thread_local unsigned s_log_home = duct_worker_none;
+
+static unsigned s_log_warm_pick(void)
+{
+    uint64_t warm = duct_atomic_load(&s_wmod.warm, relaxed);
+    if (s_log_home < s_wmod.n_workers && (warm >> s_log_home) & 1u)
+        return s_log_home;
+    auto n = s_wmod.n_workers;
+    unsigned k = s_log_pick++ % n, id = k;
+    if (warm) {
+        unsigned s = k & 63u;
+        uint64_t rot = (warm >> s) | (warm << ((64u - s) & 63u));
+        if (n < 64u) {
+            rot &= (1ull << n) - 1ull;
+            if (rot) {
+                unsigned bit = (unsigned)__builtin_ctzll(rot);
+                id = s + bit < n ? s + bit : k;
+            }
+        } else
+            id = (s + (unsigned)__builtin_ctzll(rot)) & 63u;
+    }
+    s_log_home = id;
+    return id;
+}
+
+static bool s_log_handoff(FILE *out, const char *line, size_t len)
+{
+    auto id = s_log_warm_pick();
+    auto m = duct_msg_new(duct_msg_log_line, s_msg_exec_log_line, nullptr, len);
+    if (!m)
+        return false;
+    m->out = out;
+    m->len = (uint32_t)len;
+    memcpy(m->text, line, len);
+    if (!duct_worker_post_ctrl_msg(id, &m->msg)) {
+        duct_msg_done(m);
+        return false;
+    }
+    return true;
+}
+
+duct_log_handoff_fn duct_worker_log_handoff(void)
+{
+    return s_log_handoff;
+}
 
 #if DUCT_RUNTIME_STATS
 const duct_worker_rt_t *duct_worker_rtstats(unsigned worker_id)
@@ -1412,8 +1475,11 @@ static void s_wake(unsigned worker_id)
     if (worker_id >= s_wmod.n_workers)
         return;
     auto w = &s_wmod.workers[worker_id];
-    if (duct_atomic_exchange(&w->wake_latch, 1u, release) == 0u)
+    if (duct_atomic_exchange(&w->wake_latch, 1u, release) == 0u) {
+        if (worker_id < 64u)
+            duct_atomic_fetch(or, &s_wmod.warm, 1ull << worker_id, relaxed);
         duct_futex_wake((void *)&w->wake_latch, 1);
+    }
 }
 
 void duct_worker_wake_id(unsigned worker_id)
@@ -1584,15 +1650,18 @@ static duct_nonnull(1) size_t s_drain_ext(duct_worker_t *w)
         return 0u;
     auto cur = w->ext_pending.head;
     auto saved_tail = w->ext_pending.tail;
-    size_t count = 0u;
+    size_t count = 0u, lines = 0u;
     w->ext_pending.head = nullptr;
     w->ext_pending.tail = nullptr;
     while (cur && count < worker_ext_drain_quota) {
+        if (cur->exec_fn == s_msg_exec_log_line && lines == worker_log_lines_quota)
+            break;
         auto next = duct_msg_next(cur);
+        auto fn = cur->exec_fn;
         auto rc = exec_done;
         duct_msg_next(cur) = nullptr;
-        if (cur->exec_fn)
-            rc = cur->exec_fn(cur);
+        if (fn)
+            rc = fn(cur);
         switch (rc) {
         case exec_done:
             break;
@@ -1605,14 +1674,14 @@ static duct_nonnull(1) size_t s_drain_ext(duct_worker_t *w)
             duct_del(cur);
             break;
         }
+        fn == s_msg_exec_log_line ? (void)++lines : (void)++count;
         cur = next;
-        ++count;
     }
     if (cur) {
         w->ext_pending.head = cur;
         w->ext_pending.tail = saved_tail;
     }
-    return count;
+    return count + lines;
 }
 
 static duct_nonnull(1, 2) size_t s_drain_lane(const duct_vmq_lane_t *ln,
@@ -1749,7 +1818,6 @@ static duct_nonnull(1) size_t s_drain_pass(duct_worker_t *w,
 {
     auto wfq = w->wfq;
     size_t drained = 0u;
-    drained += s_drain_ext(w);
     /* Frame batches are published only to the NORM lane; HI and LO never
      * carry wire bytes, so their byte quota stays unbounded. */
     if (hi_lane < wfq->n_lanes)
@@ -1762,6 +1830,7 @@ static duct_nonnull(1) size_t s_drain_pass(duct_worker_t *w,
     if (lo_lane < wfq->n_lanes)
         drained += s_drain_range(wfq, lo_lane, lo_lane + w->n_io, w,
                                         duct_wfq_quota_bg, wfq_quota_none);
+    drained += s_drain_ext(w);
     return drained;
 }
 
@@ -7945,6 +8014,7 @@ static size_t s_run_pass(duct_worker_t *w, unsigned hi_lane, unsigned norm_lane,
      * host messages, timers, the coop cycle, the retry drain. */
     s_worker_dgram_flush();
     s_vnet_train_flush(w);
+    duct_log_flush();
     assert(!w->tx_train.frames);
     return drained ? drained : progress;
 }
@@ -8013,6 +8083,8 @@ static void s_run_loop(duct_worker_t *w)
          * producer's exchange sees the pre-clear 1 and skips the wake while the
          * rerun sees nothing: lost wakeup, park forever. */
         duct_atomic_store(&w->wake_latch, 0u, release);
+        if (w->worker_id < 64u)
+            duct_atomic_fetch(and, &s_wmod.warm, ~(1ull << w->worker_id), relaxed);
         atomic_thread_fence(memory_order_seq_cst);
         drained = s_run_pass(w, hi_lane, norm_lane, lo_lane, now);
         if (drained != 0u) {
@@ -8075,6 +8147,7 @@ bool duct_worker_module_init(unsigned n_workers,
         return false;
     /* After the array: duct_worker_module_cleanup walks n_workers entries of it. */
     s_wmod.n_workers = n_workers;
+    atomic_init(&s_wmod.warm, 0u);
     s_wmod.threads = duct_at(duct_new(pthread_t, n_workers));
     if (!s_wmod.threads)
         return false;
@@ -8128,6 +8201,7 @@ void duct_worker_thread_entry(unsigned worker_id)
     if (duct_thread_pinning && w->cpu < 0)
         duct_rtstat_obj_inc(w, rtstats.pin_fail, 1);
     s_this_worker = w;
+    duct_log_way(duct_log_way_cell);
     /* The statistics shards number the I/O threads first, then the workers. */
     duct_stats_bind(w->n_io + worker_id);
     /* Stackful coro pools use mmap guard pages; TSAN cannot instrument mmap
@@ -8145,6 +8219,7 @@ void duct_worker_thread_entry(unsigned worker_id)
     duct_atomic_store(&w->started, 1u, release);
     duct_futex_wake(&w->started, 1);
     s_run_loop(w);
+    duct_log_way(duct_log_way_now);
     duct_coop_fini(&w->coop);
     s_this_worker = nullptr;
     duct_stats_unbind();

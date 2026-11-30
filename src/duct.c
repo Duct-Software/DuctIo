@@ -14,6 +14,7 @@
 #include "duct_dgram_rec.h"
 #include "duct_xport.h"
 #include "duct_worker.h"
+#include "duct_log.h"
 #include "duct_proto.h"
 #include "duct_relay.h"
 #include "duct_host.h"
@@ -88,6 +89,7 @@ static void s_engine_halt_threads(void)
     duct_io_join();
     duct_worker_module_request_shutdown();
     duct_worker_module_join();
+    duct_log_engine_set(nullptr);
 }
 
 /** @brief Set the stop request and wake every waiter.
@@ -300,6 +302,8 @@ duct_engine_t *duct_engine_launch(const duct_engine_cfg_t *cfg)
     if (!duct_worker_module_init(e->n_workers, e->n_io, e->wfq,
                                  cfg->seal_key_lifetime_ms))
         goto fail;
+
+    duct_log_engine_set(duct_worker_log_handoff());
 
     duct_atomic_store(&e->state, engine_state_running, release);
     if (!duct_io_start_threads() || !duct_worker_module_start_threads()) {

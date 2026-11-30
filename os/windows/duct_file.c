@@ -123,6 +123,13 @@ duct_result_t duct_file_flush(duct_file_t *f)
     return fflush(f->file) == 0 ? rc_ok : rc_fatal;
 }
 
+duct_result_t duct_file_setbuf(duct_file_t *f, size_t bytes)
+{
+    if (f->mode == mapped)
+        return rc_invalid_arg;
+    return setvbuf(f->file, nullptr, _IOFBF, bytes) == 0 ? rc_ok : rc_fatal;
+}
+
 duct_result_t duct_file_seek(duct_file_t *f, uint64_t off)
 {
     if (f->mode == mapped) {

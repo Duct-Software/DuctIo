@@ -193,6 +193,7 @@ add_test(NAME hex COMMAND ductio_hex_test)
 set_tests_properties(hex PROPERTIES TIMEOUT 10)
 
 add_executable(ductio_log_test log_test.c)
+target_include_directories(ductio_log_test PRIVATE ${DUCT_INTERNAL_INCLUDE_DIRS})
 target_link_libraries(ductio_log_test PRIVATE DuctIo::ductio)
 target_compile_features(ductio_log_test PRIVATE c_std_23)
 add_test(NAME log COMMAND ductio_log_test)

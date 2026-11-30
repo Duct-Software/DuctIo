@@ -13,6 +13,7 @@
  */
 
 #include "duct_core.h"
+#include "duct_log.h"
 #include "duct_ticks.h"
 
 #include <stdarg.h>
@@ -38,7 +39,30 @@ enum : uint64_t {
 };
 
 /** @brief The installed logger, nullptr for none. */
-static _Atomic(const duct_logger_t *) s_logger;
+static const duct_logger_t * _Atomic s_logger;
+
+static _Atomic duct_log_handoff_fn s_handoff;
+
+static thread_local duct_log_way_t s_way;
+
+typedef struct {
+    FILE    *out;
+    uint32_t len;
+    uint32_t pad;
+} log_rec_t;
+
+typedef enum : uint8_t {
+    cell_idle,
+    cell_writing,
+} log_cell_state_t;
+
+typedef struct {
+    size_t           used;
+    log_cell_state_t state;
+    char             data[];
+} log_cell_t;
+
+static thread_local log_cell_t *s_cell;
 
 /** @brief Stamp state of one thread. */
 typedef struct {
@@ -76,6 +100,101 @@ static void s_minute(log_stamp_t *stamp, int64_t sec)
     s_digits(stamp->head + 14, (unsigned)local.tm_min, 2u);
 }
 
+static void s_write_now(FILE *out, const char *line, size_t len)
+{
+    auto logger = duct_atomic_load(&s_logger, acquire);
+    if (!logger) {
+        duct_discard fwrite(line, 1u, len, out);
+        return;
+    }
+    logger->write(logger->ctx, out, line, len);
+    if (logger->flush)
+        logger->flush(logger->ctx);
+}
+
+/* The records of one group are handed over as one span of whole lines: the
+ * walk squeezes each group's bodies together in place, closing the holes the
+ * record heads leave between them. */
+static void s_cell_write(log_cell_t *cell)
+{
+    auto logger = duct_atomic_load(&s_logger, acquire);
+    size_t at = 0u, flat = 0u;
+    while (at < cell->used) {
+        log_rec_t head;
+        memcpy(&head, cell->data + at, sizeof head);
+        size_t body = at + sizeof head;
+        size_t end = body + head.len;
+        while (end < cell->used) {
+            log_rec_t next;
+            memcpy(&next, cell->data + end, sizeof next);
+            if (next.out != head.out)
+                break;
+            end += sizeof next + next.len;
+        }
+        size_t to = flat;
+        for (size_t walk = at; walk < end;) {
+            log_rec_t rec;
+            memcpy(&rec, cell->data + walk, sizeof rec);
+            size_t rbody = walk + sizeof rec;
+            if (to != rbody)
+                memmove(cell->data + to, cell->data + rbody, rec.len);
+            to += rec.len;
+            walk = rbody + rec.len;
+        }
+        if (logger)
+            logger->write(logger->ctx, head.out, cell->data + flat, to - flat);
+        else
+            duct_discard fwrite(cell->data + flat, 1u, to - flat, head.out);
+        flat = to;
+        at = end;
+    }
+    if (logger && logger->flush)
+        logger->flush(logger->ctx);
+}
+
+void duct_log_cell_put(FILE *out, const char *line, size_t len)
+{
+    auto cell = s_cell ? s_cell
+              : (s_cell = duct_at(duct_new(log_cell_t, 1u, 0u, duct_log_cell_bytes)));
+    if (!cell || cell->state == cell_writing) {
+        s_write_now(out, line, len);
+        return;
+    }
+    size_t need = sizeof(log_rec_t) + len;
+    if (cell->used + need > duct_log_cell_bytes)
+        duct_log_flush();
+    log_rec_t head = { .out = out, .len = (uint32_t)len };
+    memcpy(cell->data + cell->used, &head, sizeof head);
+    memcpy(cell->data + cell->used + sizeof head, line, len);
+    cell->used += need;
+}
+
+void duct_log_flush(void)
+{
+    auto cell = s_cell;
+    if (!cell || !cell->used || cell->state == cell_writing)
+        return;
+    cell->state = cell_writing;
+    s_cell_write(cell);
+    cell->used = 0u;
+    cell->state = cell_idle;
+}
+
+void duct_log_way(duct_log_way_t way)
+{
+    if (s_way == duct_log_way_cell && way != duct_log_way_cell) {
+        duct_log_flush();
+        duct_del(s_cell);
+        s_cell = nullptr;
+    }
+    s_way = way;
+}
+
+void duct_log_engine_set(duct_log_handoff_fn handoff)
+{
+    duct_atomic_store(&s_handoff, handoff, release);
+}
+
 /* The head is rebuilt when the clock leaves its minute. The unsigned difference sends a clock
  * stepped back to the rebuild as well. */
 void duct_log(FILE *out, const char *fmt, ...)
@@ -100,11 +219,17 @@ void duct_log(FILE *out, const char *fmt, ...)
     if (wanted >= 0 && (size_t)wanted >= room)
         memcpy(line + log_stamp_len + len - 3u, "...", 3u);
     line[log_stamp_len + len] = '\n';
-    auto logger = duct_atomic_load(&s_logger, acquire);
-    if (logger)
-        logger->write(logger->ctx, out, line, log_stamp_len + len + 1u);
-    else
-        duct_discard fwrite(line, 1u, log_stamp_len + len + 1u, out);
+    size_t total = log_stamp_len + len + 1u;
+    if (s_way == duct_log_way_cell) {
+        duct_log_cell_put(out, line, total);
+        return;
+    }
+    if (s_way == duct_log_way_handoff) {
+        auto handoff = duct_atomic_load(&s_handoff, acquire);
+        if (handoff(out, line, total))
+            return;
+    }
+    s_write_now(out, line, total);
 }
 
 void duct_logger_init(const duct_logger_t *logger)

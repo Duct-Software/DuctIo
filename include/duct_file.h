@@ -91,6 +91,8 @@ duct_nonnull(1, 2) duct_result_t duct_file_write(duct_file_t *f, const void *src
  */
 duct_nonnull(1) duct_result_t duct_file_flush(duct_file_t *f);
 
+duct_nonnull(1) duct_result_t duct_file_setbuf(duct_file_t *f, size_t bytes);
+
 /** @brief Set the position of @p f to @p off bytes from the start, the one seek the module takes.
  *  @return @c rc_ok, or @c rc_fatal when the OS refuses.
  */

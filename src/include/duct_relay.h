@@ -66,7 +66,7 @@ typedef struct duct_span          duct_span_t;
  */
 #define duct_msg_post_ctrl(X)                                             \
     duct_msg_sweep_ctrl(X) X(pre_parse) X(conn_join)                      \
-    X(leg_error) X(worker_post)
+    X(leg_error) X(worker_post) X(log_line)
 /** @} */
 
 /** @brief Kind of a message on an io trunk or worker ctrl stack, stored in @c duct_msg_t::arg.

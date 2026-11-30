@@ -14,35 +14,38 @@
 #include "duct_logfile.h"
 
 #include "duct_file.h"
+#include "duct_log.h"
 
-/** @brief One finished line of @c duct_log, run through the file and the stream of the call.
- *  The file way is a write and its flush: the default buffer of @c duct_file exceeds a cut
- *  line, so a refusal surfaces at the flush, and the two arms are the one fatal edge. The
- *  fatal order: the slot's compare-and-swap — of several threads in flight the first takes
- *  the sink out and the rest pass — then the line whole to the stream the call named, then
- *  one @c duct_diag on the file's fate, out through the emptied slot raw to @c stderr. The
- *  file stays open: closing belongs to duct_logfile_fini on the host's thread.
- */
-static void s_write(void *ctx, FILE *out, const char *line, size_t len)
+static void s_write(void *ctx, FILE *out, const char *lines, size_t len)
 {
     auto sink = (duct_logfile_t *)ctx;
     if (!sink->file) {
-        duct_discard fwrite(line, 1u, len, out);
+        duct_discard fwrite(lines, 1u, len, out);
         return;
     }
-    bool fatal = duct_file_write(sink->file, line, len) != rc_ok
-              || duct_file_flush(sink->file) != rc_ok;
+    bool fatal = duct_file_write(sink->file, lines, len) != rc_ok;
     if (fatal)
         duct_logger_fini(&sink->logger);
-    duct_discard fwrite(line, 1u, len, out);
+    duct_discard fwrite(lines, 1u, len, out);
     if (fatal)
         duct_diag("log file: the writes keep failing, the file sink removed itself");
 }
 
+static void s_flush(void *ctx)
+{
+    auto sink = (duct_logfile_t *)ctx;
+    if (!sink->file || duct_file_flush(sink->file) == rc_ok)
+        return;
+    duct_logger_fini(&sink->logger);
+    duct_diag("log file: the writes keep failing, the file sink removed itself");
+}
+
 bool duct_logfile_init(duct_logfile_t *sink, const char *path)
 {
-    sink->logger = (duct_logger_t){ .write = s_write, .ctx = sink };
+    sink->logger = (duct_logger_t){ .write = s_write, .flush = s_flush, .ctx = sink };
     sink->file = duct_file_open(path, duct_file_app);
+    if (sink->file)
+        duct_discard duct_file_setbuf(sink->file, duct_log_cell_bytes);
     return sink->file != nullptr;
 }
 
