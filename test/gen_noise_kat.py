@@ -56,8 +56,8 @@ out.append(
     "                   ct_len;\n"
     "} vector_msg_t;\n"
     "typedef struct {\n"
-    "    const char           *name;\n"
-    "    duct_noise_pattern_t  pattern;\n"
+    "    const char           *name,\n"
+    "                         *prog_name;\n"
     "    unsigned              handshake_messages,\n"
     "                          messages;\n"
     "    const uint8_t        *prologue;\n"
@@ -99,7 +99,7 @@ rows = [
 out.append("static const vector_msg_t %s_message[%s_messages] = {\n%s\n};\n" % (prefix, prefix, "\n".join(rows)))
 fields = [
     ("name", '"%s"' % name),
-    ("pattern", "noise_pattern_%s" % pattern.lower()),
+    ("prog_name", '"%s"' % pattern),
     ("handshake_messages", "%d" % HANDSHAKE_MESSAGES[pattern]),
     ("messages", "%s_messages" % prefix),
     ("prologue", "%s_prologue" % prefix),

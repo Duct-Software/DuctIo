@@ -27,6 +27,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "noise_test_suites.h"
+
 typedef struct {
     duct_noise_transport_t *cli,
                            *srv;
@@ -38,9 +40,9 @@ static bool pair_open(pair_t *p, bool compact)
     uint8_t kc_priv[duct_noise_key_size], kc_pub[duct_noise_key_size];
     uint8_t ks_priv[duct_noise_key_size], ks_pub[duct_noise_key_size];
     uint8_t psk[duct_noise_key_size] = { 7u };
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ kc_priv, sizeof kc_priv }, (duct_view_u8){ kc_pub, sizeof kc_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ ks_priv, sizeof ks_priv }, (duct_view_u8){ ks_pub, sizeof ks_pub }, (duct_view_u8){}))
         return false;
     const duct_noise_static_slot_t sc = {
@@ -51,9 +53,9 @@ static bool pair_open(pair_t *p, bool compact)
         .priv = { ks_priv, sizeof ks_priv }, .pub = { ks_pub, sizeof ks_pub },
     };
     const duct_view_cu8 psk_v = { psk, sizeof psk };
-    auto hi = duct_noise_hs_create(nullptr, seal_framing_stream, 1u, &sc, 1u, &psk_v,
+    auto hi = duct_noise_hs_create(t_noise_ptr(t_noise_ikpsk2, false), seal_framing_stream, 1u, &sc, 1u, &psk_v,
                                    (duct_view_cu8){}, true, (duct_view_cu8){});
-    auto hr = duct_noise_hs_create(nullptr, seal_framing_stream, 1u, &ss, 1u, &psk_v,
+    auto hr = duct_noise_hs_create(t_noise_ptr(t_noise_ikpsk2, false), seal_framing_stream, 1u, &ss, 1u, &psk_v,
                                    (duct_view_cu8){}, false, (duct_view_cu8){});
     uint8_t m1[256], m2[256], learned[duct_noise_key_size], pay[64];
     size_t n1 = 0u, n2 = 0u, pn = 0u;
@@ -328,6 +330,7 @@ static const char *sc_mixed(void)
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
     static const struct { const char *name; const char *(*fn)(void); } cases[] = {
         { "size",   sc_size },
         { "order",  sc_order },

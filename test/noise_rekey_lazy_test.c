@@ -24,6 +24,7 @@
 #include <pthread.h>
 
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 static constexpr uint64_t s_lifetime_ms = 200u;
 static constexpr uint64_t s_idle_ms     = 700u;
@@ -137,15 +138,16 @@ static duct_proto_t *s_proto_make(const char *name, duct_seal_role_t role, duct_
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    duct_noise_pattern_t pattern = argc > 1 && strcmp(argv[1], "xk") == 0 ? noise_pattern_xkpsk3
-                                                                          : noise_pattern_ikpsk2;
+    t_noise_suites_init();
+    t_noise_handshake_t pattern = argc > 1 && strcmp(argv[1], "xk") == 0 ? t_noise_xkpsk3
+                                                                          : t_noise_ikpsk2;
 
     uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
             cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ srv_priv, sizeof srv_priv },
             (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ cli_priv, sizeof cli_priv },
             (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "noise_rekey_lazy: keypair generation failed\n");
@@ -160,8 +162,10 @@ int main(int argc, char **argv)
         .pub        = { cli_pub, sizeof cli_pub },
         .remote_pub = { srv_pub, sizeof srv_pub },
     };
-    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = &srv_slot, .suite.pattern = pattern },
-                     cli_cfg = { .n_static_slots = 1u, .static_slots = &cli_slot, .suite.pattern = pattern };
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = &srv_slot,
+                                 .suite = t_noise_suite(pattern, false), .psk = t_noise_psk() },
+                     cli_cfg = { .n_static_slots = 1u, .static_slots = &cli_slot,
+                                 .suite = t_noise_suite(pattern, false), .psk = t_noise_psk() };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){
         .io_threads = 1, .workers = 1, .seal_key_lifetime_ms = s_lifetime_ms });
@@ -207,7 +211,7 @@ done:
     }
     printf("noise_rekey_lazy: OK (%s, idle %llu ms past a %llu ms key sent nothing, "
            "the next send carried the offer, the server took it)\n",
-           pattern == noise_pattern_xkpsk3 ? "XKpsk3" : "IKpsk2",
+           pattern == t_noise_xkpsk3 ? "XKpsk3" : "IKpsk2",
            (unsigned long long)s_idle_ms, (unsigned long long)s_lifetime_ms);
     return 0;
 }

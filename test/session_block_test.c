@@ -17,7 +17,7 @@
 #include "duct_session.h"
 #include "duct_session_block.h"
 #include "duct_proto.h"
-#include "../src/pool/duct_block_pool.h"
+#include "duct_block_pool.h"
 
 #include <stdio.h>
 #include <stdlib.h>

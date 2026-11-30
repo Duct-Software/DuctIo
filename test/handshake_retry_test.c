@@ -23,6 +23,7 @@
 #include "duct_noise.h"
 #include "test_helpers.h"
 #include "dgram_test_helpers.h"
+#include "noise_test_suites.h"
 
 #include <stdatomic.h>
 
@@ -202,9 +203,9 @@ static const char *run_case(const case_t *c,
     atomic_store_explicit(&g_greeted, 0, memory_order_release);
     atomic_store_explicit(&g_closed, 0, memory_order_release);
     duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot,
-                                 .suite.pattern = noise_pattern_xkpsk3 },
+                                 .suite = t_noise_suite(t_noise_xkpsk3, true), .psk = t_noise_psk() },
                      cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot,
-                                 .suite.pattern = noise_pattern_xkpsk3,
+                                 .suite = t_noise_suite(t_noise_xkpsk3, true), .psk = t_noise_psk(),
                                  .hs_rto_ms = c->rto };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
@@ -267,12 +268,13 @@ static const char *run_case(const case_t *c,
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
     uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
             cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ srv_priv, sizeof srv_priv },
             (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ cli_priv, sizeof cli_priv },
             (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "handshake_retry: keypair generation failed\n");

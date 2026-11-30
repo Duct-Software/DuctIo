@@ -17,7 +17,7 @@
 
 #include "duct_conn_block.h"
 #include "duct_vmq.h"
-#include "../src/pool/duct_block_pool.h"
+#include "duct_block_pool.h"
 
 #include "duct_core.h"
 

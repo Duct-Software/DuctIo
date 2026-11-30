@@ -2,10 +2,10 @@
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
 /** @file duct_events.c
- *  @brief Portable @c poll() / @c WSAPoll() reactor — universal @c
- *  DUCT_EVENTS_MODEL fallback.
- *  @ref duct_events_env_t keeps a poll-set array, allocated per I/O
- *  thread by @ref duct_events_init.
+ *  @brief @c poll and @c WSAPoll readiness reactor.
+ *
+ *  Fallback event model. Each I/O thread keeps its own poll set. Slot 0 is
+ *  the waker, a self-connected loopback UDP socket.
  */
 
 #include "duct_events.h"
@@ -31,7 +31,9 @@
     typedef socklen_t       duct_socklen_t;
 #endif
 
-/** Wait set capacity. */
+/** @brief Capacity of one thread's poll set.
+ *  One slot per connection, one per listener, and one for the waker.
+ */
 static constexpr unsigned events_max_handles
     = duct_runtime_max_conns + duct_runtime_max_listeners + 1u;
 
@@ -40,12 +42,10 @@ typedef struct duct_events_slot {
     void         *tag;
 } duct_events_slot_t;
 
-/** @brief Dense @c fds[0..n_entries) with a parallel @c slots tag array;
- *  slot 0 is always the waker's read side. @c fds stays its own bare,
- *  contiguous array — poll()/WSAPoll()'s own argument shape — and every
- *  io_priv cache points into it: interest lives in @c .events, which
- *  rx_stall, drive_rx and drive_tx write there directly. Every move swaps both
- *  arrays in lockstep and relocates what it moved, so each part stays dense.
+/** @brief Poll set, cancel hook and parallel tag array of one I/O thread.
+ *  @c fds stays a contiguous array, the argument shape of @c poll and @c WSAPoll.
+ *  Interest lives in @c events. A move swaps @c fds and @c slots together and
+ *  tells each owner its new address.
  */
 typedef struct duct_events_env {
     void (*cancel_io)(duct_sock_t fd);
@@ -63,11 +63,11 @@ typedef struct duct_events_env {
                              * waking the poll. */
 } duct_events_env_t;
 
-/** @brief Build a self-connected loopback UDP socket for cross-thread
- *  waking.
- *  One fd doubles as both the pollable read side and the kick target;
- *  connecting it to itself allows @ref duct_events_kick to use plain
- *  send()/recv().
+/** @brief Self-connected loopback UDP socket used to wake the poll.
+ *  One descriptor is both the polled read side and the kick target.
+ *  @c connect to its own bound address lets @c duct_events_kick use @c send
+ *  and the drain use @c recv.
+ *  @return The socket. @c duct_sock_bad when @c socket, @c bind or @c connect fails.
  */
 static duct_sock_t s_make_wake_sock(void)
 {
@@ -173,8 +173,8 @@ void duct_events_drive_tx(void *tag)
     duct_io_tx_done(tag, rc); /* reports a refused frame once; closes on rc_fatal */
 }
 
-/** @brief Find @p fd's live slot in @p env.
- *  @return @c UINT_MAX if not registered.
+/** @brief Index of @p fd in @p env.
+ *  @return The slot index. @c UINT_MAX when @p fd is absent.
  */
 static inline unsigned s_find_slot(duct_events_env_t *env, duct_sock_t fd)
 {
@@ -184,11 +184,10 @@ static inline unsigned s_find_slot(duct_events_env_t *env, duct_sock_t fd)
     return UINT_MAX;
 }
 
-/** @brief Resolve @p fd's slot in @p env.
- *  Prefers the direct pointer cached in @p io_priv by @ref
- *  duct_io_on_relocate, falls back to @ref s_find_slot.
- *  @note @c UINT_MAX is a legitimate return value, @b not enforced:
- *  @ref duct_events_unwatch tolerates @p fd it never registered.
+/** @brief Slot of @p fd, from @p io_priv when it still names @p fd.
+ *  Otherwise the slot is found by scanning @c fds.
+ *  @return The slot index. @c UINT_MAX when @p fd was never registered.
+ *  @note @c duct_events_unwatch accepts an unregistered @p fd.
  */
 static inline unsigned s_slot_lookup(duct_events_env_t *env,
                                      duct_sock_t fd, void *io_priv)
@@ -197,7 +196,7 @@ static inline unsigned s_slot_lookup(duct_events_env_t *env,
     return p && p->fd == fd ? (unsigned)(p - env->fds) : s_find_slot(env, fd);
 }
 
-/** @brief Swap entries @p a and @p b and tell each owner its new slot. */
+/** @brief Exchange slots @p a and @p b and report each owner's new address. */
 static void s_swap(duct_events_env_t *env, unsigned a, unsigned b)
 {
     if (a == b)
@@ -282,7 +281,9 @@ void duct_events_unwatch_device([[maybe_unused]] duct_events_env_t *env,
 #endif
 }
 
-/** @brief Set or clear POLLIN on @p fd's slot; an unwatched @p fd is left alone. */
+/** @brief Set or clear @c POLLIN on the slot of @p fd.
+ *  An unregistered @p fd is left unchanged.
+ */
 static void s_read_interest(duct_events_env_t *env, duct_sock_t fd, bool want)
 {
     unsigned i = s_find_slot(env, fd);
@@ -410,9 +411,8 @@ bool duct_events_dgram_shared_rio_capable(void)
 }
 #endif
 
-/** @brief Accept from @p listener until its queue is empty, an accept fails, a pace holds it or a want of descriptors parks it.
- *  Dispatches each through @ref duct_io_on_accept, which starts that pace;
- *  @ref duct_io_accept parks the listener.
+/** @brief Accept from @p listener while it is not held and @c duct_io_accept returns @c rc_ok.
+ *  Each accepted descriptor is passed to @c duct_io_on_accept.
  */
 static inline void s_handle_accept(duct_listener_t *listener)
 {
@@ -424,13 +424,13 @@ static inline void s_handle_accept(duct_listener_t *listener)
     }
 }
 
-/** @brief Decode @c poll() / @c WSAPoll()'s @c revents.
- *
- *  @c POLLHUP means what the platform's @c duct_x_poll_hup says. A peer's FIN
- *  reads as readability, @c POLLIN or a @c POLLHUP that maps to a read: the
- *  bytes ahead of it read before @c recv's 0-byte end ends the conn's input.
- *  @c POLLNVAL counts as @c POLLERR: @c poll() answers it for a descriptor
- *  closed under the watch, and Darwin's for one its kqueue cannot watch.
+/** @brief Readiness flags of a @c poll or @c WSAPoll @c revents word.
+ *  @c POLLHUP is mapped by @c duct_x_poll_hup. A peer FIN is readability:
+ *  @c POLLIN, or a @c POLLHUP that @c duct_x_poll_hup reports as a read.
+ *  @c POLLNVAL is reported as @c io_ev_error. @c poll returns it for a
+ *  descriptor closed under the watch. Darwin returns it for a descriptor
+ *  its kqueue cannot watch.
+ *  @return @c io_ev_read, @c io_ev_write, @c io_ev_error and @c io_ev_hup.
  */
 static inline duct_io_ev_flags_t s_events_flags(short revents)
 {
@@ -446,11 +446,13 @@ static inline duct_io_ev_flags_t s_events_flags(short revents)
     return flags;
 }
 
-/** @brief Map dial event @p revents on @p fd to the connect's outcome.
- *  No platform reports a failed connect without POLLERR or POLLHUP, so an event free
- *  of them is a connection made. Otherwise SO_ERROR decides, and a clean one fails the
- *  dial where the event decodes to an error or a hang-up: a WSAPoll POLLHUP, the FIN
- *  of a peer that accepted, decodes to neither. */
+/** @brief Connect result for dial events @p revents on @p fd.
+ *  An event without @c POLLERR, @c POLLHUP and @c POLLNVAL is a completed connect.
+ *  Any other event reads @c SO_ERROR.
+ *  @return @c rc_ok for a completed connect. The @c SO_ERROR code otherwise.
+ *          @c rc_fatal when @c SO_ERROR is success and the event still decodes
+ *          as @c io_ev_error or @c io_ev_hup.
+ */
 static duct_result_t s_dial_outcome(duct_sock_t fd, short revents)
 {
     if (!(revents & (POLLERR | POLLHUP | POLLNVAL)))

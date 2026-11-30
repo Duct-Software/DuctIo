@@ -44,8 +44,12 @@ int main(void)
 
     if (duct_wire_create_length_prefix(ceiling + 1u))
         err = "length-prefix accepted a frame above the ceiling";
-    if (!err && !duct_wire_create_length_prefix(ceiling))
-        err = "length-prefix refused the ceiling itself";
+    if (!err) {
+        auto w = duct_wire_create_length_prefix(ceiling);
+        if (!w)
+            err = "length-prefix refused the ceiling itself";
+        s_destroy_quietly(w);
+    }
     if (!err) {
         auto w = duct_wire_create_length_prefix(0u);
         if (!w || w->max_frame != ceiling)
@@ -64,13 +68,21 @@ int main(void)
 
     if (!err && duct_wire_create_mux(ceiling + 1u))
         err = "mux accepted a frame above the ceiling";
-    if (!err && !duct_wire_create_mux(ceiling))
-        err = "mux refused the ceiling itself";
+    if (!err) {
+        auto w = duct_wire_create_mux(ceiling);
+        if (!w)
+            err = "mux refused the ceiling itself";
+        s_destroy_quietly(w);
+    }
 
     if (!err && duct_wire_create_mux_dgram(ceiling + 1u))
         err = "mux-dgram accepted a datagram above the ceiling";
-    if (!err && !duct_wire_create_mux_dgram(0u))
-        err = "mux-dgram refused its default datagram bound";
+    if (!err) {
+        auto w = duct_wire_create_mux_dgram(0u);
+        if (!w)
+            err = "mux-dgram refused its default datagram bound";
+        s_destroy_quietly(w);
+    }
 
     if (!err) {
         auto w = duct_wire_packet();

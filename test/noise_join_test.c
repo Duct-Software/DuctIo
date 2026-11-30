@@ -22,6 +22,7 @@
 #include "duct.h"
 #include "duct_noise.h"
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 #include <stdatomic.h>
 
@@ -284,9 +285,12 @@ static const char *sc_join(bool any_peer,
                            const duct_noise_static_slot_t *slot_b)
 {
     s_reset();
-    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot },
-                     cfg_a   = { .n_static_slots = 1u, .static_slots = slot_a },
-                     cfg_b   = { .n_static_slots = 1u, .static_slots = slot_b };
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot,
+                                 .suite = t_noise_suite(t_noise_ikpsk2, false), .psk = t_noise_psk() },
+                     cfg_a   = { .n_static_slots = 1u, .static_slots = slot_a,
+                                 .suite = t_noise_suite(t_noise_ikpsk2, false), .psk = t_noise_psk() },
+                     cfg_b   = { .n_static_slots = 1u, .static_slots = slot_b,
+                                 .suite = t_noise_suite(t_noise_ikpsk2, false), .psk = t_noise_psk() };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io)
@@ -343,17 +347,18 @@ static const char *sc_join(bool any_peer,
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
 
     uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
             priv_a[duct_noise_key_size], pub_a[duct_noise_key_size],
             priv_b[duct_noise_key_size], pub_b[duct_noise_key_size];
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ srv_priv, sizeof srv_priv },
             (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ priv_a, sizeof priv_a },
             (duct_view_u8){ pub_a, sizeof pub_a }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ priv_b, sizeof priv_b },
             (duct_view_u8){ pub_b, sizeof pub_b }, (duct_view_u8){})) {
         fprintf(stderr, "noise_join: keypair generation failed\n");

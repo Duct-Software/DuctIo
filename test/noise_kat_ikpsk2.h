@@ -14,8 +14,8 @@ typedef struct {
                    ct_len;
 } vector_msg_t;
 typedef struct {
-    const char           *name;
-    duct_noise_pattern_t  pattern;
+    const char           *name,
+                         *prog_name;
     unsigned              handshake_messages,
                           messages;
     const uint8_t        *prologue;
@@ -178,7 +178,7 @@ static const vector_msg_t v_ik_message[v_ik_messages] = {
 
 static const vector_t v_ik = {
     .name = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s",
-    .pattern = noise_pattern_ikpsk2,
+    .prog_name = "IKpsk2",
     .handshake_messages = 2,
     .messages = v_ik_messages,
     .prologue = v_ik_prologue,

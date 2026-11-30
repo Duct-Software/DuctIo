@@ -195,7 +195,7 @@ static duct_result_t s_tp_enc_len2_unseal([[maybe_unused]] const duct_noise_tp_c
     }
 }
 
-static const duct_noise_tp_codec_t s_tp_len2_be_ctr8 = {
+const duct_noise_tp_codec_t duct_noise_tp_codec_len2_be_ctr8 = {
     .name         = "len2_be_ctr8",
     .flags        = fl_tp_codec_none,
     .hdr_size     = (uint8_t)s_len_prefix,
@@ -206,7 +206,7 @@ static const duct_noise_tp_codec_t s_tp_len2_be_ctr8 = {
     .unseal_step  = s_tp_len2_be_ctr8_unseal,
 };
 
-static const duct_noise_tp_codec_t s_tp_dgram_ctr4 = {
+const duct_noise_tp_codec_t duct_noise_tp_codec_dgram_ctr4 = {
     .name         = "dgram_ctr4",
     .flags        = fl_tp_codec_dgram_ok,
     .hdr_size     = 0u,
@@ -216,7 +216,7 @@ static const duct_noise_tp_codec_t s_tp_dgram_ctr4 = {
     .unseal_step  = s_tp_dgram_ctr4_unseal,
 };
 
-static const duct_noise_tp_codec_t s_tp_enc_len2_le = {
+const duct_noise_tp_codec_t duct_noise_tp_codec_enc_len2_le = {
     .name           = "enc_len2_le",
     .rx_state_bytes = (uint32_t)sizeof(s_sf_rx_st_t),
     .flags          = fl_tp_codec_self_frame,
@@ -232,7 +232,7 @@ static const duct_noise_tp_codec_t s_tp_enc_len2_le = {
     X(len2_be_ctr8) X(dgram_ctr4) X(enc_len2_le)
 
 #define s_tp_codec_getter(id_) \
-    const duct_noise_tp_codec_t *duct_noise_tp_##id_(void) { return &s_tp_##id_; }
+    const duct_noise_tp_codec_t *duct_noise_tp_##id_(void) { return &duct_noise_tp_codec_##id_; }
 DUCT_NOISE_TP_CODECS_X(s_tp_codec_getter)
 #undef s_tp_codec_getter
 
@@ -580,7 +580,7 @@ static duct_result_t s_hs_dgram_rx(void *v, duct_view_u8 pdu, size_t exact_or_ca
     duct_unreachable();
 }
 
-static const duct_noise_hs_codec_t s_hs_len2_be = {
+const duct_noise_hs_codec_t duct_noise_hs_codec_len2_be = {
     .name        = "hs_len2_be",
     .state_bytes = (uint32_t)sizeof(s_sf_rx_st_t),
     .flags       = fl_hs_codec_none,
@@ -593,7 +593,7 @@ static const duct_noise_hs_codec_t s_hs_len2_be = {
     .reset       = s_sf_rx_reset,
 };
 
-static const duct_noise_hs_codec_t s_hs_raw = {
+const duct_noise_hs_codec_t duct_noise_hs_codec_raw = {
     .name        = "hs_raw",
     .state_bytes = (uint32_t)sizeof(s_sf_rx_st_t),
     .flags       = fl_hs_codec_fixed_rx_len,
@@ -605,7 +605,7 @@ static const duct_noise_hs_codec_t s_hs_raw = {
     .reset       = s_sf_rx_reset,
 };
 
-static const duct_noise_hs_codec_t s_hs_dgram_frag = {
+const duct_noise_hs_codec_t duct_noise_hs_codec_dgram_frag = {
     .name        = "hs_dgram_frag",
     .state_bytes = (uint32_t)sizeof(s_hs_dgram_st_t),
     .flags       = fl_hs_codec_dgram_ok | fl_hs_codec_needs_flush,
@@ -616,7 +616,7 @@ static const duct_noise_hs_codec_t s_hs_dgram_frag = {
     .reset       = s_hs_dgram_reset,
 };
 
-static const duct_noise_hs_codec_t s_hs_stream_chunk = {
+const duct_noise_hs_codec_t duct_noise_hs_codec_stream_chunk = {
     .name        = "hs_stream_chunk",
     .state_bytes = (uint32_t)sizeof(s_hs_chunk_st_t),
     .flags       = fl_hs_codec_needs_flush,
@@ -633,6 +633,6 @@ static const duct_noise_hs_codec_t s_hs_stream_chunk = {
     X(len2_be) X(raw) X(dgram_frag) X(stream_chunk)
 
 #define s_hs_codec_getter(id_) \
-    const duct_noise_hs_codec_t *duct_noise_hs_##id_(void) { return &s_hs_##id_; }
+    const duct_noise_hs_codec_t *duct_noise_hs_##id_(void) { return &duct_noise_hs_codec_##id_; }
 DUCT_NOISE_HS_CODECS_X(s_hs_codec_getter)
 #undef s_hs_codec_getter

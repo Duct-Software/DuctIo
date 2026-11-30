@@ -19,7 +19,7 @@
  *  answers its byte length behind the header.
  */
 
-#include "../src/pool/duct_block_pool.h"
+#include "duct_block_pool.h"
 #include "duct_x_slot.h"
 
 #include <stdio.h>

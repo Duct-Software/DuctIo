@@ -44,6 +44,9 @@
 #include <pthread.h>
 
 #include "test_helpers.h"
+#ifdef TCP_CYCLE_NOISE
+#include "noise_test_suites.h"
+#endif
 
 static constexpr uint32_t frame_count = 4096u;
 static constexpr size_t   frame_size  = 16384u;
@@ -327,11 +330,12 @@ int main(void)
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
 #ifdef TCP_CYCLE_NOISE
+    t_noise_suites_init();
     static uint8_t accept_priv[duct_noise_key_size], accept_pub[duct_noise_key_size];
     static uint8_t dial_priv[duct_noise_key_size], dial_pub[duct_noise_key_size];
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ accept_priv, sizeof accept_priv }, (duct_view_u8){ accept_pub, sizeof accept_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ dial_priv, sizeof dial_priv }, (duct_view_u8){ dial_pub, sizeof dial_pub }, (duct_view_u8){})) {
         fprintf(stderr, "tcp_cycle: keypair generation failed\n");
         return 1;
@@ -345,8 +349,12 @@ int main(void)
     };
     g_accept_cfg.n_static_slots = 1u;
     g_accept_cfg.static_slots   = &accept_slot;
+    g_accept_cfg.suite          = t_noise_suite(t_noise_ikpsk2, false);
+    g_accept_cfg.psk            = t_noise_psk();
     g_dial_cfg.n_static_slots   = 1u;
     g_dial_cfg.static_slots     = &dial_slot;
+    g_dial_cfg.suite            = t_noise_suite(t_noise_ikpsk2, false);
+    g_dial_cfg.psk              = t_noise_psk();
 #endif
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });

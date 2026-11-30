@@ -132,15 +132,10 @@ duct_nonnull(1) const duct_noise_suite_res_t *duct_noise_hs_suite(const duct_noi
 static constexpr uint8_t duct_noise_mask_msg1 = 1u;
 static constexpr uint8_t duct_noise_mask_msg2 = 2u;
 
-duct_nonnull(1, 6) bool
-duct_noise_ephemeral_mask_with(const duct_crypto_hash_t *hash, duct_view_cu8 mask_key,
-                               uint8_t msg, duct_view_cu8 tag,
-                               size_t mask_len, uint8_t out[static mask_len]);
-
-duct_nonnull(1, 3, 4) bool
-duct_noise_ephemeral_mask(const uint8_t psk[static duct_noise_key_size], uint8_t msg,
-                          const uint8_t tag[static duct_noise_tag_size],
-                          uint8_t out[static duct_noise_key_size]);
+duct_nonnull(1) bool
+duct_noise_ephemeral_mask(const duct_crypto_hash_t *hash, duct_view_cu8 mask_key,
+                          uint8_t msg, duct_view_cu8 tag,
+                          size_t mask_len, uint8_t out[static mask_len]);
 
 static constexpr unsigned duct_noise_replay_window_bits = 2048u;
 static constexpr unsigned duct_noise_replay_window_words =

@@ -29,7 +29,7 @@ pub use duct_handler::{
     DuctConnCounters, DuctDialId, DuctFrameAction, DuctFrameCtx, DuctHandler, DuctProtoId,
 };
 pub use duct_inter::{DuctInterHost, DuctInterIngress, DuctSession};
-pub use duct_noise::{DuctNoiseKeypair, DuctNoiseWire};
+pub use duct_noise::{DuctNoiseHandshake, DuctNoiseKeypair, DuctNoiseWire};
 pub use duct_proto::DuctProto;
 pub use duct_socket::DuctOwnedSocket;
 #[cfg(feature = "tls-openssl")]

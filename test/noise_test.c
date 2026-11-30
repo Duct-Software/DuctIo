@@ -25,6 +25,7 @@
 #include <openssl/rand.h>
 
 #include "test_helpers.h" /* must follow duct.h — see its own file doc */
+#include "noise_test_suites.h"
 
 /** @brief Bind a UDP socket on loopback, ephemeral port; @p out_port filled
  *  with the OS-assigned port. */
@@ -185,6 +186,7 @@ static const char *s_secret_ctx(const void *ctx)
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
 
     duct_sock_t sock_i = duct_sock_bad,
                 sock_r = duct_sock_bad;
@@ -198,9 +200,9 @@ int main(void)
     duct_noise_transport_t *t_i = nullptr, *t_r = nullptr;
     static const char hello[] = "hello-noise";
 
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ priv_i, sizeof priv_i }, (duct_view_u8){ pub_i, sizeof pub_i }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ priv_r, sizeof priv_r }, (duct_view_u8){ pub_r, sizeof pub_r }, (duct_view_u8){})) {
         err = "keypair generation failed";
         goto cleanup;
@@ -223,9 +225,9 @@ int main(void)
         .priv = { priv_r, sizeof priv_r }, .pub = { pub_r, sizeof pub_r },
     };
     const duct_view_cu8 psk_v = { psk, sizeof psk };
-    hs_i = duct_noise_hs_create(nullptr, seal_framing_stream, 1u, &si, 1u, &psk_v,
+    hs_i = duct_noise_hs_create(t_noise_ptr(t_noise_ikpsk2, false), seal_framing_stream, 1u, &si, 1u, &psk_v,
                                 (duct_view_cu8){}, true, (duct_view_cu8){});
-    hs_r = duct_noise_hs_create(nullptr, seal_framing_stream, 1u, &sr, 1u, &psk_v,
+    hs_r = duct_noise_hs_create(t_noise_ptr(t_noise_ikpsk2, false), seal_framing_stream, 1u, &sr, 1u, &psk_v,
                                 (duct_view_cu8){}, false, (duct_view_cu8){});
     if (!hs_i || !hs_r) { err = "handshake state create failed"; goto cleanup; }
 

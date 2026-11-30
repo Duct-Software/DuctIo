@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "noise_test_suites.h"
+
 /* Deterministic toy primitives so all slot mechanics run with and without OpenSSL. */
 static void s_mix64(uint64_t *st, const uint8_t *in, size_t n)
 {
@@ -351,14 +353,15 @@ static int s_test_ikhfspsk2_masks_e_and_e1(const duct_crypto_hash_t *h,
     memset(wkey, 0x77, sizeof wkey);
 
     const duct_noise_slot_spec_t slots[3] = {
-        duct_noise_slot(dh, fl_nslot_none),
-        duct_noise_slot(dh, fl_nslot_static | fl_nslot_pre_resp),
-        duct_noise_slot(&s_toy_kem, fl_nslot_none),
+        duct_noise_slot_kex(dh, fl_nslot_none),
+        duct_noise_slot_kex(dh, fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&s_toy_kem, fl_nslot_none),
     };
     duct_noise_suite_t su_masked = {
-        .prog = duct_noise_prog_ikhfspsk2(),
-        .hash = h, .aead = aead, .n_slots = 3u, .slots = slots,
-        .fmt = { .mask_mode = noise_mask_ephemeral },
+        .prog = t_prog_hybrid(),
+        .hash = h, .aead = aead, .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
+        .n_slots = 3u, .slots = slots, .rekey_prog = t_prog_hybrid(),
+        .fmt = t_wire_fmt(false, noise_mask_ephemeral),
     };
     duct_noise_suite_t su_clear = su_masked;
     su_clear.fmt.mask_mode = noise_mask_none;
@@ -403,7 +406,7 @@ static int s_test_ikhfspsk2_masks_e_and_e1(const duct_crypto_hash_t *h,
     size_t lead_ephem = dh->wire_pub_len + s_toy_kem.wire_pub_len;
     size_t tlen = aead->tag_len;
     uint8_t mask[256];
-    if (!duct_noise_ephemeral_mask_with(h, (duct_view_cu8){ wkey, 32u }, duct_noise_mask_msg1,
+    if (!duct_noise_ephemeral_mask(h, (duct_view_cu8){ wkey, 32u }, duct_noise_mask_msg1,
                                         (duct_view_cu8){ msg1 + m1_len - tlen, tlen },
                                         lead_ephem, mask))
         return 1;
@@ -639,12 +642,13 @@ static int s_test_multi_slot_hybrid(const duct_crypto_hash_t *h,
             .fmt = { .hs_codec = is_dgram ? duct_noise_hs_dgram_frag() : duct_noise_hs_len2_be(),
                      .tp_codec = is_dgram ? duct_noise_tp_dgram_ctr4() : duct_noise_tp_len2_be_ctr8(),
                      .mask_mode = noise_mask_ephemeral },
+            .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
             .n_slots = 4u, .slots = slots,
             .prog = &s_dual_hyb_prog, .rekey_prog = &s_dual_hyb_prog,
         };
         duct_seal_engine_vtbl_t vt;
         duct_seal_framing_t framing = is_dgram ? seal_framing_datagram : seal_framing_stream;
-        if (!duct_noise_vtbl_for_suite(&vt, &su, framing, 4096u)) {
+        if (!t_vtbl_for_suite(&vt, &su, framing, 4096u)) {
             fprintf(stderr, "noise_slot: vtbl_for_suite failed (dgram=%d)\n", is_dgram);
             return 1;
         }
@@ -740,11 +744,12 @@ static int s_test_extended_psk_and_asym(const duct_crypto_hash_t *h64)
         wkey48[i] = (uint8_t)(0x80u + i);
     }
 
+    static const uint8_t psk48_lens[] = { 48u };
     duct_noise_suite_t su = {
         .hash = h64, .aead = &s_toy_aead,
         .fmt = { .hs_codec = duct_noise_hs_len2_be(), .tp_codec = duct_noise_tp_len2_be_ctr8(),
                  .mask_mode = noise_mask_ephemeral },
-        .psk_len = 48u, .n_slots = 3u, .slots = slots,
+        .n_psk_slots = 1u, .psk_lens = psk48_lens, .n_slots = 3u, .slots = slots,
         .prog = &asym_prog, .rekey_prog = &asym_prog,
     };
 
@@ -798,7 +803,7 @@ static int s_test_extended_psk_and_asym(const duct_crypto_hash_t *h64)
 
     /* Also run dynamic peer_psk through engine API with 48B psk & wire_key. */
     duct_seal_engine_vtbl_t vt;
-    if (!duct_noise_vtbl_for_suite(&vt, &su, seal_framing_stream, 4096u))
+    if (!t_vtbl_for_suite(&vt, &su, seal_framing_stream, 4096u))
         return 1;
     duct_noise_cfg_t icfg = {
         .suite = su, .n_static_slots = 2u, .static_slots = i_statics,
@@ -814,7 +819,7 @@ static int s_test_extended_psk_and_asym(const duct_crypto_hash_t *h64)
         return 1;
     }
 
-    /* NK-5 regression: psk_len == 48 with all-zero wire_key falls back mask to psk[48] while peer_psk overrides handshake PSK. */
+    /* NK-5 regression: psk_lens[0] == 48 with all-zero wire_key falls back mask to psk[48] while peer_psk overrides handshake PSK. */
     static const uint8_t zero48[48] = {};
     uint8_t mask48[48];
     memset(mask48, 0x5Eu, sizeof mask48);
@@ -827,7 +832,82 @@ static int s_test_extended_psk_and_asym(const duct_crypto_hash_t *h64)
         .peer_psk = s_dyn_psk_cb, .verify_ctx = &dctx,
     };
     if (s_drive_engine_pair(&vt, false, 0u, &icfg_m, &rcfg_dyn_fallback, 432u) != 0) {
-        fprintf(stderr, "noise_slot: zero wire_key fallback to psk[48] under psk_len=48 failed\n");
+        fprintf(stderr, "noise_slot: zero wire_key fallback to psk[48] under psk_lens[0]=48 failed\n");
+        return 1;
+    }
+    return 0;
+}
+
+static int s_test_mask_key_follows_psk_slot(void)
+{
+    static const duct_noise_insn_t psk1_insns[] = {
+        duct_noise_op(noise_op_ephem, 0u, fl_op_none), duct_noise_op(noise_op_psk, 1u, fl_op_none),
+        duct_noise_op(noise_op_msg_end, 0u, 0u),
+        duct_noise_op(noise_op_ephem, 0u, fl_op_none), duct_noise_op(noise_op_dh, 0u, 0u),
+        duct_noise_op(noise_op_psk, 1u, fl_op_none),
+        duct_noise_op(noise_op_msg_end, 0u, 0u), duct_noise_op(noise_op_pat_end, 0u, 0u),
+    };
+    static const duct_noise_prog_t psk1_prog = {
+        .name = "PskSlot1", .n_msgs = 2u, .has_psk = true, .insns = psk1_insns,
+    };
+    static const uint8_t lens2[2] = { 32u, 32u };
+    const duct_noise_slot_spec_t one[1] = { duct_noise_slot_kex(&s_toy_dh, fl_nslot_none) };
+    duct_noise_suite_t su = {
+        .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+        .n_psk_slots = 2u, .psk_lens = lens2, .n_slots = 1u, .slots = one,
+        .prog = &psk1_prog, .rekey_prog = &psk1_prog,
+    };
+    duct_noise_suite_t su_clear = su;
+    su_clear.fmt.mask_mode = noise_mask_none;
+
+    uint8_t psk[32];
+    memset(psk, 0x44, sizeof psk);
+    const duct_view_cu8 psks[2] = { {}, { psk, sizeof psk } };
+    auto hi = duct_noise_hs_create(&su, seal_framing_stream, 0u, nullptr, 2u, psks,
+                                   (duct_view_cu8){}, true, (duct_view_cu8){});
+    auto hr_masked = duct_noise_hs_create(&su, seal_framing_stream, 0u, nullptr, 2u, psks,
+                                          (duct_view_cu8){}, false, (duct_view_cu8){});
+    auto hr_clear = duct_noise_hs_create(&su_clear, seal_framing_stream, 0u, nullptr, 2u, psks,
+                                         (duct_view_cu8){}, false, (duct_view_cu8){});
+    if (!hi || !hr_masked || !hr_clear) {
+        duct_noise_hs_destroy(hi);
+        duct_noise_hs_destroy(hr_masked);
+        duct_noise_hs_destroy(hr_clear);
+        return 1;
+    }
+
+    uint8_t msg1[512], unmasked[512], msg2[512], pay[64], mask[32];
+    size_t m1 = 0u, m2 = 0u, got = 0u;
+    bool clear_ok = false, pair_ok = false;
+    if (duct_noise_hs_write_step(hi, (duct_view_cu8){}, (duct_view_u8){ msg1, sizeof msg1 }, &m1)
+        && duct_noise_ephemeral_mask(&s_toy_h32, psks[1], duct_noise_mask_msg1,
+                                     (duct_view_cu8){ msg1 + m1 - s_toy_aead.tag_len, s_toy_aead.tag_len },
+                                     sizeof mask, mask)) {
+        memcpy(unmasked, msg1, m1);
+        for (size_t i = 0u; i < sizeof mask; ++i)
+            unmasked[i] ^= mask[i];
+        clear_ok = duct_noise_hs_read_step(hr_clear, (duct_view_cu8){ unmasked, m1 }, nullptr,
+                                           (duct_view_u8){}, nullptr,
+                                           (duct_view_u8){ pay, sizeof pay }, &got);
+        pair_ok = duct_noise_hs_read_step(hr_masked, (duct_view_cu8){ msg1, m1 }, nullptr,
+                                          (duct_view_u8){}, nullptr,
+                                          (duct_view_u8){ pay, sizeof pay }, &got)
+               && duct_noise_hs_write_step(hr_masked, (duct_view_cu8){},
+                                           (duct_view_u8){ msg2, sizeof msg2 }, &m2)
+               && duct_noise_hs_read_step(hi, (duct_view_cu8){ msg2, m2 }, nullptr,
+                                          (duct_view_u8){}, nullptr,
+                                          (duct_view_u8){ pay, sizeof pay }, &got);
+        uint8_t exp_i[32], exp_r[32];
+        pair_ok = pair_ok && duct_noise_hs_exporter(hi, (duct_view_u8){ exp_i, sizeof exp_i })
+                  && duct_noise_hs_exporter(hr_masked, (duct_view_u8){ exp_r, sizeof exp_r })
+                  && memcmp(exp_i, exp_r, sizeof exp_i) == 0;
+    }
+    duct_noise_hs_destroy(hi);
+    duct_noise_hs_destroy(hr_masked);
+    duct_noise_hs_destroy(hr_clear);
+    if (!clear_ok || !pair_ok) {
+        fprintf(stderr, "noise_slot: the mask key did not follow PSK slot 1 (clear %d, pair %d)\n",
+                clear_ok, pair_ok);
         return 1;
     }
     return 0;
@@ -862,14 +942,28 @@ static int s_test_negative_validation(void)
     const duct_noise_prog_t p_kem = { "BadKEM", 1u, false, bad_kem_insns };
     const duct_noise_prog_t p_ok  = { "Ok",     1u, true,  ok_insns };
 
-    duct_noise_suite_t s0 = { .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 0u, .slots = two, .prog = &p_ok };
-    duct_noise_suite_t s9 = { .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 9u, .slots = two, .prog = &p_ok };
-    duct_noise_suite_t sp = { .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 1u, .slots = bad_pre, .prog = &p_ok };
-    duct_noise_suite_t so = { .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 2u, .slots = two, .prog = &p_oob };
-    duct_noise_suite_t sd = { .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 2u, .slots = two, .prog = &p_dh };
-    duct_noise_suite_t sk = { .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 2u, .slots = two, .prog = &p_kem };
-    duct_noise_suite_t sw = { .hash = &s_toy_h64, .aead = &s_toy_aead, .n_slots = 2u, .slots = two, .prog = &p_ok,
-                              .psk_len = (uint8_t)(duct_noise_max_psk_len + 1u) };
+    static const uint8_t wide_lens[] = { (uint8_t)(duct_noise_max_psk_len + 1u) };
+    duct_noise_suite_t s0 = { .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                              .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
+                              .n_slots = 0u, .slots = two, .prog = &p_ok };
+    duct_noise_suite_t s9 = { .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                              .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
+                              .n_slots = 9u, .slots = two, .prog = &p_ok };
+    duct_noise_suite_t sp = { .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                              .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
+                              .n_slots = 1u, .slots = bad_pre, .prog = &p_ok };
+    duct_noise_suite_t so = { .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                              .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
+                              .n_slots = 2u, .slots = two, .prog = &p_oob };
+    duct_noise_suite_t sd = { .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                              .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
+                              .n_slots = 2u, .slots = two, .prog = &p_dh };
+    duct_noise_suite_t sk = { .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                              .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
+                              .n_slots = 2u, .slots = two, .prog = &p_kem };
+    duct_noise_suite_t sw = { .hash = &s_toy_h64, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                              .n_psk_slots = 1u, .psk_lens = wide_lens, .rekey_prog = t_rekey_psk2(),
+                              .n_slots = 2u, .slots = two, .prog = &p_ok };
 
     if (duct_noise_suite_resolve(&s0, false, &res) || duct_noise_suite_resolve(&s9, false, &res)
         || duct_noise_suite_resolve(&sp, false, &res) || duct_noise_suite_resolve(&so, false, &res)
@@ -898,9 +992,15 @@ static int s_test_negative_validation(void)
     const duct_noise_prog_t p_ekem_early = { "EarlyEKEM", 1u, false, early_ekem };
     const duct_noise_prog_t p_es_early   = { "EarlyES",   1u, false, early_es };
     const duct_noise_prog_t p_no_e       = { "NoE",       1u, false, no_ephem_dh };
-    duct_noise_suite_t se1 = { .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 3u, .slots = defuse_slots, .prog = &p_ekem_early };
-    duct_noise_suite_t se2 = { .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 3u, .slots = defuse_slots, .prog = &p_es_early };
-    duct_noise_suite_t se3 = { .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 3u, .slots = defuse_slots, .prog = &p_no_e };
+    duct_noise_suite_t se1 = { .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                               .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
+                               .n_slots = 3u, .slots = defuse_slots, .prog = &p_ekem_early };
+    duct_noise_suite_t se2 = { .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                               .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
+                               .n_slots = 3u, .slots = defuse_slots, .prog = &p_es_early };
+    duct_noise_suite_t se3 = { .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                               .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
+                               .n_slots = 3u, .slots = defuse_slots, .prog = &p_no_e };
     if (duct_noise_suite_resolve(&se1, false, &res) || duct_noise_suite_resolve(&se2, false, &res)
         || duct_noise_suite_resolve(&se3, false, &res)) {
         fprintf(stderr, "noise_slot: def-use violation passed suite resolve\n");
@@ -918,11 +1018,13 @@ static int s_test_negative_validation(void)
         .name = "BadPatNoPreResp", .n_msgs = 1u, .insns = bad_pat_insns,
     };
     const duct_noise_slot_spec_t bad_slots[2] = {
-        duct_noise_slot(&s_toy_dh, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh, fl_nslot_static),
+        duct_noise_slot_kex(&s_toy_dh, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh, fl_nslot_static),
     };
     duct_noise_suite_t sb_pat = {
         .prog = &bad_pat_prog, .hash = &s_toy_h32, .aead = &s_toy_aead,
+        .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
         .n_slots = 2u, .slots = bad_slots,
     };
     if (duct_noise_suite_resolve(&sb_pat, false, &res)) {
@@ -932,8 +1034,10 @@ static int s_test_negative_validation(void)
 
     uint8_t wrong_psk[16] = {};
     const duct_view_cu8 wrong_psk_v = { wrong_psk, sizeof wrong_psk };
-    duct_noise_suite_t sok = { .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 2u, .slots = two,
-                               .prog = &p_ok, .psk_len = 48u };
+    static const uint8_t psk48_lens[] = { 48u };
+    duct_noise_suite_t sok = { .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+                               .n_psk_slots = 1u, .psk_lens = psk48_lens, .rekey_prog = t_rekey_psk2(),
+                               .n_slots = 2u, .slots = two, .prog = &p_ok };
     if (duct_noise_hs_create(&sok, seal_framing_stream, 0u, nullptr, 1u, &wrong_psk_v,
                              (duct_view_cu8){}, true, (duct_view_cu8){}) != nullptr) {
         fprintf(stderr, "noise_slot: wrong psk_ex size accepted\n");
@@ -977,13 +1081,14 @@ static int s_test_vtbl_overloads(void)
         .hash = &s_toy_h32, .aead = &s_toy_aead,
         .fmt  = { .hs_codec = duct_noise_hs_dgram_frag(), .tp_codec = duct_noise_tp_dgram_ctr4(),
                   .mask_mode = noise_mask_ephemeral },
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 4u, .slots = slots, .prog = &s_dual_hyb_prog, .rekey_prog = &s_dual_hyb_prog,
     };
 
     duct_seal_engine_vtbl_t vt3 = {}, vt4 = {}, vt5 = {};
-    if (!duct_noise_vtbl_for_suite(&vt3, &su, seal_framing_stream)
-        || !duct_noise_vtbl_for_suite(&vt4, &su, seal_framing_stream, 0u)
-        || !duct_noise_vtbl_for_suite(&vt5, &su, seal_framing_stream, 0u, 256u)) {
+    if (!t_vtbl_for_suite(&vt3, &su, seal_framing_stream)
+        || !t_vtbl_for_suite(&vt4, &su, seal_framing_stream, 0u)
+        || !t_vtbl_for_suite(&vt5, &su, seal_framing_stream, 0u, 256u)) {
         fprintf(stderr, "noise_slot: vtbl overload calls failed\n");
         return 1;
     }
@@ -1015,10 +1120,10 @@ static int s_test_vtbl_overloads(void)
             .hello = { .size = sizeof hello },
         };
 
-        /* _Generic dispatch on cfg automatically includes hello_len and dgram frag overhead. */
+        /* The cfg form folds hello_len and dgram frag overhead. */
         duct_seal_engine_vtbl_t vt_cfg = {};
-        if (!duct_noise_vtbl_for_suite(&vt_cfg, &rcfg,
-                is_dgram ? seal_framing_datagram : seal_framing_stream)) {
+        if (!duct_noise_vtbl_for_cfg(&vt_cfg, &rcfg,
+                is_dgram ? seal_framing_datagram : seal_framing_stream, 0u, 0u)) {
             fprintf(stderr, "noise_slot: cfg overload failed (dgram=%d)\n", is_dgram);
             return 1;
         }
@@ -1179,14 +1284,18 @@ static const duct_noise_tp_codec_t s_big_dgram_tp_codec = {
 static int s_test_custom_codecs_and_generic(void)
 {
 #if DUCT_TEST_WITH_OPENSSL
-    const duct_noise_slot_spec_t nn_slot = duct_noise_slot(duct_crypto_kex_ossl_x25519(), fl_nslot_none);
+    const duct_noise_slot_spec_t nn_slot = duct_noise_slot_kex(duct_crypto_kex_ossl_x25519(), fl_nslot_none);
     const duct_noise_suite_t nn_su = {
-        .prog = duct_noise_prog_nn(), .n_slots = 1u, .slots = &nn_slot,
+        .prog = t_prog_nn(), .n_slots = 1u, .slots = &nn_slot,
+        .hash = duct_crypto_hash_ossl_blake2s(), .aead = duct_crypto_aead_ossl_chachapoly(),
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .rekey_prog = t_rekey_psk2(),
+        .fmt = t_wire_fmt(false, noise_mask_ephemeral),
     };
+    const duct_noise_suite_t ik_su = t_noise_suite(t_noise_ikpsk2, false);
     duct_seal_engine_vtbl_t nn_vt = {}, pat_vt = {};
-    if (!duct_noise_vtbl_for_suite(&nn_vt, &nn_su, seal_framing_stream)
-        || !duct_noise_vtbl_for_suite(&pat_vt, noise_pattern_ikpsk2, seal_framing_stream)) {
-        fprintf(stderr, "noise_slot: _Generic nn suite/pattern vtbl failed\n");
+    if (!t_vtbl_for_suite(&nn_vt, &nn_su, seal_framing_stream)
+        || !t_vtbl_for_suite(&pat_vt, &ik_su, seal_framing_stream)) {
+        fprintf(stderr, "noise_slot: nn suite / trusted suite vtbl failed\n");
         return 1;
     }
 #endif
@@ -1200,8 +1309,8 @@ static int s_test_custom_codecs_and_generic(void)
     memset(psk, 0x71, sizeof psk);
 
     const duct_noise_slot_spec_t slots[2] = {
-        duct_noise_slot(&s_toy_dh, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh, fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&s_toy_dh, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh, fl_nslot_static | fl_nslot_pre_resp),
     };
     const duct_noise_static_slot_t islot[1] = {
         { .priv = { ipriv, 32u }, .pub = { ipub, 32u }, .remote_pub = { rpub, 32u } },
@@ -1212,28 +1321,29 @@ static int s_test_custom_codecs_and_generic(void)
     const duct_noise_suite_t su = {
         .hash = &s_toy_h32, .aead = &s_toy_aead,
         .fmt = { .hs_codec = &s_custom_hs_codec, .tp_codec = &s_custom_tp_codec, .mask_mode = noise_mask_none },
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 2u, .slots = slots,
         .prog = duct_noise_prog_ikpsk2(), .rekey_prog = duct_noise_prog_ikpsk2(),
     };
     duct_noise_resolved_t resolved = {};
     duct_seal_engine_vtbl_t pvt = {}, cvt = {};
-    if (!duct_noise_vtbl_for_suite(&pvt, &su, seal_framing_stream, 2048u)
+    if (!t_vtbl_for_suite(&pvt, &su, seal_framing_stream, 2048u)
         || pvt.pdu_hdr_size != 3u || pvt.pdu_overhead != 8u + 16u
-        || !duct_noise_resolve(&resolved, &su, seal_framing_stream)
-        || !duct_noise_vtbl_for_suite(&cvt, &resolved, seal_framing_stream, 2048u)
+        || !duct_noise_resolve_suite(&resolved, &su, seal_framing_stream)
+        || !duct_noise_vtbl_for_resolved(&cvt, &resolved, seal_framing_stream, 2048u, 0u)
         || memcmp(&pvt, &cvt, sizeof pvt) != 0) {
-        fprintf(stderr, "noise_slot: _Generic suite / resolved vtbl failed\n");
+        fprintf(stderr, "noise_slot: suite / resolved vtbl failed\n");
         return 1;
     }
     duct_seal_engine_vtbl_t vt = {};
-    if (!duct_noise_vtbl_for_suite(&vt, &su, seal_framing_stream, 2048u)
+    if (!t_vtbl_for_suite(&vt, &su, seal_framing_stream, 2048u)
         || vt.pdu_hdr_size != 3u || vt.pdu_overhead != 8u + 16u) {
         fprintf(stderr, "noise_slot: custom codec vtbl failed\n");
         return 1;
     }
     const duct_noise_cfg_t icfg = { .resolved = &resolved, .n_static_slots = 1u, .static_slots = islot, .psk = { psk, 32u } };
     const duct_noise_cfg_t rcfg = { .resolved = &resolved, .n_static_slots = 1u, .static_slots = rslot, .psk = { psk, 32u } };
-    if (!duct_noise_vtbl_for_suite(&vt, &icfg, seal_framing_stream, 2048u)
+    if (!duct_noise_vtbl_for_cfg(&vt, &icfg, seal_framing_stream, 2048u, 0u)
         || s_drive_engine_pair(&vt, false, 0u, &icfg, &rcfg, 32u) != 0)
         return 1;
 
@@ -1263,12 +1373,13 @@ static int s_test_custom_codecs_and_generic(void)
     /* P4-5: dgram confirm (s_confirm) under 3-msg XKpsk3 with >128B external tp_codec overhead. */
     const duct_noise_suite_t big_su = {
         .hash = &s_toy_h32, .aead = &s_toy_aead,
-        .fmt = { .tp_codec = &s_big_dgram_tp_codec, .mask_mode = noise_mask_none },
+        .fmt = { .hs_codec = duct_noise_hs_dgram_frag(), .tp_codec = &s_big_dgram_tp_codec, .mask_mode = noise_mask_none },
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 2u, .slots = slots,
         .prog = duct_noise_prog_xkpsk3(), .rekey_prog = duct_noise_prog_ikpsk2(),
     };
     duct_seal_engine_vtbl_t big_vt = {};
-    if (!duct_noise_vtbl_for_suite(&big_vt, &big_su, seal_framing_datagram, 2048u)
+    if (!t_vtbl_for_suite(&big_vt, &big_su, seal_framing_datagram, 2048u)
         || big_vt.pdu_hdr_size != 160u || big_vt.pdu_overhead != 8u + 16u) {
         fprintf(stderr, "noise_slot: big dgram tp_codec vtbl failed\n");
         return 1;
@@ -1353,18 +1464,27 @@ static bool s_multi_psk_cb(void *ctx, uint8_t psk_slot, [[maybe_unused]] duct_vi
     return false;
 }
 
+#define s_tokens_pred(T)                                                                          \
+    T(noise_op_ephem, 0u, fl_op_none)                                                             \
+    T(noise_op_static, 1u, fl_op_none, noise_pred_lack_rem, 1u)                                   \
+    T(noise_op_msg_end, 0u, 0u)                                                                   \
+    T(noise_op_ephem, 0u, fl_op_none) T(noise_op_dh, 0u, 0u) T(noise_op_dh, 0u, 1u)               \
+    T(noise_op_dh, 1u, 1u, noise_pred_have_rem, 1u)                                               \
+    T(noise_op_msg_end, 0u, 0u)
+#define s_tokens_toy_n(T) \
+    T(noise_op_ephem, 0u, fl_op_none) T(noise_op_dh, 0u, 1u) T(noise_op_msg_end, 0u, 0u)
+#define s_tokens_diag_ok(T)                                                                       \
+    T(noise_op_ephem, 0u, fl_op_none) T(noise_op_dh, 0u, 1u) T(noise_op_msg_end, 0u, 0u)          \
+    T(noise_op_ephem, 0u, fl_op_mix_key) T(noise_op_dh, 0u, 0u) T(noise_op_msg_end, 0u, 0u)
+#define s_tokens_bad_flag(T) \
+    T(noise_op_static, 1u, fl_op_none) T(noise_op_msg_end, 0u, 0u)
+#define s_tokens_defuse(T) \
+    T(noise_op_dh, 0u, 1u) T(noise_op_msg_end, 0u, 0u)
+
 static int s_test_predicates_multi_psk_and_rekey(void)
 {
     /* 1. Predicated ISA: lack_rem(1) skips sending s(1) when slot 1 has pre_init. */
-    DUCT_NOISE_DEF_PROG(pred_prog, "PredMode", 2u, false,
-        duct_noise_op(noise_op_ephem, 0u, fl_op_none),
-        duct_noise_op_if(noise_pred_lack_rem, 1u, noise_op_static, 1u, fl_op_none),
-        duct_noise_op(noise_op_msg_end, 0u, 0u),
-        duct_noise_op(noise_op_ephem, 0u, fl_op_none),
-        duct_noise_op(noise_op_dh, 0u, 0u),
-        duct_noise_op(noise_op_dh, 0u, 1u),
-        duct_noise_op_if(noise_pred_have_rem, 1u, noise_op_dh, 1u, 1u),
-        duct_noise_op(noise_op_msg_end, 0u, 0u));
+    DUCT_NOISE_DEFINE_HANDSHAKE(pred_prog, "PredMode", s_tokens_pred);
     uint8_t ipriv[32], ipub[32], rpriv[32], rpub[32];
     if (!s_toy_dh.keygen(s_toy_dh.ctx, (duct_view_u8){ ipriv, sizeof ipriv }, (duct_view_u8){ ipub, sizeof ipub },
                          (duct_view_u8){})
@@ -1382,7 +1502,8 @@ static int s_test_predicates_multi_psk_and_rekey(void)
         { .priv = { rpriv, 32u }, .pub = { rpub, 32u }, .remote_pub = { ipub, 32u } },
     };
     const duct_noise_suite_t su_known = {
-        .hash = &s_toy_h32, .aead = &s_toy_aead, .n_slots = 2u, .slots = slots_known, .prog = &pred_prog,
+        .hash = &s_toy_h32, .aead = &s_toy_aead, .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+        .n_slots = 2u, .slots = slots_known, .prog = &pred_prog, .rekey_prog = &pred_prog,
     };
     auto hi_k = duct_noise_hs_create(&su_known, seal_framing_stream, 1u, st_i, 0u, nullptr,
                                      (duct_view_cu8){}, true, (duct_view_cu8){});
@@ -1461,9 +1582,10 @@ static int s_test_predicates_multi_psk_and_rekey(void)
         .rekey_flags = fl_rekey_responder_ok | fl_rekey_chain_exporter,
         .n_slots = 2u, .slots = mslots,
         .prog = &multi_xx4, .rekey_prog = &chain_rk,
+        .fmt = t_wire_fmt(false, noise_mask_ephemeral),
     };
     duct_seal_engine_vtbl_t vt = {};
-    if (!duct_noise_vtbl_for_suite(&vt, &msu, seal_framing_stream, 2048u)) {
+    if (!t_vtbl_for_suite(&vt, &msu, seal_framing_stream, 2048u)) {
         fprintf(stderr, "noise_slot: multi-PSK vtbl failed\n");
         return 1;
     }
@@ -1580,26 +1702,25 @@ static int s_test_predicates_multi_psk_and_rekey(void)
 
 static int s_test_one_msg_n_engine(void)
 {
-    DUCT_NOISE_DEF_PROG(n_prog, "ToyN", 1u, false,
-        duct_noise_op(noise_op_ephem,   0u, fl_op_none),
-        duct_noise_op(noise_op_dh,      0u, 1u),
-        duct_noise_op(noise_op_msg_end, 0u, 0u));
+    DUCT_NOISE_DEFINE_HANDSHAKE(n_prog, "ToyN", s_tokens_toy_n);
 
     const duct_noise_slot_spec_t slots[2] = {
-        duct_noise_slot(&s_toy_dh, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh, fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&s_toy_dh, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh, fl_nslot_static | fl_nslot_pre_resp),
     };
     const duct_noise_suite_t su = {
         .hash    = &s_toy_h32,
         .aead    = &s_toy_aead,
         .fmt     = { .hs_codec = duct_noise_hs_len2_be(), .tp_codec = duct_noise_tp_len2_be_ctr8() },
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 2u,
         .slots   = slots,
         .prog    = &n_prog,
+        .rekey_prog = t_rekey_psk2(),
     };
 
     duct_seal_engine_vtbl_t vt = {};
-    if (!duct_noise_vtbl_for_suite(&vt, &su, seal_framing_stream, 0u, 0u)) {
+    if (!t_vtbl_for_suite(&vt, &su, seal_framing_stream, 0u, 0u)) {
         fprintf(stderr, "noise_slot: 1-msg vtbl_for_suite failed\n");
         return 1;
     }
@@ -1611,8 +1732,8 @@ static int s_test_one_msg_n_engine(void)
     const duct_noise_static_slot_t islot = { .remote_pub = { rpub, sizeof rpub } };
     const duct_noise_static_slot_t rslot = { .priv = { rpriv, sizeof rpriv }, .pub = { rpub, sizeof rpub } };
 
-    duct_noise_cfg_t icfg = { .suite = su, .n_static_slots = 1u, .static_slots = &islot };
-    duct_noise_cfg_t rcfg = { .suite = su, .n_static_slots = 1u, .static_slots = &rslot };
+    duct_noise_cfg_t icfg = { .suite = su, .n_static_slots = 1u, .static_slots = &islot, .psk = t_noise_psk() };
+    duct_noise_cfg_t rcfg = { .suite = su, .n_static_slots = 1u, .static_slots = &rslot, .psk = t_noise_psk() };
     auto ei = vt.create(&vt, &icfg, seal_role_initiator);
     auto er = vt.create(&vt, &rcfg, seal_role_responder);
     if (!ei || !er) {
@@ -1661,13 +1782,31 @@ static int s_test_one_msg_n_engine(void)
         return 1;
     }
 
+    /* The suite's rekey is its own two-message program, not the one-message
+     * handshake: the initiator opens it, each end answers once, and both carry
+     * under the keys it left. */
     si.n_pkts = 0u;
     sr.n_pkts = 0u;
     duct_result_t rki = vt.rekey(ei, &si.base);
-    duct_result_t rkr = vt.rekey(er, &sr.base);
-    if (rki != rc_ok || rkr != rc_ok || si.n_pkts != 0u || sr.n_pkts != 0u) {
-        fprintf(stderr, "noise_slot: 1-msg rekey should be graceful no-op rki=%d rkr=%d pkts=%u/%u\n",
-                (int)rki, (int)rkr, si.n_pkts, sr.n_pkts);
+    if (rki != rc_ok || si.n_pkts != 1u
+        || vt.unseal(er, (duct_view_u8){ si.pkts[0], si.pkt_len[0] }, &sr.base) != rc_ok
+        || sr.n_pkts != 1u
+        || vt.unseal(ei, (duct_view_u8){ sr.pkts[0], sr.pkt_len[0] }, &si.base) != rc_ok) {
+        fprintf(stderr, "noise_slot: the 1-msg suite's rekey did not complete rki=%d pkts=%u/%u\n",
+                (int)rki, si.n_pkts, sr.n_pkts);
+        vt.destroy(ei);
+        vt.destroy(er);
+        return 1;
+    }
+    sl1 = vt.seal_size(ei, sizeof m_ir);
+    vt.seal(ei, &(duct_view_u8){ m_ir, sizeof m_ir }, 1u, (duct_view_u8){ pdu, sl1 });
+    sl2 = vt.seal_size(er, sizeof m_ri);
+    vt.seal(er, &(duct_view_u8){ m_ri, sizeof m_ri }, 1u, (duct_view_u8){ pdu + sl1, sl2 });
+    if (vt.unseal(er, (duct_view_u8){ pdu, sl1 }, &sr.base) != rc_ok
+        || sr.rx_len != sizeof m_ir || memcmp(sr.rx, m_ir, sizeof m_ir) != 0
+        || vt.unseal(ei, (duct_view_u8){ pdu + sl1, sl2 }, &si.base) != rc_ok
+        || si.rx_len != sizeof m_ri || memcmp(si.rx, m_ri, sizeof m_ri) != 0) {
+        fprintf(stderr, "noise_slot: 1-msg tp after rekey failed\n");
         vt.destroy(ei);
         vt.destroy(er);
         return 1;
@@ -1680,22 +1819,16 @@ static int s_test_one_msg_n_engine(void)
 
 static int s_test_suite_check_diag(void)
 {
-    DUCT_NOISE_DEF_PROG(ok_prog, "DiagOK", 2u, false,
-        duct_noise_op(noise_op_ephem,   0u, fl_op_none),
-        duct_noise_op(noise_op_dh,      0u, 1u),
-        duct_noise_op(noise_op_msg_end, 0u, 0u),
-        duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-        duct_noise_op(noise_op_dh,      0u, 0u),
-        duct_noise_op(noise_op_msg_end, 0u, 0u));
+    DUCT_NOISE_DEFINE_HANDSHAKE(ok_prog, "DiagOK", s_tokens_diag_ok);
 
     const duct_noise_slot_spec_t ok_slots[2] = {
-        duct_noise_slot(&s_toy_dh, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh, fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&s_toy_dh, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh, fl_nslot_static | fl_nslot_pre_resp),
     };
     const duct_noise_suite_t ok_su = {
         .hash = &s_toy_h32, .aead = &s_toy_aead,
         .fmt = { .hs_codec = duct_noise_hs_len2_be(), .tp_codec = duct_noise_tp_len2_be_ctr8() },
-        .n_slots = 2u, .slots = ok_slots, .prog = &ok_prog,
+        .n_slots = 2u, .slots = ok_slots, .prog = &ok_prog, .rekey_prog = &ok_prog,
     };
     duct_noise_diag_t diag = {};
     if (!duct_noise_suite_check(&ok_su, seal_framing_stream, &diag)
@@ -1706,16 +1839,15 @@ static int s_test_suite_check_diag(void)
     }
 
     /* 1. Slot-flag violation: static op on slot 1 without fl_nslot_static. */
-    DUCT_NOISE_DEF_PROG(bad_flag_prog, "BadFlag", 1u, false,
-        duct_noise_op(noise_op_static,  1u, fl_op_none),
-        duct_noise_op(noise_op_msg_end, 0u, 0u));
+    DUCT_NOISE_DEFINE_HANDSHAKE(bad_flag_prog, "BadFlag", s_tokens_bad_flag);
     const duct_noise_slot_spec_t nostat_slots[2] = {
-        duct_noise_slot(&s_toy_dh, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh, fl_nslot_none),
     };
     const duct_noise_suite_t bad_flag_su = {
         .hash = &s_toy_h32, .aead = &s_toy_aead,
-        .n_slots = 2u, .slots = nostat_slots, .prog = &bad_flag_prog,
+        .fmt = { .hs_codec = duct_noise_hs_len2_be(), .tp_codec = duct_noise_tp_len2_be_ctr8() },
+        .n_slots = 2u, .slots = nostat_slots, .prog = &bad_flag_prog, .rekey_prog = &ok_prog,
     };
     if (duct_noise_suite_check(&bad_flag_su, seal_framing_stream, &diag)
         || diag.code != rc_invalid_arg || diag.slot != 1 || diag.step != 0 || diag.insn != 0u
@@ -1726,12 +1858,11 @@ static int s_test_suite_check_diag(void)
     }
 
     /* 2. Def-use violation: dh(0, 1) before ephem(0) initializes slot 0. */
-    DUCT_NOISE_DEF_PROG(defuse_prog, "DefUse", 1u, false,
-        duct_noise_op(noise_op_dh,      0u, 1u),
-        duct_noise_op(noise_op_msg_end, 0u, 0u));
+    DUCT_NOISE_DEFINE_HANDSHAKE(defuse_prog, "DefUse", s_tokens_defuse);
     const duct_noise_suite_t defuse_su = {
         .hash = &s_toy_h32, .aead = &s_toy_aead,
-        .n_slots = 2u, .slots = ok_slots, .prog = &defuse_prog,
+        .fmt = { .hs_codec = duct_noise_hs_len2_be(), .tp_codec = duct_noise_tp_len2_be_ctr8() },
+        .n_slots = 2u, .slots = ok_slots, .prog = &defuse_prog, .rekey_prog = &ok_prog,
     };
     if (duct_noise_suite_check(&defuse_su, seal_framing_stream, &diag)
         || diag.code != rc_invalid_arg || diag.slot != 0 || diag.step != 0 || diag.insn != 0u
@@ -1766,13 +1897,24 @@ static int s_test_suite_check_diag(void)
     return 0;
 }
 
+#undef s_tokens_pred
+#undef s_tokens_toy_n
+#undef s_tokens_diag_ok
+#undef s_tokens_bad_flag
+#undef s_tokens_defuse
+
 int main(void)
 {
+#if DUCT_TEST_WITH_OPENSSL
+    t_noise_suites_init();
+#endif
     if (s_test_ikhfspsk2_masks_e_and_e1(&s_toy_h32, &s_toy_aead, &s_toy_dh) != 0)
         return 1;
     if (s_test_multi_slot_hybrid(&s_toy_h32, &s_toy_aead, &s_toy_dh) != 0)
         return 1;
     if (s_test_extended_psk_and_asym(&s_toy_h64) != 0)
+        return 1;
+    if (s_test_mask_key_follows_psk_slot() != 0)
         return 1;
     if (s_test_negative_validation() != 0)
         return 1;

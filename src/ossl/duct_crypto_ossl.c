@@ -161,22 +161,22 @@ static s_ossl_md_cfg_t s_md_blake2s_cfg = { EVP_blake2s256, "BLAKE2S-256", 32u }
 static s_ossl_md_cfg_t s_md_sha256_cfg  = { EVP_sha256,     "SHA256",      32u };
 static s_ossl_md_cfg_t s_md_sha512_cfg  = { EVP_sha512,     "SHA512",      64u };
 
-static const duct_crypto_hash_t s_hash_blake2s = {
+const duct_crypto_hash_t duct_crypto_ossl_blake2s = {
     .hash = s_md_hash, .hashv = s_md_hashv, .hmac = s_md_hmac, .ctx = &s_md_blake2s_cfg,
     .hash_len = 32u, .block_len = 64u, .warm_up = s_md_warm, .name = "BLAKE2s",
 };
-static const duct_crypto_hash_t s_hash_sha256 = {
+const duct_crypto_hash_t duct_crypto_ossl_sha256 = {
     .hash = s_md_hash, .hashv = s_md_hashv, .hmac = s_md_hmac, .ctx = &s_md_sha256_cfg,
     .hash_len = 32u, .block_len = 64u, .warm_up = s_md_warm, .name = "SHA256",
 };
-static const duct_crypto_hash_t s_hash_sha512 = {
+const duct_crypto_hash_t duct_crypto_ossl_sha512 = {
     .hash = s_md_hash, .hashv = s_md_hashv, .hmac = s_md_hmac, .ctx = &s_md_sha512_cfg,
     .hash_len = 64u, .block_len = 128u, .warm_up = s_md_warm, .name = "SHA512",
 };
 
-const duct_crypto_hash_t *duct_crypto_hash_ossl_blake2s(void) { return &s_hash_blake2s; }
-const duct_crypto_hash_t *duct_crypto_hash_ossl_sha256(void)  { return &s_hash_sha256;  }
-const duct_crypto_hash_t *duct_crypto_hash_ossl_sha512(void)  { return &s_hash_sha512;  }
+const duct_crypto_hash_t *duct_crypto_hash_ossl_blake2s(void) { return &duct_crypto_ossl_blake2s; }
+const duct_crypto_hash_t *duct_crypto_hash_ossl_sha256(void)  { return &duct_crypto_ossl_sha256;  }
+const duct_crypto_hash_t *duct_crypto_hash_ossl_sha512(void)  { return &duct_crypto_ossl_sha512;  }
 
 typedef struct {
     const EVP_CIPHER *(*cipher)(void);
@@ -287,22 +287,22 @@ s_aead_open([[maybe_unused]] void *prov_ctx, void *ctx, duct_view_cu8 nonce,
 static s_ossl_aead_cfg_t s_aead_chacha_cfg = { EVP_chacha20_poly1305, "ChaCha20-Poly1305" };
 static s_ossl_aead_cfg_t s_aead_aesgcm_cfg = { EVP_aes_256_gcm,       "AES-256-GCM"       };
 
-static const duct_crypto_aead_t s_aead_chachapoly = {
+const duct_crypto_aead_t duct_crypto_ossl_chachapoly = {
     .seal = s_aead_seal, .open = s_aead_open, .prov_ctx = &s_aead_chacha_cfg,
     .ctx_size = sizeof(EVP_CIPHER_CTX *), .key_len = 32u, .nonce_len = 12u, .tag_len = s_ossl_aead_tag_len,
     .nonce_fmt = nonce_le64_tail, .warm_up = s_aead_warm, .init = s_aead_init, .fini = s_aead_fini,
     .name = "ChaChaPoly",
 };
 
-static const duct_crypto_aead_t s_aead_aes256gcm = {
+const duct_crypto_aead_t duct_crypto_ossl_aes256gcm = {
     .seal = s_aead_seal, .open = s_aead_open, .prov_ctx = &s_aead_aesgcm_cfg,
     .ctx_size = sizeof(EVP_CIPHER_CTX *), .key_len = 32u, .nonce_len = 12u, .tag_len = s_ossl_aead_tag_len,
     .nonce_fmt = nonce_be64_tail, .warm_up = s_aead_warm, .init = s_aead_init, .fini = s_aead_fini,
     .name = "AESGCM",
 };
 
-const duct_crypto_aead_t *duct_crypto_aead_ossl_chachapoly(void) { return &s_aead_chachapoly; }
-const duct_crypto_aead_t *duct_crypto_aead_ossl_aes256gcm(void)  { return &s_aead_aes256gcm;  }
+const duct_crypto_aead_t *duct_crypto_aead_ossl_chachapoly(void) { return &duct_crypto_ossl_chachapoly; }
+const duct_crypto_aead_t *duct_crypto_aead_ossl_aes256gcm(void)  { return &duct_crypto_ossl_aes256gcm;  }
 
 duct_zero_regs static bool s_is_all_zero_kex(size_t n, const uint8_t p[static n])
 {
@@ -594,22 +594,22 @@ duct_zero_regs static bool s_ossl_pub_from_priv_raw(const char *alg, uint32_t pr
     return ok;
 }
 
-static const duct_crypto_kex_t s_kex_x25519 = {
+const duct_crypto_kex_t duct_crypto_ossl_x25519 = {
     .name = "25519", .kind = kex_dh, .ss_len = 32u,
     .priv_len = 32u, .pub_len = 32u, .wire_pub_len = 32u, .ct_len = 32u,
     .warm_up = s_x25519_warm, .keygen = s_x25519_keygen, .from_priv = s_x25519_from_priv,
     .dh = s_x25519_dh,
 };
 
-static const duct_crypto_kex_t s_kex_secp256k1 = {
+const duct_crypto_kex_t duct_crypto_ossl_secp256k1 = {
     .name = "secp256k1", .kind = kex_dh, .ss_len = 32u,
     .priv_len = 32u, .pub_len = 33u, .wire_pub_len = 33u, .ct_len = 33u,
     .warm_up = s_secp256k1_warm, .keygen = s_secp256k1_keygen, .from_priv = s_secp256k1_from_priv,
     .dh = s_secp256k1_dh,
 };
 
-const duct_crypto_kex_t *duct_crypto_kex_ossl_x25519(void)    { return &s_kex_x25519;    }
-const duct_crypto_kex_t *duct_crypto_kex_ossl_secp256k1(void) { return &s_kex_secp256k1; }
+const duct_crypto_kex_t *duct_crypto_kex_ossl_x25519(void)    { return &duct_crypto_ossl_x25519;    }
+const duct_crypto_kex_t *duct_crypto_kex_ossl_secp256k1(void) { return &duct_crypto_ossl_secp256k1; }
 
 duct_zero_regs static bool s_pkey_digest_sign(EVP_PKEY *pkey, const char *mdname, duct_view_cu8 msg,
                                               duct_view_u8 out_sig, size_t *out_sig_len)
@@ -756,17 +756,17 @@ static bool s_p256_verify([[maybe_unused]] void *ctx, duct_view_cu8 pub, duct_vi
 
 static s_ossl_raw_sig_cfg_t s_ed25519_cfg = { "ED25519",   nullptr, 32u,   32u,   64u   };
 
-static const duct_crypto_sig_t s_sig_ed25519 = {
+const duct_crypto_sig_t duct_crypto_ossl_ed25519 = {
     .name = "Ed25519", .ctx = &s_ed25519_cfg, .priv_len = 32u, .pub_len = 32u, .sig_max = 64u,
     .warm_up = s_raw_sig_warm, .keygen = s_raw_sig_keygen, .from_priv = s_raw_sig_from_priv,
     .sign = s_raw_sig_sign, .verify = s_raw_sig_verify,
 };
 
-static const duct_crypto_sig_t s_sig_ecdsa_p256 = {
+const duct_crypto_sig_t duct_crypto_ossl_ecdsa_p256 = {
     .name = "ECDSA-P256", .priv_len = 32u, .pub_len = 33u, .sig_max = 72u,
     .warm_up = s_p256_warm, .keygen = s_p256_keygen, .from_priv = s_p256_from_priv,
     .sign = s_p256_sign, .verify = s_p256_verify,
 };
 
-const duct_crypto_sig_t *duct_crypto_sig_ossl_ed25519(void)    { return &s_sig_ed25519;    }
-const duct_crypto_sig_t *duct_crypto_sig_ossl_ecdsa_p256(void) { return &s_sig_ecdsa_p256; }
+const duct_crypto_sig_t *duct_crypto_sig_ossl_ed25519(void)    { return &duct_crypto_ossl_ed25519;    }
+const duct_crypto_sig_t *duct_crypto_sig_ossl_ecdsa_p256(void) { return &duct_crypto_ossl_ecdsa_p256; }

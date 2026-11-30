@@ -31,33 +31,35 @@
 /** @brief Completions batch limit per I/O thread. */
 static constexpr unsigned events_max_batch = 64u;
 
-/** @brief NTSTATUS a completed WSARecv on a datagram socket carries when
- *  the message was larger than the posted buffer — Winsock's
- *  WSAEMSGSIZE, in the form GetQueuedCompletionStatusEx's batch entries
- *  report it. Not pulled from a header: MinGW's NTSTATUS headers
- *  conflict with Winsock on this include path; a stable, documented
- *  Windows value used directly instead.
+/** @brief @c STATUS_BUFFER_OVERFLOW, @c 0x80000005.
+ *  @c GetQueuedCompletionStatusEx reports this for a datagram @c WSARecv
+ *  whose message did not fit the posted buffer, Winsock @c WSAEMSGSIZE.
+ *  The literal is local: MinGW's NTSTATUS headers conflict with Winsock
+ *  on this include path.
  */
 static constexpr ULONG_PTR events_status_buffer_overflow = 0x80000005UL;
 
-/** @brief NTSTATUS of an op CancelIoEx aborted, STATUS_CANCELLED. */
+/** @brief @c STATUS_CANCELLED, @c 0xC0000120, an operation @c CancelIoEx aborted. */
 static constexpr ULONG_PTR events_status_cancelled = 0xC0000120UL;
 
-/** @brief NTSTATUS of a ConnectEx the peer refused, STATUS_CONNECTION_REFUSED. */
+/** @brief @c STATUS_CONNECTION_REFUSED, @c 0xC0000236, a @c ConnectEx the peer refused. */
 static constexpr ULONG_PTR events_status_connection_refused = 0xC0000236UL;
 
-/** @brief NTSTATUS of a kernel/Winsock buffer exhaustion, STATUS_INSUFFICIENT_RESOURCES (WSAENOBUFS). */
+/** @brief @c STATUS_INSUFFICIENT_RESOURCES, @c 0xC000009A.
+ *  Winsock @c WSAENOBUFS. The literal is local: MinGW's NTSTATUS headers
+ *  conflict with Winsock on this include path.
+ */
 static constexpr ULONG_PTR events_status_insufficient_resources = 0xC000009AUL;
 
-/** @brief NTSTATUS of a wait completion packet call that succeeded, STATUS_SUCCESS. */
+/** @brief @c STATUS_SUCCESS from a wait-completion-packet call. */
 static constexpr LONG        events_status_success = 0;
 
-/** @brief Access mask a wait completion packet handle is created with: the one specific right its object type defines. */
+/** @brief Access mask for creating a wait completion packet: the object's specific right, @c 0x1. */
 static constexpr ACCESS_MASK events_wait_packet_set_state = 0x1u;
 
 /** @name Wait completion packet calls
- *  The ntdll exports that bind a device's Event to the completion port, resolved
- *  by @ref s_events_ctor. All three are set together, or all stay null where ntdll lacks one.
+ *  ntdll exports associate a device @c Event with the completion port.
+ *  @c s_events_ctor resolves all three, or leaves all three null.
  *  @{
  */
 typedef LONG (NTAPI *nt_wait_packet_create_fn)(PHANDLE packet, ACCESS_MASK access, PVOID attributes);
@@ -100,8 +102,8 @@ typedef enum : uint64_t {
     iocp_op_rx_msg,     /**< WSARecvMsg completion on an @c x_udp_peer
                           *  conn's RX OLB. */
     iocp_op_rx_failed,  /**< Synthetic completion of a conn read the kernel refused at once,
-                          *  queued by @c duct_events_drive_rx on the read's own embedded op, so
-                          *  that its close runs in the loop and never inside a registration. */
+                          *  queued by @c duct_events_drive_rx on the read's own embedded op.
+                          *  The close runs in the loop and never inside a registration. */
     iocp_op_tx_retry,   /**< Synthetic completion of a conn send the stack refused with a
                           *  retryable error (WSAENOBUFS / WSAEWOULDBLOCK), queued so the
                           *  loop retries on the next pass instead of killing the conn. */
@@ -177,7 +179,9 @@ struct iocp_dgram_tx {
 static bool s_iocp_dgram_tx_alloc(duct_listener_t *listener);
 static iocp_dgram_tx_t *s_dgram_tx_settle(iocp_dgram_tx_ctl_t *ctl);
 
-/** @brief Resolve @p op's OLB header from its embedded address. */
+/** @brief OLB header of an operation embedded in @c duct_olb_hdr_t::ext.
+ *  @return The header immediately before @p op.
+ */
 static inline duct_olb_hdr_t *s_op_hdr(iocp_op_t *op)
 {
     return (duct_olb_hdr_t *)((char *)op - offsetof(duct_olb_hdr_t, ext));
@@ -207,7 +211,9 @@ typedef struct listener_ctx {
     };
 } listener_ctx_t;
 
-/** @brief Allocate @p listener's IOCP-exclusive context. */
+/** @brief Allocate @p listener's IOCP-exclusive context.
+ *  @return The context. @c nullptr when the allocation fails.
+ */
 static listener_ctx_t *s_listener_ctx_new(duct_listener_t *listener)
 {
     size_t bytes = listener->xport_type == x_udp
@@ -233,7 +239,9 @@ static void s_listener_ctx_del(listener_ctx_t *ctx)
     duct_del(ctx);
 }
 
-/** @brief Test whether a stream listener's @p ctx has no @c AcceptEx out, no completion left to free it. */
+/** @brief Test a stream listener context for an unposted accept.
+ *  @return true when @p ctx is not UDP and @c accept_fd is @c duct_sock_bad.
+ */
 static inline bool s_listener_ctx_idle(const listener_ctx_t *ctx)
 {
     return ctx->listener->xport_type != x_udp && ctx->accept_fd == duct_sock_bad;
@@ -331,8 +339,8 @@ static void s_device_free(iocp_device_t *d)
 }
 
 /** @brief Bind @p d's Event to this thread's completion port through its wait packet.
- *  One completion follows, when the Event next signals or at once where it is signalled
- *  already, so a signal that landed during a dispatch completes the next binding.
+ *  One completion follows, when the Event next signals or at once if it is
+ *  already signalled. A signal during a dispatch completes the next binding.
  *  @return false when the kernel refuses the binding.
  */
 static bool s_device_arm(iocp_device_t *d)
@@ -342,10 +350,11 @@ static bool s_device_arm(iocp_device_t *d)
 }
 
 /** @brief Take @p d off the port, freeing it now or marking it for the free to come.
- *  An armed device is cancelled with its queued completion removed, and an answer of success
- *  means the port holds nothing of it: the record is freed here. Any other answer, and a
- *  device in dispatch, leave a dispatch still to finish or to run, so the record is marked
- *  @c device_closing and @ref s_on_device_completion frees it.
+ *  An armed device is cancelled with its queued completion removed. Success
+ *  means the port holds nothing of it, and the record is freed here. Any other
+ *  result, and a device in dispatch, leaves a completion still to run. The
+ *  record is marked @c device_closing and @c s_on_device_completion frees it.
+ *  @return false when the record was freed here. true when a completion is still owed.
  */
 static bool s_device_detach(iocp_device_t *d)
 {
@@ -425,12 +434,9 @@ bool duct_events_rio_cq_ready(duct_events_env_t *env)
     return env->rio_cq != nullptr;
 }
 
-/** @brief Drain all queued completions for every conn / listener op
- *  the caller has cancelled, before the port close discards their
- *  pinned @c WSABUF pages;
- *
- *  @todo 0.5s timeout is expected to be enough, but maybe better
- *  to use a strict overall op counter instead.
+/** @brief Drain completions already queued for operations the caller cancelled.
+ *  Runs before the port close discards the pinned @c WSABUF pages.
+ *  When @p armed is true, the first wait is 500 ms. Later passes do not wait.
  */
 static void s_drain_completions(duct_events_env_t *env, bool armed)
 {
@@ -619,11 +625,11 @@ static int s_tx_post_stream(void *tag, const duct_io_xfer_t *p, iocp_op_t *op)
     return s_tx_post_err(WSASend(p->fd, wb, cnt, &(DWORD){0u}, 0u, &op->ov, nullptr));
 }
 
-/** @brief Post the records at @p tag's ring head, a segmented group where the
- *  stack cuts one.
- *  A group refused synchronously goes again as its head record alone.
- *  @return @c NO_ERROR once posted; otherwise the refusal of the head record
- *          posted alone, which the drive judges as that one record's.
+/** @brief Post the records at the head of @p tag's ring.
+ *  When GSO is available, a run of equal datagrams is one segmented send.
+ *  A segmented send refused at once is posted again as the first record alone.
+ *  @return @c NO_ERROR when a send is posted. Otherwise the Winsock error of
+ *          the single-record post.
  */
 static int s_tx_post_records(void *tag, const duct_io_xfer_t *p, iocp_op_t *op)
 {
@@ -695,13 +701,13 @@ void duct_events_drive_tx(void *tag)
 }
 
 /** @brief Post @c AcceptEx for @p ctx's listener.
- *  The accept socket is AF_UNIX for an @c x_local listener, IPv6 for any other,
- *  IPv4 where an IPv6 socket cannot be made.
- *  @return @c rc_ok with the @c AcceptEx out; @c rc_defer when no accept socket can be made
- *          or @c AcceptEx answers @c WSAEMFILE or @c WSAENOBUFS; @c rc_fatal on any other
- *          error, which leaves the listener with no @c AcceptEx out — the caller reports
- *          it up its own line (@c s_listener_create at the first post) or parks on it
- *          (@c s_accept_rearm past the first). */
+ *  The accept socket is @c AF_UNIX for an @c x_local listener and IPv6 otherwise.
+ *  IPv4 is used when an IPv6 socket cannot be created.
+ *  @retval rc_ok     @c AcceptEx is posted.
+ *  @retval rc_defer  No accept socket could be created, or @c AcceptEx failed
+ *                    with @c WSAEMFILE or @c WSAENOBUFS.
+ *  @retval rc_fatal  Any other error. No @c AcceptEx is posted.
+ */
 static duct_result_t s_post_accept(listener_ctx_t *ctx)
 {
     auto fd = ctx->listener->listen_fd;
@@ -738,17 +744,11 @@ static duct_result_t s_post_accept(listener_ctx_t *ctx)
     return rc_ok;
 }
 
-/** @brief Post @p ctx's next @c AcceptEx, parking its listener whenever the
- *  post did not go out.
- *  Both refusal kinds park: @c rc_defer — no accept socket to make, or the
- *  stack's @c WSAEMFILE / @c WSAENOBUFS — and @c rc_fatal alike leave the
- *  listener with no @c AcceptEx out, and a listener that is neither armed
- *  nor parked is engine silence nothing reports and nothing re-arms. Parked,
- *  the refusal is visible state (@c fl_listener_rx_parked, the @c accept_parked count)
- *  and @ref duct_io_accept_resume — a conn fd closed anywhere — or a slot
- *  unstall walks it back through @ref duct_events_listener_rx_interest. The
- *  post is tried once more past the park, so a socket closed in between is
- *  taken; only a post that actually went out unparks. */
+/** @brief Post the next @c AcceptEx for @p ctx.
+ *  A post other than @c rc_ok parks the listener and is tried once more.
+ *  The listener is unparked only when the second post returns @c rc_ok.
+ *  A later close posts again through @c duct_events_listener_rx_interest.
+ */
 static void s_accept_rearm(listener_ctx_t *ctx)
 {
     if (s_post_accept(ctx) == rc_ok)
@@ -758,10 +758,11 @@ static void s_accept_rearm(listener_ctx_t *ctx)
         duct_io_accept_unpark(ctx->listener);
 }
 
-/** @brief Post one read for @p ctx's listener.
- *  @c WSARecvMsg reports a coalesced read's segment size; @c WSARecvFrom
- *  serves where that extension is missing, and the listener fd then carries no
- *  coalescing. @see s_post_accept for the parallel TCP-side post. */
+/** @brief Post one datagram read for @p ctx's listener.
+ *  @c WSARecvMsg is used when @c duct_x_wsa_recvmsg resolved it, and reports
+ *  the segment size of a coalesced read. Otherwise @c WSARecvFrom is used.
+ *  @return true when the read is posted or pending.
+ */
 static bool s_post_dgram(listener_ctx_t *ctx)
 {
     auto fd = ctx->listener->listen_fd;
@@ -798,9 +799,11 @@ static bool s_post_dgram(listener_ctx_t *ctx)
 
 /** @brief Set up @p ctx's RIO RX ring, request queue, and, when the
  *  listener has a TX outbox, its TX pool.
- *  Self-cleaning: a later step's failure frees whatever an earlier one
- *  already allocated. Called once, from @ref s_listener_create, before
- *  the first post. */
+ *  A later step's failure frees what an earlier step allocated. Called once,
+ *  from @c s_listener_create, before the first post.
+ *  @return true when the receive ring is armed. A listener with a TX outbox
+ *          also has its TX pool.
+ */
 static bool s_rio_dgram_init(duct_events_env_t *env, listener_ctx_t *ctx)
 {
     auto ring = duct_rio_rx_create(s_rio,ctx, ctx->listener);
@@ -834,11 +837,11 @@ fail_rx:
     return false;
 }
 
-/** @brief Allocate @p listener's IOCP-exclusive ctx and arm its first
- *  receive.
- *  Runs @ref s_rio_dgram_init first when @p listener qualifies for RIO,
+/** @brief Allocate @p listener's IOCP-exclusive context and arm its first receive.
+ *  Runs @c s_rio_dgram_init first when @p listener qualifies for RIO,
  *  then posts @c AcceptEx, @c RIOReceiveEx or @c WSARecvFrom and links
- *  the ctx onto this thread's list.
+ *  the context onto this thread's list.
+ *  @return true when the context is linked and its first receive is posted.
  */
 static bool s_listener_create(duct_events_env_t *env, duct_sock_t fd,
                               duct_listener_t *listener)
@@ -949,13 +952,11 @@ static bool s_post_probe(duct_pre_conn_t *pre_conn)
 }
 
 /** @brief Associate @p fd with @p env's completion port.
- *
- *  The association lasts the socket's lifetime; @ref duct_events_unwatch
- *  can only cancel inflight ops, never undo it. So an fd watched once as
- *  a @c pre_conn and re-watched as a conn — @ref s_classify_stream's
- *  async handoff round trip — comes back @c ERROR_INVALID_PARAMETER on
- *  the second call. Already ours is success: the next posted op completes
- *  on this same port either way.
+ *  The association lasts for the life of the socket. @c duct_events_unwatch
+ *  cancels operations and cannot remove it.
+ *  A second associate of a socket already on this port returns
+ *  @c ERROR_INVALID_PARAMETER and counts as success.
+ *  @return true when @p fd completes on @p env's port.
  */
 static bool s_iocp_assoc(duct_events_env_t *env, duct_sock_t fd)
 {
@@ -1021,8 +1022,10 @@ bool duct_events_promote(duct_events_env_t *env, duct_sock_t fd, void *tag_ptr)
     return true;
 }
 
-/** @brief Address of the link holding the device that watches @p handle,
- *  @c nullptr if none. The link, not the device, so unwatch can unhook it. */
+/** @brief Address of the list link for the device watching @p handle.
+ *  Unwatch uses the link to unlink the device.
+ *  @return The link. @c nullptr when no device watches @p handle.
+ */
 static iocp_device_t **s_device_find(duct_events_env_t *env, const void *handle)
 {
     for (iocp_device_t **pp = &env->devices; *pp; pp = &(*pp)->next)
@@ -1281,9 +1284,11 @@ bool duct_events_dgram_reply(const duct_listener_t *listener,
     return duct_rio_tx_send(listener, peer, payload);
 }
 
-/** @brief Result of a read that returned no bytes, by its @p status.
- *  Success is the peer's FIN, @c events_status_cancelled answers @p cancelled, and any other
- *  status is fatal. */
+/** @brief Classify a conn read completion with a zero byte count.
+ *  @retval rc_closed  @p status is 0, the peer's FIN.
+ *  @retval cancelled  @p status is @c events_status_cancelled.
+ *  @retval rc_fatal   Any other @p status.
+ */
 static inline duct_result_t s_empty_read_rc(ULONG_PTR status, duct_result_t cancelled)
 {
     return status == 0u ? rc_closed

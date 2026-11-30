@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 typedef struct {
     duct_unseal_ctx_t base;
@@ -449,19 +450,20 @@ static const char *t_non_ossl_nx_and_hfs(void)
         return "toy keypair failed";
 
     const duct_noise_slot_spec_t nx_slots[2] = {
-        duct_noise_slot(&s_toy_dh33, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh33, fl_nslot_static),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_static),
     };
     const duct_noise_suite_t nx_suite = {
-        .prog    = duct_noise_prog_nx(),
+        .prog    = t_prog_nx(),
         .hash    = duct_crypto_hash_sha256_builtin(),
         .aead    = &s_toy_aead,
         .n_slots = 2u,
         .slots   = nx_slots,
+        .rekey_prog = t_prog_nx(),
         .fmt     = { .hs_codec = duct_noise_hs_len2_be(), .tp_codec = duct_noise_tp_len2_be_ctr8(), .mask_mode = noise_mask_none },
     };
     duct_seal_engine_vtbl_t vt;
-    if (!duct_noise_vtbl_for_suite(&vt, &nx_suite, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt, &nx_suite, seal_framing_stream, 0u))
         return "vtbl_for_suite failed";
 
     duct_view_cu8 expect_r = { r_wp, sizeof r_wp };
@@ -491,19 +493,21 @@ static const char *t_non_ossl_nx_and_hfs(void)
             (duct_view_u8){ i_wp, sizeof i_wp }))
         return "toy i keypair failed";
     const duct_noise_slot_spec_t hfs_slots[3] = {
-        duct_noise_slot(&s_toy_dh33, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh33, fl_nslot_static | fl_nslot_pre_resp),
-        duct_noise_slot(&s_toy_kem,  fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&s_toy_kem,  fl_nslot_none),
     };
     const duct_noise_suite_t hfs_suite = {
-        .prog    = duct_noise_prog_ikhfspsk2(),
+        .prog    = t_prog_hybrid(),
         .hash    = duct_crypto_hash_sha256_builtin(),
         .aead    = &s_toy_aead,
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 3u,
         .slots   = hfs_slots,
-        .fmt     = { .mask_mode = noise_mask_none },
+        .rekey_prog = t_prog_hybrid(),
+        .fmt     = t_wire_fmt(false, noise_mask_none),
     };
-    if (!duct_noise_vtbl_for_suite(&vt, &hfs_suite, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt, &hfs_suite, seal_framing_stream, 0u))
         return "hfs vtbl_for_suite failed";
     const duct_noise_static_slot_t hi_slot = {
         .priv       = { i_priv, sizeof i_priv },
@@ -545,19 +549,20 @@ static const char *t_ossl_multi_suites(void)
         return "secp256k1 keypair failed";
 
     const duct_noise_slot_spec_t nx_secp_slots[2] = {
-        duct_noise_slot(secp, fl_nslot_none),
-        duct_noise_slot(secp, fl_nslot_static),
+        duct_noise_slot_kex(secp, fl_nslot_none),
+        duct_noise_slot_kex(secp, fl_nslot_static),
     };
     const duct_noise_suite_t isuite = {
-        .prog    = duct_noise_prog_nx(),
+        .prog    = t_prog_nx(),
         .hash    = duct_crypto_hash_ossl_sha256(),
         .aead    = duct_crypto_aead_ossl_chachapoly(),
         .n_slots = 2u,
         .slots   = nx_secp_slots,
-        .fmt     = { .mask_mode = noise_mask_none },
+        .rekey_prog = t_prog_nx(),
+        .fmt     = t_wire_fmt(false, noise_mask_none),
     };
     duct_seal_engine_vtbl_t vt;
-    if (!duct_noise_vtbl_for_suite(&vt, &isuite, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt, &isuite, seal_framing_stream, 0u))
         return "ossl nx secp256k1 vtbl failed";
     auto rsuite = isuite;
     rsuite.hash = duct_crypto_hash_sha256_builtin();
@@ -579,25 +584,28 @@ static const char *t_ossl_multi_suites(void)
 
     /* 2) IKpsk2_25519_AESGCM_SHA512 (64-byte hash, big-endian 8B AEAD nonce per Noise spec). */
     uint8_t ki_priv[32], ki_pub[32], kr_priv[32], kr_pub[32], psk9[32] = { 9u };
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ ki_priv, sizeof ki_priv },
             (duct_view_u8){ ki_pub, sizeof ki_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ kr_priv, sizeof kr_priv },
             (duct_view_u8){ kr_pub, sizeof kr_pub }, (duct_view_u8){}))
         return "25519 keygen failed";
     const duct_noise_slot_spec_t ik_x25519_slots[2] = {
-        duct_noise_slot(duct_crypto_kex_ossl_x25519(), fl_nslot_none),
-        duct_noise_slot(duct_crypto_kex_ossl_x25519(), fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(duct_crypto_kex_ossl_x25519(), fl_nslot_none),
+        duct_noise_slot_kex(duct_crypto_kex_ossl_x25519(), fl_nslot_static | fl_nslot_pre_resp),
     };
     const duct_noise_suite_t aes512 = {
         .prog    = duct_noise_prog_ikpsk2(),
         .hash    = duct_crypto_hash_ossl_sha512(),
         .aead    = duct_crypto_aead_ossl_aes256gcm(),
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 2u,
         .slots   = ik_x25519_slots,
+        .rekey_prog = duct_noise_prog_ikpsk2(),
+        .fmt     = t_wire_fmt(false, noise_mask_ephemeral),
     };
-    if (!duct_noise_vtbl_for_suite(&vt, &aes512, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt, &aes512, seal_framing_stream, 0u))
         return "aesgcm sha512 vtbl failed";
     const duct_noise_static_slot_t ai_slot = {
         .priv       = { ki_priv, sizeof ki_priv },
@@ -628,14 +636,15 @@ static const char *t_ossl_multi_suites(void)
             (duct_view_u8){ i_wp, sizeof i_wp }))
         return "secp256k1 initiator keypair failed";
     const duct_noise_suite_t xx = {
-        .prog    = duct_noise_prog_xx(),
+        .prog    = t_prog_xx(),
         .hash    = duct_crypto_hash_ossl_sha256(),
         .aead    = duct_crypto_aead_ossl_chachapoly(),
         .n_slots = 2u,
         .slots   = nx_secp_slots,
-        .fmt     = { .mask_mode = noise_mask_none },
+        .rekey_prog = t_prog_xx(),
+        .fmt     = t_wire_fmt(false, noise_mask_none),
     };
-    if (!duct_noise_vtbl_for_suite(&vt, &xx, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt, &xx, seal_framing_stream, 0u))
         return "xx secp256k1 vtbl failed";
     const duct_noise_static_slot_t xxi_slot = {
         .priv = { i_priv, sizeof i_priv },
@@ -679,16 +688,19 @@ static const char *t_ossl_multi_suites(void)
         return "hybrid kem/x25519 keygen failed";
 
     const duct_noise_slot_spec_t hyb_slots[3] = {
-        duct_noise_slot(duct_crypto_kex_ossl_x25519(), fl_nslot_none),
-        duct_noise_slot(duct_crypto_kex_ossl_x25519(), fl_nslot_static | fl_nslot_pre_resp),
-        duct_noise_slot(&s_toy_kem,                    fl_nslot_none),
+        duct_noise_slot_kex(duct_crypto_kex_ossl_x25519(), fl_nslot_none),
+        duct_noise_slot_kex(duct_crypto_kex_ossl_x25519(), fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&s_toy_kem,                    fl_nslot_none),
     };
     const duct_noise_suite_t hyb_suite = {
-        .prog    = duct_noise_prog_ikhfspsk2(),
+        .prog    = t_prog_hybrid(),
         .hash    = duct_crypto_hash_ossl_sha256(),
         .aead    = duct_crypto_aead_ossl_chachapoly(),
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 3u,
         .slots   = hyb_slots,
+        .rekey_prog = t_prog_hybrid(),
+        .fmt     = t_wire_fmt(false, noise_mask_ephemeral),
     };
     const duct_noise_static_slot_t hyb_islots[] = {
         { .priv = { pi_dh_priv, sizeof pi_dh_priv },
@@ -710,7 +722,7 @@ static const char *t_ossl_multi_suites(void)
         .suite = hyb_suite, .n_static_slots = 2u, .static_slots = hyb_rslots,
         .psk = { ppsk, sizeof ppsk }, .allowed = pi_dh_pub, .n_allowed = 1u,
     };
-    if (!duct_noise_vtbl_for_suite(&vt, &hyb_suite, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt, &hyb_suite, seal_framing_stream, 0u))
         return "hybrid ikhfspsk2 stream vtbl failed";
     if (vt.engine_hs_budget == 0u || vt.engine_hs_budget > 32768u)
         return "hybrid engine_hs_budget out of tx_olb_cap/2 range";
@@ -729,9 +741,9 @@ static const char *t_ossl_multi_suites(void)
     duct_wire_destroy(w_stream);
 
     duct_noise_suite_t hyb_dgram = hyb_suite;
-    hyb_dgram.fmt.hs_codec = duct_noise_hs_dgram_frag();
+    hyb_dgram.fmt = t_wire_fmt(true, noise_mask_ephemeral);
     duct_seal_engine_vtbl_t vt_dg;
-    if (!duct_noise_vtbl_for_suite(&vt_dg, &hyb_dgram, seal_framing_datagram, 0u))
+    if (!t_vtbl_for_suite(&vt_dg, &hyb_dgram, seal_framing_datagram, 0u))
         return "hybrid ikhfspsk2 dgram vtbl failed";
     auto w_dgram = duct_wire_create_sealed(&(duct_sealed_wire_cfg_t){
         .engine     = &vt_dg,
@@ -778,6 +790,7 @@ static const char *t_ossl_multi_suites(void)
         .slots      = ksig_slots,
         .prog       = &ksig_prog,
         .rekey_prog = &ksig_prog,
+        .fmt        = t_wire_fmt(false, noise_mask_ephemeral),
     };
     const duct_noise_static_slot_t ksig_islots[] = {
         { .remote_pub = { pr_kem_pub, sizeof pr_kem_pub } },
@@ -790,7 +803,7 @@ static const char *t_ossl_multi_suites(void)
     duct_noise_cfg_t pqs_i = { .suite = ksig_suite, .n_static_slots = 2u, .static_slots = ksig_islots };
     duct_noise_cfg_t pqs_r = { .suite = ksig_suite, .n_static_slots = 2u, .static_slots = ksig_rslots };
     duct_seal_engine_vtbl_t vt_pqs;
-    if (!duct_noise_vtbl_for_suite(&vt_pqs, &ksig_suite, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt_pqs, &ksig_suite, seal_framing_stream, 0u))
         return "kemsig vtbl failed";
     duct_seal_engine_t *psi = nullptr, *psr = nullptr;
     err = s_drive_engine_pair(&vt_pqs, &pqs_i, &pqs_r, 0u, &psi, &psr);
@@ -853,14 +866,14 @@ static const char *t_ossl_multi_suites(void)
             .n_msgs  = 2u,
             .insns   = dyn_insns,
         };
-        const duct_noise_suite_t dyn_suite = {
-            .hash = duct_crypto_hash_ossl_sha256(),
-            .aead = duct_crypto_aead_ossl_chachapoly(),
-            .n_slots = 2u, .slots = dyn_slots, .prog = &dyn_prog,
-            .fmt = { .mask_mode = noise_mask_none },
-        };
+    const duct_noise_suite_t dyn_suite = {
+        .hash = duct_crypto_hash_ossl_sha256(),
+        .aead = duct_crypto_aead_ossl_chachapoly(),
+        .n_slots = 2u, .slots = dyn_slots, .prog = &dyn_prog, .rekey_prog = &dyn_prog,
+        .fmt = t_wire_fmt(false, noise_mask_none),
+    };
         duct_seal_engine_vtbl_t dyn_vt;
-        if (!duct_noise_vtbl_for_suite(&dyn_vt, &dyn_suite, seal_framing_stream, 0u))
+        if (!t_vtbl_for_suite(&dyn_vt, &dyn_suite, seal_framing_stream, 0u))
             return "dyn sig vtbl failed";
         duct_view_cu8 exp_sp = { sp_pub, sig->pub_len };
         const duct_noise_static_slot_t dyn_rslots[] = {
@@ -1061,14 +1074,19 @@ static const char *t_flex_nonces_tags_and_4msg(void)
         .name = "ToyXChaCha64",
     };
     const duct_noise_slot_spec_t ik_dh33_slots[2] = {
-        duct_noise_slot(&s_toy_dh33, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh33, fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_static | fl_nslot_pre_resp),
     };
     const duct_noise_suite_t xsuite = {
         .prog    = duct_noise_prog_ikpsk2(),
         .hash    = &s_toy_hash128, .aead = &aead_x24,
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 2u, .slots = ik_dh33_slots,
+        .rekey_prog = duct_noise_prog_ikpsk2(),
+        .fmt     = t_wire_fmt(false, noise_mask_ephemeral),
     };
+    duct_noise_suite_t xsuite_dg = xsuite;
+    xsuite_dg.fmt = t_wire_fmt(true, noise_mask_ephemeral);
     duct_seal_engine_vtbl_t vt;
     uint8_t psk[32] = { 0x7au };
     const duct_noise_static_slot_t xislot = {
@@ -1090,7 +1108,9 @@ static const char *t_flex_nonces_tags_and_4msg(void)
     };
 
     for (unsigned dg = 0u; dg < 2u; ++dg) {
-        if (!duct_noise_vtbl_for_suite(&vt, &xsuite,
+        xicfg.suite = dg ? xsuite_dg : xsuite;
+        xrcfg.suite = xicfg.suite;
+        if (!t_vtbl_for_suite(&vt, &xicfg.suite,
                 dg ? seal_framing_datagram : seal_framing_stream, 0u))
             return "x24 vtbl_for_suite failed";
         auto err = s_drive_engine_exchange(&vt, &xicfg, &xrcfg);
@@ -1109,9 +1129,12 @@ static const char *t_flex_nonces_tags_and_4msg(void)
     const duct_noise_suite_t tag8_suite = {
         .prog    = duct_noise_prog_ikpsk2(),
         .hash    = duct_crypto_hash_sha256_builtin(), .aead = &aead_tag8,
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 2u, .slots = ik_dh33_slots,
+        .rekey_prog = duct_noise_prog_ikpsk2(),
+        .fmt     = t_wire_fmt(true, noise_mask_ephemeral),
     };
-    if (!duct_noise_vtbl_for_suite(&vt, &tag8_suite, seal_framing_datagram, 0u))
+    if (!t_vtbl_for_suite(&vt, &tag8_suite, seal_framing_datagram, 0u))
         return "tag8 dgram vtbl failed";
     xicfg.suite = tag8_suite;
     xrcfg.suite = tag8_suite;
@@ -1122,14 +1145,14 @@ static const char *t_flex_nonces_tags_and_4msg(void)
     /* 3) transport_flags mode gating: stream-only suite rejected in dgram, accepted in stream. */
     duct_noise_suite_t stream_only = xsuite;
     stream_only.transport_flags = fl_noise_xport_stream;
-    if (duct_noise_vtbl_for_suite(&vt, &stream_only, seal_framing_datagram, 0u)
-        || !duct_noise_vtbl_for_suite(&vt, &stream_only, seal_framing_stream, 0u))
+    if (t_vtbl_for_suite(&vt, &stream_only, seal_framing_datagram, 0u)
+        || !t_vtbl_for_suite(&vt, &stream_only, seal_framing_stream, 0u))
         return "fl_noise_xport_stream enforcement failed";
 
-    duct_noise_suite_t dgram_only = xsuite;
+    duct_noise_suite_t dgram_only = xsuite_dg;
     dgram_only.transport_flags = fl_noise_xport_dgram;
-    if (duct_noise_vtbl_for_suite(&vt, &dgram_only, seal_framing_stream, 0u)
-        || !duct_noise_vtbl_for_suite(&vt, &dgram_only, seal_framing_datagram, 0u))
+    if (t_vtbl_for_suite(&vt, &dgram_only, seal_framing_stream, 0u)
+        || !t_vtbl_for_suite(&vt, &dgram_only, seal_framing_datagram, 0u))
         return "fl_noise_xport_dgram enforcement failed";
 
     /* 4) 4-message handshake pattern in stream AND dgram (with dropped m4 + retry recovery). */
@@ -1152,15 +1175,19 @@ static const char *t_flex_nonces_tags_and_4msg(void)
         .name = "XX4psk", .n_msgs = 4u, .has_psk = true, .insns = insns_4msg,
     };
     const duct_noise_slot_spec_t xx_dh33_slots[2] = {
-        duct_noise_slot(&s_toy_dh33, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh33, fl_nslot_static),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_static),
     };
     const duct_noise_suite_t s4 = {
         .prog    = &pat_4msg,
         .hash    = duct_crypto_hash_sha256_builtin(), .aead = &s_toy_aead,
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 2u, .slots = xx_dh33_slots,
-        .fmt     = { .mask_mode = noise_mask_none },
+        .rekey_prog = &pat_4msg,
+        .fmt     = t_wire_fmt(false, noise_mask_none),
     };
+    duct_noise_suite_t s4_dg = s4;
+    s4_dg.fmt = t_wire_fmt(true, noise_mask_none);
     const duct_noise_static_slot_t c4i_slot = {
         .priv = { i_priv, sizeof i_priv },
         .pub  = { i_wp,   sizeof i_wp   },
@@ -1179,7 +1206,9 @@ static const char *t_flex_nonces_tags_and_4msg(void)
     };
 
     for (unsigned dg = 0u; dg < 2u; ++dg) {
-        if (!duct_noise_vtbl_for_suite(&vt, &s4,
+        c4i.suite = dg ? s4_dg : s4;
+        c4r.suite = c4i.suite;
+        if (!t_vtbl_for_suite(&vt, &c4i.suite,
                 dg ? seal_framing_datagram : seal_framing_stream, 0u))
             return "4-msg vtbl failed";
         err = s_drive_engine_exchange(&vt, &c4i, &c4r);
@@ -1188,7 +1217,9 @@ static const char *t_flex_nonces_tags_and_4msg(void)
     }
 
     /* 4b) 4-message dgram retry recovery when responder's final msg4 is lost. */
-    if (!duct_noise_vtbl_for_suite(&vt, &s4, seal_framing_datagram, 0u))
+    c4i.suite = s4_dg;
+    c4r.suite = s4_dg;
+    if (!t_vtbl_for_suite(&vt, &s4_dg, seal_framing_datagram, 0u))
         return "4-msg dgram retry vtbl failed";
     auto ei4 = vt.create(&vt, &c4i, seal_role_initiator);
     auto er4 = vt.create(&vt, &c4r, seal_role_responder);
@@ -1246,15 +1277,16 @@ static const char *t_flex_nonces_tags_and_4msg(void)
         .name = "NNpsk2", .n_msgs = 2u, .has_psk = true, .insns = insns_nnpsk2,
     };
     const duct_noise_slot_spec_t nn_dh33_slots[1] = {
-        duct_noise_slot(&s_toy_dh33, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_none),
     };
     const duct_noise_suite_t psk_su = {
         .prog    = &pat_nnpsk2, .rekey_prog = &pat_nnpsk2,
         .hash    = duct_crypto_hash_sha256_builtin(), .aead = &s_toy_aead,
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 1u, .slots = nn_dh33_slots,
-        .fmt     = { .mask_mode = noise_mask_none },
+        .fmt     = t_wire_fmt(false, noise_mask_none),
     };
-    if (!duct_noise_vtbl_for_suite(&vt, &psk_su, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt, &psk_su, seal_framing_stream, 0u))
         return "nnpsk2 vtbl failed";
     duct_noise_cfg_t pi = { .suite = psk_su, .psk = { psk, sizeof psk } };
     duct_noise_cfg_t pr = { .suite = psk_su, .psk = { psk, sizeof psk } };
@@ -1456,11 +1488,13 @@ static const char *t_oversized_48k_tcp(void)
     const duct_noise_suite_t su = {
         .hash       = duct_crypto_hash_sha256_builtin(),
         .aead       = &s_toy_aead,
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots    = 2u,
         .slots      = slots,
         .prog       = &prog,
         .rekey_prog = &prog,
-        .fmt        = { .mask_mode = noise_mask_none },
+        .fmt        = { .hs_codec = duct_noise_hs_stream_chunk(),
+                        .tp_codec = duct_noise_tp_len2_be_ctr8(), .mask_mode = noise_mask_none },
     };
     const duct_noise_static_slot_t islots[] = {
         { .priv = { ipriv, sizeof ipriv }, .pub = { ipub, toy48_len }, .remote_pub = { rpub, toy48_len } },
@@ -1474,9 +1508,9 @@ static const char *t_oversized_48k_tcp(void)
 
     duct_seal_engine_vtbl_t vt;
     const char *err = nullptr;
-    if (!duct_noise_vtbl_for_suite(&vt, &su, seal_framing_stream, 0u)) { err = "48k vtbl failed"; goto cleanup_keys; }
+    if (!t_vtbl_for_suite(&vt, &su, seal_framing_stream, 0u)) { err = "48k vtbl failed"; goto cleanup_keys; }
     if (!vt.tx_flush || vt.engine_hs_budget > 16384u || vt.pdu_hdr_size != 2u) {
-        err = "48k vtbl did not auto-enable chunked stream tx_flush";
+        err = "the chunked stream codec did not bring its tx_flush";
         goto cleanup_keys;
     }
 
@@ -1736,7 +1770,7 @@ static bool s_toy_xof([[maybe_unused]] void *ctx, duct_view_cu8 in, duct_view_u8
 {
     if ((!in.data && in.size) || (!out.data && out.size))
         return false;
-    const auto h = duct_crypto_hash_sha256_builtin();
+    auto h = duct_crypto_hash_sha256_builtin();
     size_t msg_len = 4u + in.size;
     duct_auto_del auto buf = duct_new(uint8_t, msg_len);
     if (!buf)
@@ -1800,8 +1834,9 @@ static const char *t_unbounded_pq_udp_and_3msg_rekey(void)
     };
     const duct_noise_suite_t u48_su = {
         .hash = duct_crypto_hash_sha256_builtin(), .aead = &s_toy_aead,
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 2u, .slots = u48_slots, .prog = &u48_prog, .rekey_prog = &u48_prog,
-        .fmt = { .hs_codec = duct_noise_hs_dgram_frag(), .mask_mode = noise_mask_none },
+        .fmt = t_wire_fmt(true, noise_mask_none),
     };
     const duct_noise_static_slot_t u48_isl[] = {
         { .priv = { ipriv48, sizeof ipriv48 }, .pub = { ipub48, toy48_len }, .remote_pub = { rpub48, toy48_len } },
@@ -1813,7 +1848,7 @@ static const char *t_unbounded_pq_udp_and_3msg_rekey(void)
     duct_noise_cfg_t u48_ci = { .suite = u48_su, .n_static_slots = 1u, .static_slots = u48_isl, .psk = { psk48, sizeof psk48 } };
     duct_noise_cfg_t u48_cr = { .suite = u48_su, .n_static_slots = 1u, .static_slots = u48_rsl, .psk = { psk48, sizeof psk48 } };
     duct_seal_engine_vtbl_t vt_udp48;
-    if (!duct_noise_vtbl_for_suite(&vt_udp48, &u48_su, seal_framing_datagram, 0u)
+    if (!t_vtbl_for_suite(&vt_udp48, &u48_su, seal_framing_datagram, 0u)
         || !vt_udp48.tx_flush || vt_udp48.engine_hs_budget > 16384u) {
         free(ipub48); free(rpub48);
         return "udp48 vtbl did not enable tx_flush within step budget";
@@ -1944,7 +1979,8 @@ static const char *t_unbounded_pq_udp_and_3msg_rekey(void)
     const duct_noise_suite_t u32_su = {
         .hash = duct_crypto_hash_sha256_builtin(), .aead = &s_toy_aead,
         .n_slots = 3u, .slots = u32_slots, .prog = &u32_prog, .rekey_prog = &u32_prog,
-        .fmt = { .mask_mode = noise_mask_none },
+        .fmt = { .hs_codec = duct_noise_hs_stream_chunk(),
+                 .tp_codec = duct_noise_tp_len2_be_ctr8(), .mask_mode = noise_mask_none },
     };
     const duct_noise_static_slot_t u32_isl[] = {
         { .remote_pub = { kpub70, toy70_len } },
@@ -1957,7 +1993,7 @@ static const char *t_unbounded_pq_udp_and_3msg_rekey(void)
     duct_noise_cfg_t u32_ci = { .suite = u32_su, .n_static_slots = 2u, .static_slots = u32_isl };
     duct_noise_cfg_t u32_cr = { .suite = u32_su, .n_static_slots = 2u, .static_slots = u32_rsl };
     duct_seal_engine_vtbl_t vt_u32;
-    if (!duct_noise_vtbl_for_suite(&vt_u32, &u32_su, seal_framing_stream, 0u) || !vt_u32.tx_flush) {
+    if (!t_vtbl_for_suite(&vt_u32, &u32_su, seal_framing_stream, 0u) || !vt_u32.tx_flush) {
         free(kpub70);
         return "70k+66k vtbl failed";
     }
@@ -1972,15 +2008,16 @@ static const char *t_unbounded_pq_udp_and_3msg_rekey(void)
         || !duct_noise_keypair_generate_for(&s_toy_dh33, (duct_view_u8){ rp3, sizeof rp3 }, (duct_view_u8){ rx3, sizeof rx3 }, (duct_view_u8){ rw3, sizeof rw3 }))
         return "xk3 rekey keygen failed";
     const duct_noise_slot_spec_t xk_dh33_slots[2] = {
-        duct_noise_slot(&s_toy_dh33, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh33, fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_static | fl_nslot_pre_resp),
     };
     const duct_noise_suite_t xk_su = {
         .prog       = duct_noise_prog_xkpsk3(),
         .rekey_prog = duct_noise_prog_xkpsk3(),
         .hash       = duct_crypto_hash_sha256_builtin(), .aead = &s_toy_aead,
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots    = 2u, .slots = xk_dh33_slots,
-        .fmt        = { .mask_mode = noise_mask_none },
+        .fmt        = t_wire_fmt(false, noise_mask_none),
     };
     const duct_noise_static_slot_t xk_isl = {
         .priv = { ip3, sizeof ip3 }, .pub = { iw3, sizeof iw3 }, .remote_pub = { rw3, sizeof rw3 },
@@ -1991,7 +2028,7 @@ static const char *t_unbounded_pq_udp_and_3msg_rekey(void)
     duct_noise_cfg_t xk_ci = { .suite = xk_su, .n_static_slots = 1u, .static_slots = &xk_isl, .psk = { xpsk, sizeof xpsk } };
     duct_noise_cfg_t xk_cr = { .suite = xk_su, .n_static_slots = 1u, .static_slots = &xk_rsl, .psk = { xpsk, sizeof xpsk }, .allowed = iw3, .n_allowed = 1u, .allowed_stride = sizeof iw3 };
     duct_seal_engine_vtbl_t vt_xk;
-    if (!duct_noise_vtbl_for_suite(&vt_xk, &xk_su, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt_xk, &xk_su, seal_framing_stream, 0u))
         return "3-msg xk rekey vtbl failed";
     duct_seal_engine_t *xei = nullptr, *xer = nullptr;
     err = s_drive_engine_pair(&vt_xk, &xk_ci, &xk_cr, 0u, &xei, &xer);
@@ -2038,22 +2075,23 @@ static const char *t_unbounded_pq_udp_and_3msg_rekey(void)
         || !duct_noise_keypair_generate_for(&s_toy_dh33, (duct_view_u8){ urp, sizeof urp }, (duct_view_u8){ urx, sizeof urx }, (duct_view_u8){ urw, sizeof urw }))
         return "udp rekey keygen failed";
     const duct_noise_slot_spec_t ik_u_slots[2] = {
-        duct_noise_slot(&s_toy_dh33, fl_nslot_none),
-        duct_noise_slot(&s_toy_dh33, fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_none),
+        duct_noise_slot_kex(&s_toy_dh33, fl_nslot_static | fl_nslot_pre_resp),
     };
     const duct_noise_suite_t urk_su = {
         .prog       = duct_noise_prog_ikpsk2(),
         .rekey_prog = duct_noise_prog_ikpsk2(),
         .hash       = duct_crypto_hash_sha256_builtin(), .aead = &s_toy_aead,
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots    = 2u, .slots = ik_u_slots,
-        .fmt        = { .mask_mode = noise_mask_none },
+        .fmt        = t_wire_fmt(true, noise_mask_none),
     };
     const duct_noise_static_slot_t urk_isl = { .priv = { uip, sizeof uip }, .pub = { uiw, sizeof uiw }, .remote_pub = { urw, sizeof urw } };
     const duct_noise_static_slot_t urk_rsl = { .priv = { urp, sizeof urp }, .pub = { urw, sizeof urw }, .remote_pub = { uiw, sizeof uiw } };
     duct_noise_cfg_t urk_ci = { .suite = urk_su, .n_static_slots = 1u, .static_slots = &urk_isl, .psk = { upsk, sizeof upsk }, .hs_rto_ms = 20u };
     duct_noise_cfg_t urk_cr = { .suite = urk_su, .n_static_slots = 1u, .static_slots = &urk_rsl, .psk = { upsk, sizeof upsk }, .hs_rto_ms = 20u };
     duct_seal_engine_vtbl_t vt_urk;
-    if (!duct_noise_vtbl_for_suite(&vt_urk, &urk_su, seal_framing_datagram, 0u))
+    if (!t_vtbl_for_suite(&vt_urk, &urk_su, seal_framing_datagram, 0u))
         return "udp rekey vtbl failed";
     duct_seal_engine_t *uei = nullptr, *uer = nullptr;
     err = s_drive_engine_pair(&vt_urk, &urk_ci, &urk_cr, 0u, &uei, &uer);
@@ -2140,14 +2178,15 @@ static const char *t_unbounded_pq_udp_and_3msg_rekey(void)
         .prog       = duct_noise_prog_ikpsk2(),
         .rekey_prog = duct_noise_prog_xkpsk3(),
         .hash       = &s_toy_xof_only, .aead = &s_toy_aead,
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots    = 2u, .slots = ik_u_slots,
-        .fmt        = { .mask_mode = noise_mask_ephemeral },
+        .fmt        = t_wire_fmt(false, noise_mask_ephemeral),
     };
     uint8_t xk_i[32] = { 0x12u };
     duct_noise_cfg_t xof_ci = { .suite = xof_su, .n_static_slots = 1u, .static_slots = &urk_isl, .psk = { upsk, sizeof upsk }, .wire_key = { xk_i, sizeof xk_i } };
     duct_noise_cfg_t xof_cr = { .suite = xof_su, .n_static_slots = 1u, .static_slots = &urk_rsl, .psk = { upsk, sizeof upsk }, .wire_key = { xk_i, sizeof xk_i } };
     duct_seal_engine_vtbl_t vt_xof;
-    if (!duct_noise_vtbl_for_suite(&vt_xof, &xof_su, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt_xof, &xof_su, seal_framing_stream, 0u))
         return "xof-only suite vtbl failed";
     duct_seal_engine_t *xeo = nullptr, *xro = nullptr;
     err = s_drive_engine_pair(&vt_xof, &xof_ci, &xof_cr, 0u, &xeo, &xro);

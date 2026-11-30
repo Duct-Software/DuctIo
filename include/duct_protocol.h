@@ -863,6 +863,8 @@ duct_nonnull(1) duct_result_t duct_conn_set_tx_prefix(duct_session_t *s,
  *  @retval rc_invalid_arg    @p conn_id past the session's leg count.
  *  @retval rc_invalid_order  No leg there, a leg already closing, or a socket
  *                            the kernel names no path for.
+ *  @retval rc_again          A @ref duct_conn_hop_dgram swap is in flight on
+ *                            the leg: its socket is changing under the call.
  *  @retval rc_not_supported  A leg with no connected socket: a shared datagram
  *                            leg, a packet fd, a device.
  */
@@ -882,6 +884,8 @@ duct_nonnull(1, 3) duct_result_t duct_conn_path_mtu(duct_session_t *s,
  *  @retval rc_invalid_arg    @p conn_id past the session's leg count.
  *  @retval rc_invalid_order  No leg there, a leg already closing, or a socket
  *                            the kernel names no address for.
+ *  @retval rc_again          A @ref duct_conn_hop_dgram swap is in flight on
+ *                            the leg: its socket is changing under the call.
  *  @retval rc_not_supported  Any other leg: an attached fd, a packet fd, a
  *                            device.
  */

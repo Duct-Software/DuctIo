@@ -3011,8 +3011,8 @@ static bool s_pre_conn_resolve_probe(duct_io_t *t, duct_pre_conn_t *pre_conn, bo
                            /* allow_wait */ false, pre_conn, more))
         return true;
     /* The park's slot goes back here, where the park's reference keeps the
-     * listener alive: whole-engine teardown frees probe parks without their
-     * listeners, so s_pre_conn_free itself cannot touch one. */
+     * listener alive: whole-engine teardown frees probe parks on its own,
+     * so s_pre_conn_free itself cannot touch one. */
     --listener->probe_parks;
     s_pre_conn_free(t, pre_conn);
     duct_listener_release_pre_conn_ref(listener);
@@ -3044,7 +3044,7 @@ static duct_exec_rc_t s_pre_conn_timeout_fire(void *arg)
     if (cancel)
         cancel(pre_conn->fd);
     if (pre_conn->kind != pre_conn_probe) {
-        duct_tag_set(pre_conn, duct_tag_get(pre_conn) | pre_conn_tag_timed_out);
+        pre_conn->timed_out = true;
         s_close_fd(pre_conn->fd, false);
         if (!cancel)
             s_pre_conn_resolve_timeout(s_io_this, pre_conn);
@@ -3063,7 +3063,7 @@ static duct_exec_rc_t s_pre_conn_timeout_fire(void *arg)
 void duct_io_on_pre_conn_dialed(duct_pre_conn_t *pre_conn, duct_result_t rc)
 {
     auto t = s_io_this;
-    if (duct_tag_get(pre_conn) & pre_conn_tag_timed_out) {
+    if (pre_conn->timed_out) {
         s_pre_conn_resolve_timeout(t, pre_conn);
         return;
     }
@@ -4643,7 +4643,7 @@ void duct_io_listener_pre_conn_ref_release(duct_listener_t *listener)
         duct_listener_release_pre_conn_ref(listener);
         return;
     }
-    auto m = duct_msg_new(duct_msg_listener_pre_conn_ref, s_msg_exec_listener_pre_conn_ref, nullptr);
+    auto m = duct_msg_new_kind(listener_pre_conn_ref, s_msg_exec_listener_pre_conn_ref);
     if (!m) {
         duct_listener_release_pre_conn_ref(listener);
         return;
@@ -5155,6 +5155,7 @@ duct_result_t
 duct_io_dgram_hop_start(duct_conn_t *conn, duct_conn_handle_t handle,
                         const duct_peer_t *peer, uint32_t egress_if)
 {
+    *duct_conn_hop_peer(conn) = *peer;
     duct_conn_state_set(conn, fl_conn_hopping);
     auto m = duct_msg_new_kind(dgram_hop, s_msg_exec_dgram_hop);
     if (!m) {
@@ -6516,6 +6517,11 @@ static void s_io_abandon_pre_parse(duct_msg_pre_parse *m)
     duct_listener_release_pre_conn_ref(m->listener);
 }
 
+static void s_io_abandon_listener_pre_conn_ref(duct_msg_listener_pre_conn_ref *m)
+{
+    duct_listener_release_pre_conn_ref(m->listener);
+}
+
 /** @brief Destroy the listener an unrun registration carries and signal its sync failed.
  *  A registration the io thread refuses ends the same way.
  */
@@ -6590,16 +6596,18 @@ void duct_io_cleanup(void)
          * mirroring the conn loop above. This is whole-engine teardown
          * with this thread already joined: no concurrent resolver, no
          * deferred-completion dance needed, a direct free is enough. A
-         * dial reports through s_dial_abandon first; a probe's park count
-         * goes back nowhere here — its listener may already be gone, and
-         * the count dies with it. */
+         * dial reports through s_dial_abandon first; a probe's park gives
+         * back its listener reference last: the listener structs outlive
+         * this walk, and a closing one is freed by that release. */
         for (auto pre_conn = t->pre_conns; pre_conn; ) {
             auto next = pre_conn->next;
             if (pre_conn->kind == pre_conn_dial)
                 s_dial_abandon(&pre_conn->dial.seed, rc_closed);
             duct_events_unwatch(t->trunk.events, pre_conn->fd, nullptr);
             duct_sock_close(pre_conn->fd);
+            auto listener = pre_conn->kind == pre_conn_probe ? pre_conn->probe.listener : nullptr;
             s_pre_conn_free(t, pre_conn);
+            duct_do_if(listener, duct_listener_release_pre_conn_ref(listener));
             pre_conn = next;
         }
         /* Every conn drop above already discarded its own retry node; this

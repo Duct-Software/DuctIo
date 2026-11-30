@@ -25,6 +25,7 @@
 #include "duct.h"
 #include "duct_noise.h"
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 #include <stdatomic.h>
 
@@ -309,8 +310,10 @@ static const char *sc_lead(scenario_t scenario, duct_resolve_mode_t mode,
                            const duct_noise_static_slot_t *cli_slot)
 {
     s_reset();
-    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot },
-                     cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot };
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot,
+                                 .suite = t_noise_suite(t_noise_ikpsk2, false), .psk = t_noise_psk() },
+                     cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot,
+                                 .suite = t_noise_suite(t_noise_ikpsk2, false), .psk = t_noise_psk() };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) return "io create failed";
@@ -369,7 +372,8 @@ static duct_result_t s_dial_dead_port(duct_engine_t *io, duct_proto_t *proto, du
 /** @brief The prefix argument's bounds, answered where it is passed. */
 static const char *sc_args(const duct_noise_static_slot_t *cli_slot)
 {
-    duct_noise_cfg_t cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot };
+    duct_noise_cfg_t cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot,
+                                 .suite = t_noise_suite(t_noise_ikpsk2, false), .psk = t_noise_psk() };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) return "io create failed";
@@ -467,13 +471,14 @@ static const char *sc_plain(plain_t kind)
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
 
     uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
             cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ srv_priv, sizeof srv_priv },
             (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ cli_priv, sizeof cli_priv },
             (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "stream_lead: keypair generation failed\n");

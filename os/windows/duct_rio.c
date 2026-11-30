@@ -1,3 +1,14 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
+
+/** @file duct_rio.c
+ *  @brief Windows Registered I/O receive and send rings.
+ *
+ *  A listener's datagrams are posted with @c RIOReceiveEx and completed from
+ *  its completion queue. Sends are posted with @c RIOSendEx from the
+ *  listener's TX slots.
+ */
+
 #include "duct_rio.h"
 #include "duct_conn.h"
 #include "duct_conn_block.h"
@@ -108,8 +119,11 @@ struct duct_rio_rx {
     bool                closing;  /**< The owner let go: nothing is delivered or re-posted. */
 };
 
-/** @brief Pool hook: register a grown chunk as a RIO buffer, its id the cookie.
- *  Answers @c rc_again for a registration the system refuses, which a later take retries.
+/** @brief Register a grown pool chunk as a RIO buffer.
+ *  The buffer id is stored in @p cookie.
+ *  @param[out] cookie  Buffer id of a successful registration.
+ *  @retval rc_ok     The chunk is registered.
+ *  @retval rc_again  The system refused the registration.
  */
 static duct_result_t s_chunk_up(void *ctx, void *base, size_t bytes, uintptr_t *cookie)
 {
@@ -168,9 +182,10 @@ static inline RIO_CMSG_BUFFER *s_rx_ctl(duct_rio_rx_t *ring, unsigned i)
                                + (size_t)i * s_rx_ctl_cell);
 }
 
-/** @brief Segment size slot @p i's read reported, 0 for one that coalesced
- *  nothing. @c TotalLength is clamped to the cell, so a long answer never walks
- *  into the data cell. */
+/** @brief Segment size reported for descriptor @p i.
+ *  @c TotalLength is limited to the control cell, so the walk stays inside it.
+ *  @return The segment size. 0 when the read did not coalesce.
+ */
 static inline size_t s_rx_seg(duct_rio_rx_t *ring, unsigned i)
 {
     auto ctl = s_rx_ctl(ring, i);
@@ -191,7 +206,7 @@ void duct_rio_rx_arm(duct_rio_rx_t *ring, RIO_RQ rq)
     ring->rq = rq;
 }
 
-/** @brief Deregister the block and the private cells of @p ring, those that registered. */
+/** @brief Deregister @p ring's registered buffer and private cells. */
 static void s_rx_unregister(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_rio_rx_t *ring)
 {
     if (duct_rio_buf_ok(ring->cells_id))
@@ -288,9 +303,11 @@ void duct_rio_rx_destroy(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_rio_rx_t 
     duct_del(ring);
 }
 
-/** @brief Post one RIOReceiveEx for @p ring's slot @p i.
- *  The slot's control cell restarts at @c TotalLength 0, so a completion that
- *  carries no cmsg reads as uncoalesced. */
+/** @brief Post one @c RIOReceiveEx for descriptor @p i.
+ *  The control cell's @c TotalLength is set to 0 before the post. A completion
+ *  with no control message then reads as an uncoalesced datagram.
+ *  @return true when @c RIOReceiveEx accepts the post.
+ */
 static bool s_rx_post(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_rio_rx_t *ring, unsigned i)
 {
     auto desc = &duct_at(ring->slots)[i];
@@ -309,10 +326,11 @@ static bool s_rx_post(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_rio_rx_t *ri
         &ctl_buf, nullptr, 0u, desc);
 }
 
-/** @brief Post from @p ring's free stack until it empties or the OS refuses.
- *  The pop happens only on a true RIOReceiveEx, so a refused post leaves its
- *  slot where it was and the next refill retries it.
- *  @return slots still unposted. */
+/** @brief Post receives from @p ring's free stack.
+ *  A descriptor is popped only after @c RIOReceiveEx accepts it. A refusal
+ *  leaves the descriptor on the stack for the next refill.
+ *  @return The number of descriptors still unposted.
+ */
 static unsigned s_rx_refill(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_rio_rx_t *ring)
 {
     while (ring->free_count) {

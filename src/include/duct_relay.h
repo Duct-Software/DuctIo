@@ -49,7 +49,7 @@ typedef struct duct_span          duct_span_t;
 #define duct_msg_sweep_io(X)                                              \
     X(attach_device) X(attach_fd) X(open_packet_fd) X(io_connect)         \
     X(dgram_hop) X(pre_parse) X(listener_register) X(listener_close)      \
-    X(listener_protos)
+    X(listener_protos) X(listener_pre_conn_ref)
 
 /** @brief Kinds the worker sweep gives back, each also the kind @c msg_kind_NAME. */
 #define duct_msg_sweep_ctrl(X)                                            \

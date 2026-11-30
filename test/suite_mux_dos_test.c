@@ -5,6 +5,7 @@
 #include "duct_seal_mux.h"
 #include "duct_crypto.h"
 #include "duct_core.h"
+#include "noise_test_suites.h"
 
 #if DUCT_TEST_WITH_OPENSSL
     #include "duct_crypto_ossl.h"
@@ -333,10 +334,17 @@ static const char *s_test_dos_and_table(bool mask_id)
         { .kex = &s_mux_kex, .flags = fl_nslot_static | fl_nslot_pre_resp },
     };
     const duct_noise_suite_t suites[4] = {
-        { .prog = duct_noise_prog_ikpsk2(), .n_slots = 2u, .slots = slots_pre, .hash = sha, .aead = &s_mux_aead },
-        { .prog = duct_noise_prog_nn(),     .n_slots = 1u, .slots = slots_nn,  .hash = sha, .aead = &s_mux_aead },
-        { .prog = duct_noise_prog_nx(),     .n_slots = 2u, .slots = slots_st,  .hash = sha, .aead = &s_mux_aead },
-        { .prog = duct_noise_prog_xkpsk3(), .n_slots = 2u, .slots = slots_pre, .hash = sha, .aead = &s_mux_aead },
+        { .prog = duct_noise_prog_ikpsk2(), .rekey_prog = duct_noise_prog_ikpsk2(),
+          .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+          .n_slots = 2u, .slots = slots_pre, .hash = sha, .aead = &s_mux_aead },
+        { .prog = t_prog_nn(), .rekey_prog = t_rekey_psk2(),
+          .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+          .n_slots = 1u, .slots = slots_nn, .hash = sha, .aead = &s_mux_aead },
+        { .prog = t_prog_nx(), .rekey_prog = t_prog_nx(), .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+          .n_slots = 2u, .slots = slots_st, .hash = sha, .aead = &s_mux_aead },
+        { .prog = duct_noise_prog_xkpsk3(), .rekey_prog = duct_noise_prog_ikpsk2(),
+          .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+          .n_slots = 2u, .slots = slots_pre, .hash = sha, .aead = &s_mux_aead },
     };
     const uint16_t ids[4] = { 0x1001u, 0x2002u, 0x3003u, 0x4004u };
 
@@ -349,7 +357,7 @@ static const char *s_test_dos_and_table(bool mask_id)
     duct_seal_mux_entry_t cli_entries[4] = {};
 
     for (unsigned i = 0u; i < 4u; ++i) {
-        if (!duct_noise_vtbl_for_suite(&vts[i], &suites[i], seal_framing_stream, 0u))
+        if (!t_vtbl_for_suite(&vts[i], &suites[i], seal_framing_stream, 0u))
             return "noise vtbl create failed";
         srv_cfgs[i].suite = suites[i];
         srv_cfgs[i].psk   = (duct_view_cu8){ psk, sizeof psk };
@@ -457,12 +465,12 @@ static const char *s_test_dos_and_table(bool mask_id)
         { .kex = &s_mux_kex, .flags = fl_nslot_static },
     };
     const duct_noise_suite_t sf_suite = {
-        .prog = duct_noise_prog_nx(), .n_slots = 2u, .slots = sf_slots,
+        .prog = t_prog_nx(), .rekey_prog = t_prog_nx(), .n_slots = 2u, .slots = sf_slots,
         .hash = sha, .aead = &s_mux_aead,
         .fmt = { .hs_codec = duct_noise_hs_len2_be(), .tp_codec = duct_noise_tp_enc_len2_le(), .mask_mode = noise_mask_none },
     };
     duct_seal_engine_vtbl_t sf_nv;
-    if (!duct_noise_vtbl_for_suite(&sf_nv, &sf_suite, seal_framing_stream, 0u)) {
+    if (!t_vtbl_for_suite(&sf_nv, &sf_suite, seal_framing_stream, 0u)) {
         err = "sf noise vtbl failed";
         goto out;
     }
@@ -520,14 +528,17 @@ static const char *s_test_retire_and_lifetime(void)
         { .kex = &s_mux_kex, .flags = fl_nslot_static },
     };
     const duct_noise_suite_t s_nn = {
-        .prog = duct_noise_prog_nn(), .n_slots = 1u, .slots = r_slots_nn, .hash = sha, .aead = &s_mux_aead,
+        .prog = t_prog_nn(), .rekey_prog = t_rekey_psk2(),
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+        .n_slots = 1u, .slots = r_slots_nn, .hash = sha, .aead = &s_mux_aead,
     };
     const duct_noise_suite_t s_nx = {
-        .prog = duct_noise_prog_nx(), .n_slots = 2u, .slots = r_slots_nx, .hash = sha, .aead = &s_mux_aead,
+        .prog = t_prog_nx(), .rekey_prog = t_prog_nx(), .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+        .n_slots = 2u, .slots = r_slots_nx, .hash = sha, .aead = &s_mux_aead,
     };
     duct_seal_engine_vtbl_t vt_nn, vt_nx;
-    if (!duct_noise_vtbl_for_suite(&vt_nn, &s_nn, seal_framing_stream, 0u)
-        || !duct_noise_vtbl_for_suite(&vt_nx, &s_nx, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt_nn, &s_nn, seal_framing_stream, 0u)
+        || !t_vtbl_for_suite(&vt_nx, &s_nx, seal_framing_stream, 0u))
         return "retire vtbl create failed";
 
     const duct_noise_static_slot_t nx_slot = {
@@ -676,10 +687,12 @@ static const char *s_test_hub_hotswap_mt(void)
         { .kex = &s_mux_kex, .flags = fl_nslot_none },
     };
     const duct_noise_suite_t su = {
-        .prog = duct_noise_prog_nn(), .n_slots = 1u, .slots = h_slots, .hash = sha, .aead = &s_mux_aead,
+        .prog = t_prog_nn(), .rekey_prog = t_rekey_psk2(),
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+        .n_slots = 1u, .slots = h_slots, .hash = sha, .aead = &s_mux_aead,
     };
     duct_seal_engine_vtbl_t nvt;
-    if (!duct_noise_vtbl_for_suite(&nvt, &su, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&nvt, &su, seal_framing_stream, 0u))
         return "hub vtbl create failed";
     duct_noise_cfg_t base_cfg = { .suite = su };
 
@@ -757,12 +770,14 @@ static const char *s_test_mux_vtbl_budgets(void)
         { .kex = &s_mux_kex, .flags = fl_nslot_none },
     };
     const duct_noise_suite_t sf_suite = {
-        .prog = duct_noise_prog_nn(), .n_slots = 1u, .slots = b_slots,
+        .prog = t_prog_nn(), .rekey_prog = t_rekey_psk2(),
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
+        .n_slots = 1u, .slots = b_slots,
         .hash = sha, .aead = &s_mux_aead,
         .fmt = { .hs_codec = duct_noise_hs_len2_be(), .tp_codec = duct_noise_tp_enc_len2_le(), .mask_mode = noise_mask_none },
     };
     duct_seal_engine_vtbl_t sf_nv;
-    if (!duct_noise_vtbl_for_suite(&sf_nv, &sf_suite, seal_framing_stream, 1024u))
+    if (!t_vtbl_for_suite(&sf_nv, &sf_suite, seal_framing_stream, 1024u))
         return "budget noise vtbl create failed";
 
     uint8_t hello[640];

@@ -8,6 +8,7 @@
  *  equal the generated one.
  */
 
+#include "duct_crypto_ossl.h"
 #include "duct_noise.h"
 
 #include <stdio.h>
@@ -18,13 +19,13 @@
 static const char *sc_from_priv(void)
 {
     uint8_t m_priv[duct_noise_key_size] = {}, m_pub[duct_noise_key_size] = {};
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ m_priv, sizeof m_priv }, (duct_view_u8){ m_pub, sizeof m_pub },
             (duct_view_u8){}))
         return "keypair generation failed";
 
     uint8_t d_pub[duct_noise_key_size] = {}, d_wire[duct_noise_key_size] = {};
-    if (!duct_noise_keypair_from_priv_for(duct_noise_kex_default(),
+    if (!duct_noise_keypair_from_priv_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_cu8){ m_priv, sizeof m_priv }, (duct_view_u8){ d_pub, sizeof d_pub },
             (duct_view_u8){ d_wire, sizeof d_wire }))
         return "keypair from a raw private key failed";
@@ -32,10 +33,14 @@ static const char *sc_from_priv(void)
         return "the keypair from the raw private key is not the generated one";
 
     /* Short slice must be rejected safely rather than writing past bounds. */
-    if (duct_noise_keypair_generate_for(nullptr,
+    if (duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ m_priv, sizeof m_priv - 1u }, (duct_view_u8){ d_pub, sizeof d_pub },
             (duct_view_u8){}))
         return "short priv slice accepted";
+    if (duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ m_priv, sizeof m_priv }, (duct_view_u8){ d_pub, sizeof d_pub },
+            (duct_view_u8){}))
+        return "a null kex generated a pair";
     return nullptr;
 }
 

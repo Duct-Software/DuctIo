@@ -48,7 +48,12 @@ typedef struct {
     uint8_t pub[duct_noise_key_size];
 } kat_keypair_t;
 
-static duct_noise_hs_t *s_kat_hs_create(duct_noise_pattern_t pattern,
+static const duct_noise_prog_t *s_prog_of(const char *name)
+{
+    return strcmp(name, "XKpsk3") == 0 ? duct_noise_prog_xkpsk3() : duct_noise_prog_ikpsk2();
+}
+
+static duct_noise_hs_t *s_kat_hs_create(const duct_noise_prog_t *prog,
                                         const kat_keypair_t *ls,
                                         const uint8_t rs_pub[32],
                                         const uint8_t psk[32],
@@ -60,15 +65,25 @@ static duct_noise_hs_t *s_kat_hs_create(duct_noise_pattern_t pattern,
         g_kat_kex = *duct_crypto_kex_ossl_x25519();
         g_kat_kex.keygen = s_kat_keygen;
     }
+    static const uint8_t psk_lens[] = { 32u };
     const duct_noise_slot_spec_t slots[2] = {
-        duct_noise_slot(&g_kat_kex, fl_nslot_none),
-        duct_noise_slot(duct_crypto_kex_ossl_x25519(), fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&g_kat_kex, fl_nslot_none),
+        duct_noise_slot_kex(duct_crypto_kex_ossl_x25519(), fl_nslot_static | fl_nslot_pre_resp),
     };
     const duct_noise_suite_t suite = {
-        .pattern = pattern,
-        .n_slots = 2u,
-        .slots   = slots,
-        .prog    = pattern == noise_pattern_xkpsk3 ? duct_noise_prog_xkpsk3() : duct_noise_prog_ikpsk2(),
+        .hash        = duct_crypto_hash_ossl_blake2s(),
+        .aead        = duct_crypto_aead_ossl_chachapoly(),
+        .n_psk_slots = 1u,
+        .psk_lens    = psk_lens,
+        .fmt     = {
+            .hs_codec  = duct_noise_hs_len2_be(),
+            .tp_codec  = duct_noise_tp_len2_be_ctr8(),
+            .mask_mode = noise_mask_ephemeral,
+        },
+        .n_slots    = 2u,
+        .slots      = slots,
+        .prog       = prog,
+        .rekey_prog = duct_noise_prog_ikpsk2(),
     };
     const duct_noise_static_slot_t st = {
         .priv       = { .data = ls->priv, .size = duct_noise_key_size },
@@ -191,7 +206,7 @@ static void s_expect_message(const char *name, const uint8_t *got, const uint8_t
 
 /** @brief The two ends of a run: what they are given, and the bytes they write. */
 typedef struct {
-    duct_noise_pattern_t    pattern;
+    const duct_noise_prog_t *prog;
     kat_keypair_t           ki,
                             kr;
     const uint8_t          *psk;
@@ -277,7 +292,7 @@ static const char *s_xk_messages(kat_t *k)
  *  @return the text of the first step that failed, nullptr when all passed. */
 static const char *s_handshake(kat_t *k)
 {
-    auto err = k->pattern == noise_pattern_ikpsk2 ? s_ik_messages(k) : s_xk_messages(k);
+    auto err = k->prog == duct_noise_prog_ikpsk2() ? s_ik_messages(k) : s_xk_messages(k);
     if (err)
         return err;
     uint8_t exporter_r[sizeof k->exporter];
@@ -304,17 +319,18 @@ static const char *s_run(kat_t *k)
     s_fill(sizeof si, si, 0x01u);
     s_fill(sizeof sr, sr, 0x21u);
     s_fill(sizeof psk, psk, 0xa1u);
-    if (!duct_noise_keypair_from_priv_for(nullptr,
+    if (!duct_noise_keypair_from_priv_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_cu8){ si, sizeof si },
             (duct_view_u8){ k->ki.pub, sizeof k->ki.pub }, (duct_view_u8){})
-        || !duct_noise_keypair_from_priv_for(nullptr,
+        || !duct_noise_keypair_from_priv_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_cu8){ sr, sizeof sr },
             (duct_view_u8){ k->kr.pub, sizeof k->kr.pub }, (duct_view_u8){}))
         return "static keys failed";
     memcpy(k->ki.priv, si, sizeof k->ki.priv);
     memcpy(k->kr.priv, sr, sizeof k->kr.priv);
-    k->hi = s_kat_hs_create(noise_pattern_ikpsk2, &k->ki, k->kr.pub, psk, true, (duct_view_cu8){});
-    k->hr = s_kat_hs_create(noise_pattern_ikpsk2, &k->kr, nullptr, psk, false, (duct_view_cu8){});
+    k->prog = duct_noise_prog_ikpsk2();
+    k->hi = s_kat_hs_create(k->prog, &k->ki, k->kr.pub, psk, true, (duct_view_cu8){});
+    k->hr = s_kat_hs_create(k->prog, &k->kr, nullptr, psk, false, (duct_view_cu8){});
     if (!k->hi || !k->hr)
         return "handshake state failed";
 
@@ -389,10 +405,10 @@ static const char *s_run_vector(kat_t *k, const vector_t *v)
     g_minted = 0u;
     memcpy(g_ephemeral[0], v->init_ephemeral, duct_noise_key_size);
     memcpy(g_ephemeral[1], v->resp_ephemeral, duct_noise_key_size);
-    if (!duct_noise_keypair_from_priv_for(nullptr,
+    if (!duct_noise_keypair_from_priv_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_cu8){ v->init_static, duct_noise_key_size },
             (duct_view_u8){ k->ki.pub, sizeof k->ki.pub }, (duct_view_u8){})
-        || !duct_noise_keypair_from_priv_for(nullptr,
+        || !duct_noise_keypair_from_priv_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_cu8){ v->resp_static, duct_noise_key_size },
             (duct_view_u8){ k->kr.pub, sizeof k->kr.pub }, (duct_view_u8){})
         || memcmp(k->kr.pub, v->resp_static_pub, sizeof k->kr.pub) != 0)
@@ -400,10 +416,10 @@ static const char *s_run_vector(kat_t *k, const vector_t *v)
     memcpy(k->ki.priv, v->init_static, sizeof k->ki.priv);
     memcpy(k->kr.priv, v->resp_static, sizeof k->kr.priv);
     duct_view_cu8 prologue = s_cbytes(v->prologue_len, v->prologue);
-    k->pattern = v->pattern;
+    k->prog = s_prog_of(v->prog_name);
     k->psk = v->psk;
-    k->hi = s_kat_hs_create(v->pattern, &k->ki, k->kr.pub, v->psk, true, prologue);
-    k->hr = s_kat_hs_create(v->pattern, &k->kr, nullptr, v->psk, false, prologue);
+    k->hi = s_kat_hs_create(k->prog, &k->ki, k->kr.pub, v->psk, true, prologue);
+    k->hr = s_kat_hs_create(k->prog, &k->kr, nullptr, v->psk, false, prologue);
     if (!k->hi || !k->hr)
         return "handshake state failed";
     for (unsigned i = 0u; i < v->handshake_messages; ++i)

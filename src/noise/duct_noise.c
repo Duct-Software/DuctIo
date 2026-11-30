@@ -17,130 +17,30 @@
 #include <stdio.h>
 #include <string.h>
 
-DUCT_NOISE_DEF_PROG(s_prog_ikpsk2, "IKpsk2", 2u, true,
-    duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-    duct_noise_op(noise_op_dh,      0u, 1u),
-    duct_noise_op(noise_op_static,  1u, fl_op_none),
-    duct_noise_op(noise_op_dh,      1u, 1u),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-    duct_noise_op(noise_op_dh,      0u, 0u),
-    duct_noise_op(noise_op_dh,      1u, 0u),
-    duct_noise_op(noise_op_psk,     0u, fl_op_psk_dynamic),
-    duct_noise_op(noise_op_msg_end, 0u, 0u));
+#define s_tokens_ikpsk2(T)                                                                         \
+    T(noise_op_ephem, 0u, fl_op_mix_key) T(noise_op_dh, 0u, 1u) T(noise_op_static, 1u, fl_op_none) \
+    T(noise_op_dh, 1u, 1u) T(noise_op_msg_end, 0u, 0u)                                           \
+    T(noise_op_ephem, 0u, fl_op_mix_key) T(noise_op_dh, 0u, 0u) T(noise_op_dh, 1u, 0u)            \
+    T(noise_op_psk, 0u, fl_op_psk_dynamic) T(noise_op_msg_end, 0u, 0u)
+#define s_tokens_xkpsk3(T)                                                                         \
+    T(noise_op_ephem, 0u, fl_op_mix_key) T(noise_op_dh, 0u, 1u) T(noise_op_msg_end, 0u, 0u)      \
+    T(noise_op_ephem, 0u, fl_op_mix_key) T(noise_op_dh, 0u, 0u) T(noise_op_msg_end, 0u, 0u)      \
+    T(noise_op_static, 1u, fl_op_none) T(noise_op_dh, 1u, 0u) T(noise_op_admit_peer, 2u, 0u)     \
+    T(noise_op_psk, 0u, fl_op_psk_dynamic) T(noise_op_msg_end, 0u, 0u)
 
-DUCT_NOISE_DEF_PROG(s_prog_xkpsk3, "XKpsk3", 3u, true,
-    duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-    duct_noise_op(noise_op_dh,      0u, 1u),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-    duct_noise_op(noise_op_dh,      0u, 0u),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_static,  1u, fl_op_none),
-    duct_noise_op(noise_op_dh,      1u, 0u),
-    duct_noise_op(noise_op_admit_peer, 2u, 0u),
-    duct_noise_op(noise_op_psk,     0u, fl_op_psk_dynamic),
-    duct_noise_op(noise_op_msg_end, 0u, 0u));
+DUCT_NOISE_PUBLISH_HANDSHAKE(ikpsk2, "IKpsk2", s_tokens_ikpsk2);
+DUCT_NOISE_PUBLISH_HANDSHAKE(xkpsk3, "XKpsk3", s_tokens_xkpsk3);
+#undef s_tokens_ikpsk2
+#undef s_tokens_xkpsk3
 
-DUCT_NOISE_DEF_PROG(s_prog_xxpsk3, "XXpsk3", 3u, true,
-    duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-    duct_noise_op(noise_op_dh,      0u, 0u),
-    duct_noise_op(noise_op_static,  1u, fl_op_none),
-    duct_noise_op(noise_op_dh,      0u, 1u),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_static,  1u, fl_op_none),
-    duct_noise_op(noise_op_dh,      1u, 0u),
-    duct_noise_op(noise_op_admit_peer, 2u, 0u),
-    duct_noise_op(noise_op_psk,     0u, fl_op_psk_dynamic),
-    duct_noise_op(noise_op_msg_end, 0u, 0u));
-
-DUCT_NOISE_DEF_PROG(s_prog_nx, "NX", 2u, false,
-    duct_noise_op(noise_op_ephem,   0u, fl_op_none),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_ephem,   0u, fl_op_none),
-    duct_noise_op(noise_op_dh,      0u, 0u),
-    duct_noise_op(noise_op_static,  1u, fl_op_none),
-    duct_noise_op(noise_op_dh,      0u, 1u),
-    duct_noise_op(noise_op_msg_end, 0u, 0u));
-
-DUCT_NOISE_DEF_PROG(s_prog_xx, "XX", 3u, false,
-    duct_noise_op(noise_op_ephem,   0u, fl_op_none),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_ephem,   0u, fl_op_none),
-    duct_noise_op(noise_op_dh,      0u, 0u),
-    duct_noise_op(noise_op_static,  1u, fl_op_none),
-    duct_noise_op(noise_op_dh,      0u, 1u),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_static,  1u, fl_op_none),
-    duct_noise_op(noise_op_dh,      1u, 0u),
-    duct_noise_op(noise_op_msg_end, 0u, 0u));
-
-DUCT_NOISE_DEF_PROG(s_prog_nn, "NN", 2u, false,
-    duct_noise_op(noise_op_ephem,   0u, fl_op_none),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_ephem,   0u, fl_op_none),
-    duct_noise_op(noise_op_dh,      0u, 0u),
-    duct_noise_op(noise_op_msg_end, 0u, 0u));
-
-DUCT_NOISE_DEF_PROG(s_prog_ikhfspsk2, "IKhfspsk2", 2u, true,
-    duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-    duct_noise_op(noise_op_ephem,   2u, fl_op_none),
-    duct_noise_op(noise_op_dh,      0u, 1u),
-    duct_noise_op(noise_op_static,  1u, fl_op_none),
-    duct_noise_op(noise_op_dh,      1u, 1u),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-    duct_noise_op(noise_op_dh,      0u, 0u),
-    duct_noise_op(noise_op_dh,      1u, 0u),
-    duct_noise_op(noise_op_kem,     2u, fl_op_none),
-    duct_noise_op(noise_op_psk,     0u, fl_op_psk_dynamic),
-    duct_noise_op(noise_op_msg_end, 0u, 0u));
-
-DUCT_NOISE_DEF_PROG(s_prog_kem_ikpsk2, "IKkempsk2", 2u, true,
-    duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-    duct_noise_op(noise_op_kem,     1u, fl_op_none),
-    duct_noise_op(noise_op_static,  1u, fl_op_none),
-    duct_noise_op(noise_op_msg_end, 0u, 0u),
-    duct_noise_op(noise_op_kem,     0u, fl_op_none),
-    duct_noise_op(noise_op_kem,     1u, fl_op_none),
-    duct_noise_op(noise_op_psk,     0u, fl_op_psk_dynamic),
-    duct_noise_op(noise_op_msg_end, 0u, 0u));
-
-#define DUCT_NOISE_PROGS_X(X) \
-    X(ikpsk2) X(xkpsk3) X(xxpsk3) X(nx) X(xx) X(nn) X(ikhfspsk2) X(kem_ikpsk2)
-
-#define s_prog_getter(id_) \
-    const duct_noise_prog_t *duct_noise_prog_##id_(void) { return &s_prog_##id_; }
-DUCT_NOISE_PROGS_X(s_prog_getter)
-#undef s_prog_getter
-
-static const duct_crypto_hash_t *s_default_hash(void)
+const duct_noise_prog_t *duct_noise_prog_ikpsk2(void)
 {
-#if DUCT_BUILD_WITH_OPENSSL
-    return duct_crypto_hash_ossl_blake2s();
-#else
-    return duct_crypto_hash_sha256_builtin();
-#endif
+    return &duct_noise_ikpsk2;
 }
 
-static const duct_crypto_aead_t *s_default_aead(void)
+const duct_noise_prog_t *duct_noise_prog_xkpsk3(void)
 {
-#if DUCT_BUILD_WITH_OPENSSL
-    return duct_crypto_aead_ossl_chachapoly();
-#else
-    return nullptr;
-#endif
-}
-
-static const duct_crypto_kex_t *s_default_kex(void)
-{
-#if DUCT_BUILD_WITH_OPENSSL
-    return duct_crypto_kex_ossl_x25519();
-#else
-    return nullptr;
-#endif
+    return &duct_noise_xkpsk3;
 }
 
 duct_zero_regs static bool s_is_all_zero(size_t n, const uint8_t *p)
@@ -504,7 +404,6 @@ typedef struct {
     duct_noise_transport_flags_t  transport_flags;
     duct_noise_rekey_flags_t      rekey_flags;
     uint8_t                       n_psk_slots;
-    uint8_t                       psk_len;
 } s_suite_meta_t;
 
 static bool s_resolve_core_meta(const s_suite_meta_t *m, duct_seal_framing_t framing,
@@ -516,11 +415,10 @@ static bool s_resolve_core_meta(const s_suite_meta_t *m, duct_seal_framing_t fra
                                   "framing must be seal_framing_stream or seal_framing_datagram"));
     bool dgram = framing == seal_framing_datagram;
 
-    auto hash = m->hash ? m->hash : s_default_hash();
-    auto aead = m->aead ? m->aead : s_default_aead();
+    auto hash = m->hash;
+    auto aead = m->aead;
     duct_do_if(!hash || !aead,
-               return s_diag_fail(diag, rc_not_supported, -1, -1, 0u,
-                                  "missing hash or aead (no OpenSSL default available)"));
+               return s_diag_fail(diag, rc_invalid_arg, -1, -1, 0u, "missing hash or aead"));
     bool has_kdf = hash->hmac != nullptr || hash->xof != nullptr;
     duct_do_if(!hash->name || !hash->hash || !has_kdf
                || hash->hash_len == 0u || hash->hash_len > duct_crypto_max_hash_size,
@@ -551,10 +449,8 @@ static bool s_resolve_core_meta(const s_suite_meta_t *m, duct_seal_framing_t fra
     duct_do_if(bad_rk,
                return s_diag_fail(diag, rc_invalid_arg, -1, -1, 0u, "unknown rekey_flags bits"));
 
-    auto hc = m->fmt.hs_codec ? m->fmt.hs_codec
-                              : (dgram ? duct_noise_hs_dgram_frag() : duct_noise_hs_len2_be());
-    auto tc = m->fmt.tp_codec ? m->fmt.tp_codec
-                              : (dgram ? duct_noise_tp_dgram_ctr4() : duct_noise_tp_len2_be_ctr8());
+    auto hc = m->fmt.hs_codec;
+    auto tc = m->fmt.tp_codec;
     bool codecs_ok = hc && hc->name && hc->tx_step && hc->rx_step && hc->wire_max
                   && tc && tc->name && tc->overhead && tc->seal && tc->unseal_step
                   && m->fmt.mask_mode < noise_mask_mode_count;
@@ -580,21 +476,14 @@ static bool s_resolve_core_meta(const s_suite_meta_t *m, duct_seal_framing_t fra
 
     uint8_t n_psk_slots = m->n_psk_slots;
     uint8_t psk_lens[duct_noise_max_psk_slots] = {};
-    if (n_psk_slots == 0u) {
-        n_psk_slots = 1u;
-        psk_lens[0] = m->psk_len ? m->psk_len : (uint8_t)duct_noise_key_size;
-        duct_do_if(psk_lens[0] > duct_noise_max_psk_len,
-                   return s_diag_fail(diag, rc_invalid_arg, 0, -1, 0u, "psk_len exceeds max"));
-    } else {
-        duct_do_if(n_psk_slots > duct_noise_max_psk_slots || !m->psk_lens,
-                   return s_diag_fail(diag, rc_invalid_arg, -1, -1, 0u,
-                                      "n_psk_slots invalid or psk_lens null"));
-        for (uint8_t pi = 0u; pi < n_psk_slots; ++pi) {
-            psk_lens[pi] = m->psk_lens[pi] ? m->psk_lens[pi] : (uint8_t)duct_noise_key_size;
-            duct_do_if(psk_lens[pi] > duct_noise_max_psk_len,
-                       return s_diag_fail(diag, rc_invalid_arg, (int8_t)pi, -1, 0u,
-                                          "psk_lens[slot] exceeds max"));
-        }
+    duct_do_if(n_psk_slots > duct_noise_max_psk_slots || (n_psk_slots != 0u && !m->psk_lens),
+               return s_diag_fail(diag, rc_invalid_arg, -1, -1, 0u,
+                                  "n_psk_slots invalid or psk_lens null"));
+    for (uint8_t pi = 0u; pi < n_psk_slots; ++pi) {
+        psk_lens[pi] = m->psk_lens[pi];
+        duct_do_if(psk_lens[pi] == 0u || psk_lens[pi] > duct_noise_max_psk_len,
+                   return s_diag_fail(diag, rc_invalid_arg, (int8_t)pi, -1, 0u,
+                                      "psk_lens[slot] is zero or exceeds max"));
     }
 
     *out = (duct_noise_suite_res_t){
@@ -612,36 +501,6 @@ static bool s_resolve_core_meta(const s_suite_meta_t *m, duct_seal_framing_t fra
     return true;
 }
 
-static void s_finish_stream_hs_codec(bool dgram, const duct_noise_hs_codec_t *user_hc,
-                                     duct_noise_suite_res_t *res)
-{
-    if (!dgram && user_hc == nullptr) {
-        size_t pri_max = 0u;
-        for (unsigned m = 0u; m < res->primary.n_msgs; ++m)
-            pri_max = duct_max(pri_max, duct_noise_prog_msg_size_for(res, &res->primary, m));
-        for (unsigned m = 0u; m < res->rekey.n_msgs; ++m)
-            pri_max = duct_max(pri_max, duct_noise_prog_msg_size_for(res, &res->rekey, m));
-        if (pri_max > duct_noise_pdu_ct_max)
-            res->fmt.hs_codec = duct_noise_hs_stream_chunk();
-    }
-}
-
-typedef struct {
-    const duct_noise_prog_t *prog;
-    const duct_noise_prog_t *rekey_prog;
-    uint8_t                  n_slots;
-    duct_noise_slot_flags_t  slot_flags[2];
-} s_builtin_pattern_t;
-
-static const s_builtin_pattern_t s_builtin_patterns[noise_pattern_count] = {
-    [noise_pattern_ikpsk2] = { &s_prog_ikpsk2, nullptr,       2u, { fl_nslot_none, fl_nslot_static | fl_nslot_pre_resp } },
-    [noise_pattern_xkpsk3] = { &s_prog_xkpsk3, &s_prog_ikpsk2, 2u, { fl_nslot_none, fl_nslot_static | fl_nslot_pre_resp } },
-    [noise_pattern_xxpsk3] = { &s_prog_xxpsk3, nullptr,       2u, { fl_nslot_none, fl_nslot_static } },
-    [noise_pattern_nx]     = { &s_prog_nx,     nullptr,       2u, { fl_nslot_none, fl_nslot_static } },
-    [noise_pattern_xx]     = { &s_prog_xx,     nullptr,       2u, { fl_nslot_none, fl_nslot_static } },
-    [noise_pattern_nn]     = { &s_prog_nn,     nullptr,       1u, { fl_nslot_none, fl_nslot_none } },
-};
-
 static bool s_prog_rekey_eligible(const duct_noise_prog_res_t *prog, uint8_t pre_r)
 {
     return prog->n_msgs >= 2u
@@ -657,67 +516,39 @@ bool duct_noise_suite_resolve_diag(const duct_noise_suite_t *suite, duct_seal_fr
         *out_diag = (duct_noise_diag_t){ .code = rc_ok, .slot = -1, .step = -1 };
     duct_do_if(!out,
                return s_diag_fail(out_diag, rc_invalid_arg, -1, -1, 0u, "out suite buffer is null"));
+    duct_do_if(!suite,
+               return s_diag_fail(out_diag, rc_invalid_arg, -1, -1, 0u, "suite is null"));
 
-    const duct_noise_suite_t empty = {};
-    const duct_noise_suite_t *s = suite ? suite : &empty;
     const s_suite_meta_t meta = {
-        .hash            = s->hash,
-        .aead            = s->aead,
-        .psk_lens        = s->psk_lens,
-        .fmt             = s->fmt,
-        .transport_flags = s->transport_flags,
-        .rekey_flags     = s->rekey_flags,
-        .n_psk_slots     = s->n_psk_slots,
-        .psk_len         = s->psk_len,
+        .hash            = suite->hash,
+        .aead            = suite->aead,
+        .psk_lens        = suite->psk_lens,
+        .fmt             = suite->fmt,
+        .transport_flags = suite->transport_flags,
+        .rekey_flags     = suite->rekey_flags,
+        .n_psk_slots     = suite->n_psk_slots,
     };
     duct_noise_suite_res_t res = {};
     bool meta_ok = s_resolve_core_meta(&meta, framing, &res, out_diag);
     duct_do_if(!meta_ok, return false);
 
-    const duct_noise_prog_t *pri_prog = s->prog;
-    const duct_noise_prog_t *rek_prog = s->rekey_prog;
-    size_t n_slots = s->n_slots;
-    const duct_noise_slot_spec_t *slots = s->slots;
-    duct_noise_slot_spec_t def_slots[2];
-
-    if (!pri_prog) {
-        duct_do_if(s->pattern >= noise_pattern_count,
-                   return s_diag_fail(out_diag, rc_invalid_arg, -1, -1, 0u,
-                                      "built-in pattern enum out of range"));
-        const auto bp = &s_builtin_patterns[s->pattern];
-        pri_prog = bp->prog;
-        if (!slots && n_slots == 0u) {
-            const duct_crypto_kex_t *dk = s_default_kex();
-            duct_do_if(!dk,
-                       return s_diag_fail(out_diag, rc_not_supported, 0, -1, 0u,
-                                          "no built-in KEX without OpenSSL; provide explicit slots"));
-            n_slots = bp->n_slots;
-            for (size_t i = 0u; i < n_slots; ++i)
-                def_slots[i] = duct_noise_slot_kex(dk, bp->slot_flags[i]);
-            slots = def_slots;
-        }
-        if (!rek_prog)
-            rek_prog = bp->rekey_prog;
-    }
-
     uint8_t pre_i = 0u, pre_r = 0u;
-    bool slots_ok = s_slots_validate(n_slots, slots, &res, &pre_i, &pre_r, out_diag);
+    bool slots_ok = s_slots_validate(suite->n_slots, suite->slots, &res, &pre_i, &pre_r, out_diag);
     duct_do_if(!slots_ok, return false);
-    bool p_ok = s_prog_validate_and_copy(&res, pre_i, pre_r, pri_prog, &res.primary, out_diag);
+    duct_do_if(!suite->rekey_prog,
+               return s_diag_fail(out_diag, rc_invalid_arg, -1, -1, 0u, "rekey_prog is required"));
+    bool p_ok = s_prog_validate_and_copy(&res, pre_i, pre_r, suite->prog, &res.primary, out_diag);
     duct_do_if(!p_ok, return false);
+    bool r_ok = s_prog_validate_and_copy(&res, pre_i, pre_r, suite->rekey_prog, &res.rekey, out_diag);
+    duct_do_if(!r_ok, return false);
+    bool r_auth = s_prog_rekey_eligible(&res.rekey, pre_r);
+    duct_do_if(!r_auth,
+               return s_diag_fail(out_diag, rc_invalid_arg, -1, -1, 0u,
+                                  "rekey_prog must have >= 2 msgs with authentication (pre_resp/static/psk)"));
+    duct_do_if((res.primary.has_psk || res.rekey.has_psk) && res.n_psk_slots == 0u,
+               return s_diag_fail(out_diag, rc_invalid_arg, 0, -1, 0u,
+                                  "a program mixing a PSK needs n_psk_slots >= 1"));
 
-    if (rek_prog) {
-        bool r_ok = s_prog_validate_and_copy(&res, pre_i, pre_r, rek_prog, &res.rekey, out_diag);
-        duct_do_if(!r_ok, return false);
-        bool r_auth = s_prog_rekey_eligible(&res.rekey, pre_r);
-        duct_do_if(!r_auth,
-                   return s_diag_fail(out_diag, rc_invalid_arg, -1, -1, 0u,
-                                      "rekey_prog must have >= 2 msgs with authentication (pre_resp/static/psk)"));
-    } else if (s_prog_rekey_eligible(&res.primary, pre_r)) {
-        res.rekey = res.primary;
-    }
-
-    s_finish_stream_hs_codec(framing == seal_framing_datagram, s->fmt.hs_codec, &res);
     *out = res;
     return true;
 }
@@ -758,19 +589,6 @@ bool duct_noise_resolve_suite(duct_noise_resolved_t *out, const duct_noise_suite
                               duct_seal_framing_t framing)
 {
     return duct_noise_resolve_suite_diag(out, suite, framing, nullptr);
-}
-
-bool duct_noise_resolve_pattern_diag(duct_noise_resolved_t *out, duct_noise_pattern_t pattern,
-                                     duct_seal_framing_t framing, duct_noise_diag_t *out_diag)
-{
-    const duct_noise_suite_t suite = { .pattern = pattern };
-    return duct_noise_resolve_suite_diag(out, &suite, framing, out_diag);
-}
-
-bool duct_noise_resolve_pattern(duct_noise_resolved_t *out, duct_noise_pattern_t pattern,
-                                duct_seal_framing_t framing)
-{
-    return duct_noise_resolve_pattern_diag(out, pattern, framing, nullptr);
 }
 
 bool duct_noise_suite_warm_up(const duct_noise_suite_res_t *su)
@@ -1273,16 +1091,11 @@ s_dh_ss(duct_noise_hs_t *hs, uint8_t a, uint8_t b, uint8_t *out_ss)
     return ok;
 }
 
-const duct_crypto_kex_t *duct_noise_kex_default(void)
-{
-    return s_default_kex();
-}
-
 static bool s_kex_derive_keypair(const duct_crypto_kex_t *kex, bool from_priv,
                                duct_view_cu8 priv_in, duct_view_u8 priv_out,
                                duct_view_u8 pub, duct_view_u8 wire_pub)
 {
-    const duct_crypto_kex_t *k = kex ? kex : s_default_kex();
+    const duct_crypto_kex_t *k = kex;
     duct_do_if(!k || !pub.data || pub.size < k->pub_len, return false);
     if (from_priv) {
         bool ok_in = k->from_priv && priv_in.data && priv_in.size == k->priv_len;
@@ -1317,9 +1130,9 @@ duct_noise_keypair_from_priv_for(const duct_crypto_kex_t *kex,
 static const char s_mask_label[] = "duct handshake mask";
 
 duct_zero_regs bool
-duct_noise_ephemeral_mask_with(const duct_crypto_hash_t *hash, duct_view_cu8 mask_key,
-                               uint8_t msg, duct_view_cu8 tag,
-                               size_t mask_len, uint8_t out[static mask_len])
+duct_noise_ephemeral_mask(const duct_crypto_hash_t *hash, duct_view_cu8 mask_key,
+                          uint8_t msg, duct_view_cu8 tag,
+                          size_t mask_len, uint8_t out[static mask_len])
 {
     bool has_mac = hash->hmac != nullptr || hash->xof != nullptr;
     duct_do_if(!has_mac || !mask_key.data || !mask_key.size
@@ -1363,20 +1176,6 @@ duct_noise_ephemeral_mask_with(const duct_crypto_hash_t *hash, duct_view_cu8 mas
     return true;
 }
 
-duct_zero_regs bool
-duct_noise_ephemeral_mask(const uint8_t psk[static duct_noise_key_size], uint8_t msg,
-                          const uint8_t tag[static duct_noise_tag_size],
-                          uint8_t out[static duct_noise_key_size])
-{
-    auto hash = s_default_hash();
-    duct_do_if(!hash, return false);
-    return duct_noise_ephemeral_mask_with(hash,
-                                          (duct_view_cu8){ .data = psk, .size = duct_noise_key_size },
-                                          msg,
-                                          (duct_view_cu8){ .data = tag, .size = duct_noise_tag_size },
-                                          duct_noise_key_size, out);
-}
-
 duct_zero_regs static bool
 s_ephemeral_mask(const duct_noise_hs_t *hs, uint8_t which, size_t wlen, size_t msg_len,
                  const uint8_t msg[static msg_len], uint8_t ephemeral[static wlen])
@@ -1389,7 +1188,7 @@ s_ephemeral_mask(const duct_noise_hs_t *hs, uint8_t which, size_t wlen, size_t m
     duct_auto_del duct_ptr_t(uint8_t) heap_mask = nullptr;
     uint8_t *mask = duct_secret_scratch(wlen, sizeof stk, stk, &heap_mask);
     duct_do_if(!mask, return false);
-    bool ok = duct_noise_ephemeral_mask_with(hs->su.hash,
+    bool ok = duct_noise_ephemeral_mask(hs->su.hash,
                                              (duct_view_cu8){ .data = s_hs_mask_key_c(hs), .size = hs->mask_key_len },
                                              which,
                                              (duct_view_cu8){ .data = msg + msg_len - tlen, .size = tlen },
@@ -1587,7 +1386,9 @@ duct_noise_hs_create_for_suite(const duct_noise_suite_res_t *su_in,
         }
     }
 
-    duct_view_cu8 psk0 = (n_psks > 0u && psks) ? psks[0] : (duct_view_cu8){};
+    duct_view_cu8 psk0 = {};
+    for (size_t pi = 0u; psks && pi < n_psks && !(psk0.data && psk0.size); ++pi)
+        psk0 = psks[pi];
     bool has_mask = su.fmt.mask_mode == noise_mask_ephemeral;
     duct_view_cu8 mk_src = (mask_key.data != nullptr && mask_key.size != 0u) ? mask_key : psk0;
     if (mask_key.data != nullptr && mask_key.size != 0u)
@@ -2325,7 +2126,7 @@ duct_zero_regs bool
 duct_noise_derive(const duct_crypto_hash_t *hash, duct_view_cu8 key,
                   const char *label, duct_view_u8 out)
 {
-    auto h = hash ? hash : s_default_hash();
+    auto h = hash;
     duct_do_if(!h, return false);
     bool has_mac = h->hmac != nullptr || h->xof != nullptr;
     duct_do_if(!has_mac || !key.data || !key.size || !out.data || out.size == 0u, return false);

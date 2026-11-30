@@ -17,7 +17,7 @@
 #include "duct_vnet.h"
 #include "duct_wire.h"
 #include "duct_xport.h"
-#include "../pool/duct_block_pool.h"
+#include "duct_block_pool.h"
 
 #if DUCT_RUNTIME_STATS
 #include "duct_runtime_stats.h"

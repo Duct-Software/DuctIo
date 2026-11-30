@@ -7,6 +7,7 @@
 
 #if DUCT_TEST_WITH_OPENSSL
 #include "duct_crypto_ossl.h"
+#include "noise_test_suites.h"
 #endif
 
 #include <stdio.h>
@@ -366,9 +367,24 @@ fail:
     return 1;
 }
 
-static int s_test_noossl_default_hash_and_resolved(void)
+#define s_tokens_pub_ik(T)                                                                       \
+    T(noise_op_ephem, 0u, fl_op_none) T(noise_op_dh, 0u, 1u) T(noise_op_static, 1u, fl_op_none)  \
+    T(noise_op_dh, 1u, 1u) T(noise_op_admit_peer, 0xffu, fl_op_none)                              \
+    T(noise_op_admit_hello, 0u, fl_op_none) T(noise_op_msg_end, 0u, 0u)                           \
+    T(noise_op_ephem, 0u, fl_op_mix_key) T(noise_op_dh, 0u, 0u) T(noise_op_dh, 1u, 0u)            \
+    T(noise_op_psk, 0u, fl_op_psk_dynamic) T(noise_op_msg_end, 0u, 0u)
+#define s_tokens_bad_admit_wild(T)                                                               \
+    T(noise_op_ephem, 0u, fl_op_none) T(noise_op_admit_peer, 0xffu, fl_op_none)                   \
+    T(noise_op_static, 1u, fl_op_none) T(noise_op_dh, 1u, 1u) T(noise_op_msg_end, 0u, 0u)         \
+    T(noise_op_ephem, 0u, fl_op_none) T(noise_op_dh, 0u, 0u) T(noise_op_msg_end, 0u, 0u)
+#define s_tokens_bad_admit_mask(T)                                                               \
+    T(noise_op_ephem, 0u, fl_op_none) T(noise_op_admit_peer, 2u, fl_op_none)                      \
+    T(noise_op_static, 1u, fl_op_none) T(noise_op_dh, 1u, 1u) T(noise_op_msg_end, 0u, 0u)         \
+    T(noise_op_ephem, 0u, fl_op_none) T(noise_op_dh, 0u, 0u) T(noise_op_msg_end, 0u, 0u)
+
+static int s_test_hash_and_resolved(void)
 {
-    uint8_t k[32], d1[32], d2[32];
+    uint8_t k[32], d2[32];
     if (!duct_random_bytes(k, sizeof k)) { fprintf(stderr, "pub_api: rand k\n"); return 1; }
 #if DUCT_TEST_WITH_OPENSSL
     auto def_hash = duct_crypto_hash_ossl_blake2s();
@@ -376,43 +392,40 @@ static int s_test_noossl_default_hash_and_resolved(void)
     auto def_hash = duct_crypto_hash_sha256_builtin();
 #endif
     if (!def_hash) { fprintf(stderr, "pub_api: def_hash null\n"); return 1; }
-    if (!duct_noise_derive(nullptr, (duct_view_cu8){ k, sizeof k },
-                           "default-hash-test", (duct_view_u8){ d1, sizeof d1 })
+    if (duct_noise_derive(nullptr, (duct_view_cu8){ k, sizeof k },
+                          "default-hash-test", (duct_view_u8){ d2, sizeof d2 })
         || !duct_noise_derive(def_hash, (duct_view_cu8){ k, sizeof k },
-                              "default-hash-test", (duct_view_u8){ d2, sizeof d2 })
-        || memcmp(d1, d2, sizeof d1) != 0) {
-        fprintf(stderr, "pub_api: derive mismatch\n");
+                              "default-hash-test", (duct_view_u8){ d2, sizeof d2 })) {
+        fprintf(stderr, "pub_api: a null hash derived, or the named hash did not\n");
         return 1;
     }
 
-    DUCT_NOISE_DEF_PROG(pub_ik, "PublicIKpsk2", 2u, true,
-        duct_noise_op(noise_op_ephem,   0u, fl_op_none),
-        duct_noise_op(noise_op_dh,      0u, 1u),
-        duct_noise_op(noise_op_static,  1u, fl_op_none),
-        duct_noise_op(noise_op_dh,          1u, 1u),
-        duct_noise_op(noise_op_admit_peer,  0xffu, fl_op_none),
-        duct_noise_op(noise_op_admit_hello, 0u, fl_op_none),
-        duct_noise_op(noise_op_msg_end,     0u, 0u),
-        duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-        duct_noise_op(noise_op_dh,      0u, 0u),
-        duct_noise_op(noise_op_dh,      1u, 0u),
-        duct_noise_op(noise_op_psk,     0u, fl_op_psk_dynamic),
-        duct_noise_op(noise_op_msg_end, 0u, 0u));
+    DUCT_NOISE_DEFINE_HANDSHAKE(pub_ik, "PublicIKpsk2", s_tokens_pub_ik);
 
     const duct_noise_slot_spec_t slots[2] = {
-        duct_noise_slot(&s_pub_dh_kex, fl_nslot_none),
-        duct_noise_slot(&s_pub_dh_kex, fl_nslot_static | fl_nslot_pre_resp),
+        duct_noise_slot_kex(&s_pub_dh_kex, fl_nslot_none),
+        duct_noise_slot_kex(&s_pub_dh_kex, fl_nslot_static | fl_nslot_pre_resp),
     };
+    static const uint8_t psk_lens[] = { 32u };
     const duct_noise_suite_t su = {
-        .aead    = &s_pub_aead,
-        .n_slots = 2u,
-        .slots   = slots,
-        .prog    = &pub_ik,
+        .hash        = def_hash,
+        .aead        = &s_pub_aead,
+        .n_psk_slots = 1u,
+        .psk_lens    = psk_lens,
+        .n_slots     = 2u,
+        .slots       = slots,
+        .prog        = &pub_ik,
+        .rekey_prog  = &pub_ik,
+        .fmt     = {
+            .hs_codec  = duct_noise_hs_len2_be(),
+            .tp_codec  = duct_noise_tp_len2_be_ctr8(),
+            .mask_mode = noise_mask_ephemeral,
+        },
     };
 
     duct_noise_diag_t diag = {};
     duct_noise_resolved_t res = {};
-    if (!duct_noise_resolve(&res, &su, seal_framing_stream, &diag)
+    if (!duct_noise_resolve_suite_diag(&res, &su, seal_framing_stream, &diag)
         || diag.code != rc_ok || diag.slot != -1 || diag.step != -1 || diag.reason != nullptr) {
         fprintf(stderr, "pub_api: noossl resolve+diag failed code=%d reason=%s\n",
                 (int)diag.code, diag.reason ? diag.reason : "null");
@@ -420,28 +433,12 @@ static int s_test_noossl_default_hash_and_resolved(void)
     }
 
     /* P2-2: admit_peer before any learned/known static key in that mask must fail compile+diag / check. */
-    DUCT_NOISE_DEF_PROG(bad_admit_wild, "BadAdmitWild", 2u, false,
-        duct_noise_op(noise_op_ephem,      0u, fl_op_none),
-        duct_noise_op(noise_op_admit_peer, 0xffu, fl_op_none),
-        duct_noise_op(noise_op_static,     1u, fl_op_none),
-        duct_noise_op(noise_op_dh,         1u, 1u),
-        duct_noise_op(noise_op_msg_end,    0u, 0u),
-        duct_noise_op(noise_op_ephem,      0u, fl_op_none),
-        duct_noise_op(noise_op_dh,         0u, 0u),
-        duct_noise_op(noise_op_msg_end,    0u, 0u));
-    DUCT_NOISE_DEF_PROG(bad_admit_mask, "BadAdmitMask", 2u, false,
-        duct_noise_op(noise_op_ephem,      0u, fl_op_none),
-        duct_noise_op(noise_op_admit_peer, 2u, fl_op_none),
-        duct_noise_op(noise_op_static,     1u, fl_op_none),
-        duct_noise_op(noise_op_dh,         1u, 1u),
-        duct_noise_op(noise_op_msg_end,    0u, 0u),
-        duct_noise_op(noise_op_ephem,      0u, fl_op_none),
-        duct_noise_op(noise_op_dh,         0u, 0u),
-        duct_noise_op(noise_op_msg_end,    0u, 0u));
+    DUCT_NOISE_DEFINE_HANDSHAKE(bad_admit_wild, "BadAdmitWild", s_tokens_bad_admit_wild);
+    DUCT_NOISE_DEFINE_HANDSHAKE(bad_admit_mask, "BadAdmitMask", s_tokens_bad_admit_mask);
     duct_noise_suite_t su_bad = su;
     duct_noise_resolved_t bad_res = {};
     su_bad.prog = &bad_admit_wild;
-    if (duct_noise_resolve(&bad_res, &su_bad, seal_framing_stream, &diag) || diag.code != rc_invalid_arg) {
+    if (duct_noise_resolve_suite_diag(&bad_res, &su_bad, seal_framing_stream, &diag) || diag.code != rc_invalid_arg) {
         fprintf(stderr, "pub_api: vacant admit_peer(0xff) unexpectedly passed resolve\n");
         return 1;
     }
@@ -452,7 +449,7 @@ static int s_test_noossl_default_hash_and_resolved(void)
     }
 
     duct_seal_engine_vtbl_t res_vt = {};
-    if (!duct_noise_vtbl_for_suite(&res_vt, &res, seal_framing_stream)) {
+    if (!duct_noise_vtbl_for_resolved(&res_vt, &res, seal_framing_stream, 0u, 0u)) {
         fprintf(stderr, "pub_api: vtbl_for_suite(resolved) failed\n");
         return 1;
     }
@@ -476,29 +473,29 @@ static int s_test_noossl_default_hash_and_resolved(void)
     return s_test_read_policy_resolved(&res, &ini_st, &rsp_st, i_pub, r_pub, psk);
 }
 
+#undef s_tokens_pub_ik
+#undef s_tokens_bad_admit_wild
+#undef s_tokens_bad_admit_mask
+
 #if DUCT_TEST_WITH_OPENSSL
-static int s_test_all_builtin_patterns(void)
+static int s_test_trusted_suites(void)
 {
     static const struct {
-        duct_noise_pattern_t pattern;
+        t_noise_handshake_t  hs;
         unsigned             n_msgs;
         unsigned             n_statics;
         bool                 pre_resp;
         bool                 has_psk;
     } cases[] = {
-        { noise_pattern_ikpsk2, 2u, 1u, true,  true  },
-        { noise_pattern_xkpsk3, 3u, 1u, true,  true  },
-        { noise_pattern_xxpsk3, 3u, 1u, false, true  },
-        { noise_pattern_nx,     2u, 1u, false, false },
-        { noise_pattern_xx,     3u, 1u, false, false },
-        { noise_pattern_nn,     2u, 0u, false, false },
+        { t_noise_ikpsk2, 2u, 1u, true,  true  },
+        { t_noise_xkpsk3, 3u, 1u, true,  true  },
     };
 
     uint8_t i_priv[32], i_pub[32], r_priv[32], r_pub[32], psk[32];
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ i_priv, sizeof i_priv },
             (duct_view_u8){ i_pub, sizeof i_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ r_priv, sizeof r_priv },
             (duct_view_u8){ r_pub, sizeof r_pub }, (duct_view_u8){})
         || !duct_random_bytes(psk, sizeof psk))
@@ -507,9 +504,10 @@ static int s_test_all_builtin_patterns(void)
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; ++i) {
         duct_noise_diag_t diag = {};
         duct_noise_resolved_t res = {};
-        if (!duct_noise_resolve(&res, cases[i].pattern, seal_framing_stream, &diag)
+        const duct_noise_suite_t su = t_noise_suite(cases[i].hs, false);
+        if (!duct_noise_resolve_suite_diag(&res, &su, seal_framing_stream, &diag)
             || diag.code != rc_ok || diag.slot != -1 || diag.step != -1 || diag.reason != nullptr) {
-            fprintf(stderr, "pub_api: builtin pat=%zu resolve+diag failed reason=%s\n",
+            fprintf(stderr, "pub_api: trusted suite %zu resolve+diag failed reason=%s\n",
                     i, diag.reason ? diag.reason : "null");
             return 1;
         }
@@ -541,12 +539,15 @@ static int s_test_all_builtin_patterns(void)
 
 int main(void)
 {
-    if (s_test_noossl_default_hash_and_resolved() != 0)
+#if DUCT_TEST_WITH_OPENSSL
+    t_noise_suites_init();
+#endif
+    if (s_test_hash_and_resolved() != 0)
         return 1;
 #if DUCT_TEST_WITH_OPENSSL
-    if (s_test_all_builtin_patterns() != 0)
+    if (s_test_trusted_suites() != 0)
         return 1;
 #endif
-    printf("noise_public_api: OK (no-internal resolved hs, default sha256 fallback, all builtin patterns)\n");
+    printf("noise_public_api: OK (no-internal resolved hs, a null hash refused, both trusted suites)\n");
     return 0;
 }

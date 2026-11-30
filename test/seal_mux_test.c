@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "noise_test_suites.h"
+
 typedef struct {
     duct_unseal_ctx_t base;
     uint8_t           pkts[32][18000];
@@ -440,16 +442,23 @@ static const char *s_test_heterogeneous_mux(void)
     const duct_crypto_kex_t *dh = duct_crypto_kex_ossl_x25519();
     duct_seal_engine_vtbl_t nv_stream, nv_dgram, nv_self;
     duct_noise_cfg_t noise_cfg = {};
+    duct_noise_cfg_t noise_cfg_dg = {};
     duct_noise_cfg_t self_cfg = {};
-    const duct_noise_slot_spec_t nn_slots[1] = { duct_noise_slot(dh, fl_nslot_none) };
+    const duct_noise_slot_spec_t nn_slots[1] = { duct_noise_slot_kex(dh, fl_nslot_none) };
     {
         duct_noise_suite_t nn = {
-            .prog = duct_noise_prog_nn(), .n_slots = 1u, .slots = nn_slots,
+            .prog = t_prog_nn(), .rekey_prog = t_rekey_psk2(),
+            .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
+            .fmt = t_wire_fmt(false, noise_mask_ephemeral),
+            .n_slots = 1u, .slots = nn_slots,
             .hash = sha, .aead = aead,
         };
+        duct_noise_suite_t nn_dg = nn;
+        nn_dg.fmt = t_wire_fmt(true, noise_mask_ephemeral);
         noise_cfg.suite = nn;
-        if (!duct_noise_vtbl_for_suite(&nv_stream, &nn, seal_framing_stream, 0u)
-            || !duct_noise_vtbl_for_suite(&nv_dgram, &nn, seal_framing_datagram, 0u))
+        noise_cfg_dg.suite = nn_dg;
+        if (!t_vtbl_for_suite(&nv_stream, &nn, seal_framing_stream, 0u)
+            || !t_vtbl_for_suite(&nv_dgram, &nn_dg, seal_framing_datagram, 0u))
             return "noise vtbl failed";
         srv_entries[n] = (duct_seal_mux_entry_t){
             .id = 0x2001u, .framing = seal_framing_stream, .vtbl = &nv_stream, .cfg = &noise_cfg,
@@ -457,14 +466,14 @@ static const char *s_test_heterogeneous_mux(void)
         cli_entries[n] = srv_entries[n];
         ++n;
         srv_entries[n] = (duct_seal_mux_entry_t){
-            .id = 0x2001u, .framing = seal_framing_datagram, .vtbl = &nv_dgram, .cfg = &noise_cfg,
+            .id = 0x2001u, .framing = seal_framing_datagram, .vtbl = &nv_dgram, .cfg = &noise_cfg_dg,
         };
         cli_entries[n] = srv_entries[n];
         ++n;
 
         nn.fmt.tp_codec = duct_noise_tp_enc_len2_le();
         self_cfg.suite = nn;
-        if (!duct_noise_vtbl_for_suite(&nv_self, &nn, seal_framing_stream, 0u))
+        if (!t_vtbl_for_suite(&nv_self, &nn, seal_framing_stream, 0u))
             return "noise self-frame vtbl failed";
         /* Stream self_frame-only entry in the SAME heterogeneous table (Decision 1). */
         srv_entries[n] = (duct_seal_mux_entry_t){
@@ -706,7 +715,7 @@ static void m48_aead_fini([[maybe_unused]] void *p, void *ctx)
 static bool m48_aead_seal([[maybe_unused]] void *p, void *ctx, duct_view_cu8 nonce, duct_view_cu8 ad,
                           const duct_view_u8 *spans, size_t n, duct_view_u8 out_ct_tag)
 {
-    const auto h = duct_crypto_hash_sha256_builtin();
+    auto h = duct_crypto_hash_sha256_builtin();
     const uint8_t *k = ctx;
     if (!ctx || !nonce.data || nonce.size < 12u || !out_ct_tag.data)
         return false;
@@ -739,7 +748,7 @@ static bool m48_aead_seal([[maybe_unused]] void *p, void *ctx, duct_view_cu8 non
     if (ad.size + pos + 12u > sizeof mac_in)
         return false;
     memcpy(mac_in, iov[0].data, 12u);
-    memcpy(mac_in + 12u, ad.data, ad.size);
+    if (ad.size) memcpy(mac_in + 12u, ad.data, ad.size);
     if (pos) memcpy(mac_in + 12u + ad.size, out, pos);
     uint8_t mac[32];
     if (!h->hmac(nullptr, (duct_view_cu8){ k, 32u },
@@ -758,7 +767,7 @@ static bool m48_aead_open([[maybe_unused]] void *p, void *ctx, duct_view_cu8 non
     if (pt_len && (!out_pt_v.data || out_pt_v.size < pt_len))
         return false;
     uint8_t *out_pt = out_pt_v.data;
-    const auto h = duct_crypto_hash_sha256_builtin();
+    auto h = duct_crypto_hash_sha256_builtin();
     const uint8_t *k = ctx;
     uint8_t mac_in[12u + 512u + 512u], mac[32];
     if (ad.size + pt_len + 12u > sizeof mac_in)
@@ -828,14 +837,16 @@ static const char *s_test_mux_oversized_48k(void)
         duct_seal_framing_t fr = framings[fi];
         duct_noise_suite_t su = {
             .hash = duct_crypto_hash_sha256_builtin(), .aead = &s_mux_toy_aead,
+            .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
             .n_slots = 1u, .slots = slots, .prog = &prog, .rekey_prog = &prog,
             .fmt = { .hs_codec = fr == seal_framing_datagram ? duct_noise_hs_dgram_frag() : duct_noise_hs_stream_chunk(),
+                     .tp_codec = fr == seal_framing_datagram ? duct_noise_tp_dgram_ctr4() : duct_noise_tp_len2_be_ctr8(),
                      .mask_mode = noise_mask_none },
         };
         duct_noise_cfg_t nci = { .suite = su, .n_static_slots = 1u, .static_slots = &isl, .psk = { psk, sizeof psk } };
         duct_noise_cfg_t ncr = { .suite = su, .n_static_slots = 1u, .static_slots = &rsl, .psk = { psk, sizeof psk } };
         duct_seal_engine_vtbl_t nvt;
-        if (!duct_noise_vtbl_for_suite(&nvt, &su, fr, 0u)) { err = "mux48 inner vtbl failed"; break; }
+        if (!t_vtbl_for_suite(&nvt, &su, fr, 0u)) { err = "mux48 inner vtbl failed"; break; }
 
         duct_seal_mux_entry_t ent_srv = { .id = 0x4801u, .framing = fr, .vtbl = &nvt, .cfg = &ncr };
         duct_seal_mux_entry_t ent_cli = { .id = 0x4801u, .framing = fr, .vtbl = &nvt, .cfg = &nci };
@@ -862,7 +873,8 @@ static const char *s_test_mux_oversized_48k(void)
         big_mux_sink_t *si = calloc(1u, sizeof *si), *sr = calloc(1u, sizeof *sr);
         uint8_t *bi = malloc(cap), *br = malloc(cap);
         if (!ei || !er || !si || !sr || !bi || !br) {
-            if (ei) mvt.destroy(ei); if (er) mvt.destroy(er);
+            if (ei) mvt.destroy(ei);
+            if (er) mvt.destroy(er);
             free(si); free(sr); free(bi); free(br);
             duct_seal_mux_table_destroy(tsrv); duct_seal_mux_table_destroy(tcli);
             err = "mux48 alloc/create failed"; break;

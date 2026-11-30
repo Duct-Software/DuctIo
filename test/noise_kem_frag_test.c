@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "noise_test_suites.h"
+
 typedef struct {
     duct_unseal_ctx_t base;
     uint8_t           pkts[32][1500];
@@ -259,7 +261,8 @@ static int s_test_resolve_and_mask(void)
         { .kex = &s_large_kem, .flags = fl_nslot_static | fl_nslot_pre_resp },
     };
     duct_noise_suite_t valid = {
-        .prog = duct_noise_prog_kem_ikpsk2(),
+        .prog = t_prog_kem(), .rekey_prog = t_prog_kem(),
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 2u, .slots = kem_slots,
         .hash = sha, .aead = &s_toy_aead,
         .fmt = { .hs_codec = duct_noise_hs_dgram_frag(), .tp_codec = duct_noise_tp_dgram_ctr4(),
@@ -273,7 +276,7 @@ static int s_test_resolve_and_mask(void)
     if (res.n_slots != 2u
         || duct_noise_res_slot_kex(&res, 0u) != &s_large_kem
         || duct_noise_res_slot_kex(&res, 1u) != &s_large_kem
-        || !res.rekey.name || strcmp(res.rekey.name, duct_noise_prog_kem_ikpsk2()->name) != 0) {
+        || !res.rekey.name || strcmp(res.rekey.name, t_prog_kem()->name) != 0) {
         fprintf(stderr, "resolve returned unexpected slots or rekey program\n");
         return 1;
     }
@@ -282,7 +285,8 @@ static int s_test_resolve_and_mask(void)
         { .kex = &s_large_kem, .flags = fl_nslot_static | fl_nslot_pre_resp },
     };
     duct_noise_suite_t bad_no_kem = {
-        .prog = duct_noise_prog_kem_ikpsk2(),
+        .prog = t_prog_kem(), .rekey_prog = t_prog_kem(),
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(), .fmt = t_wire_fmt(true, noise_mask_ephemeral),
         .n_slots = 1u, .slots = bad_slots,
         .hash = sha, .aead = &s_toy_aead,
     };
@@ -293,7 +297,7 @@ static int s_test_resolve_and_mask(void)
 
     /* Explicit rekey_prog must be 2-msg mutually authenticated (pre_resp + static/skem). */
     duct_noise_suite_t bad_rekey_nn = valid;
-    bad_rekey_nn.rekey_prog = duct_noise_prog_nn();
+    bad_rekey_nn.rekey_prog = t_prog_nn();
     if (duct_noise_suite_resolve(&bad_rekey_nn, seal_framing_datagram, &res)) {
         fprintf(stderr, "resolve should reject unauthenticated rekey_prog\n");
         return 1;
@@ -313,15 +317,15 @@ static int s_test_resolve_and_mask(void)
     uint8_t mkey[32]; memset(mkey, 0x71, sizeof mkey);
     uint8_t tag[16];  memset(tag, 0x33, sizeof tag);
     uint8_t m1[lk_pub_len], m2[lk_pub_len];
-    if (!duct_noise_ephemeral_mask_with(sha, (duct_view_cu8){ mkey, sizeof mkey }, 1u,
+    if (!duct_noise_ephemeral_mask(sha, (duct_view_cu8){ mkey, sizeof mkey }, 1u,
                                         (duct_view_cu8){ tag, sizeof tag }, sizeof m1, m1)
-        || !duct_noise_ephemeral_mask_with(sha, (duct_view_cu8){ mkey, sizeof mkey }, 1u,
+        || !duct_noise_ephemeral_mask(sha, (duct_view_cu8){ mkey, sizeof mkey }, 1u,
                                            (duct_view_cu8){ tag, sizeof tag }, sizeof m2, m2)) {
-        fprintf(stderr, "ephemeral_mask_with > hash_len failed\n");
+        fprintf(stderr, "ephemeral_mask > hash_len failed\n");
         return 1;
     }
     if (memcmp(m1, m2, sizeof m1) != 0 || memcmp(m1, m1 + 32u, 32u) == 0) {
-        fprintf(stderr, "ephemeral_mask_with CTR output invalid\n");
+        fprintf(stderr, "ephemeral_mask CTR output invalid\n");
         return 1;
     }
 
@@ -414,7 +418,7 @@ static int s_test_resolve_and_mask(void)
     /* Policy refusal check for verify_peer on IKkempsk2. */
     duct_noise_suite_t s_def = valid;
     duct_seal_engine_vtbl_t vt;
-    if (!duct_noise_vtbl_for_suite(&vt, &s_def, seal_framing_datagram, 8192u))
+    if (!t_vtbl_for_suite(&vt, &s_def, seal_framing_datagram, 8192u))
         return 1;
     const duct_noise_static_slot_t islot = {
         .priv       = { i_priv, lk_priv_len },
@@ -510,8 +514,9 @@ static int s_test_dgram_frag_rekey_and_mux(void)
         { .kex = &s_large_kem, .flags = fl_nslot_static | fl_nslot_pre_resp },
     };
     duct_noise_suite_t su = {
-        .prog = duct_noise_prog_kem_ikpsk2(),
-        .rekey_prog = duct_noise_prog_kem_ikpsk2(),
+        .prog = t_prog_kem(),
+        .rekey_prog = t_prog_kem(),
+        .n_psk_slots = 1u, .psk_lens = t_psk_len32(),
         .n_slots = 2u, .slots = kem_slots,
         .hash = sha, .aead = &s_toy_aead,
         .fmt = { .hs_codec = duct_noise_hs_dgram_frag(), .tp_codec = duct_noise_tp_dgram_ctr4(),
@@ -519,7 +524,7 @@ static int s_test_dgram_frag_rekey_and_mux(void)
     };
 
     duct_seal_engine_vtbl_t vt;
-    if (!duct_noise_vtbl_for_suite(&vt, &su, seal_framing_datagram, 8192u))
+    if (!t_vtbl_for_suite(&vt, &su, seal_framing_datagram, 8192u))
         return 1;
 
     uint8_t hello_bytes[] = "LARGE-KEM-HELLO";
@@ -647,7 +652,7 @@ static int s_test_dgram_frag_rekey_and_mux(void)
 
     /* Case 2: multiplexed dgram_frag over hub with masked id + lost fragment. */
     duct_seal_engine_vtbl_t nvt_dgram;
-    if (!duct_noise_vtbl_for_suite(&nvt_dgram, &su, seal_framing_datagram, 0u))
+    if (!t_vtbl_for_suite(&nvt_dgram, &su, seal_framing_datagram, 0u))
         return 1;
 
     duct_noise_cfg_t base_i = {

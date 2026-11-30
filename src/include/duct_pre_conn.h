@@ -44,15 +44,11 @@ typedef union duct_dial_target {
     char        path[duct_local_path_max];  /**< Socket path of an @c x_local dial, NUL included. */
 } duct_dial_target_t;
 
-/** @brief Pre-conn block tag bit: the dial's deadline already fired. The timeout
- *  fire sets it and closes the fd; the dialed completion reads it and reports
- *  @c rc_conn_timeout. */
-enum : unsigned { pre_conn_tag_timed_out = 1u };
-
 /** @brief One pending admission: a raw fd + whatever context its terminal
  *  step needs, linked on the owning @c duct_io_t::pre_conns list.
  *
- *  Heap-allocated, same discipline as @ref duct_msg_pre_parse — transient,
+ *  A record of the owning io thread's slab, one array block: no record is a
+ *  block of its own, so the block tag does not reach it. Transient,
  *  low-volume, admission-time only.
  *  Referenced by raw pointer since a pre-conn is created and resolved only
  *  by the owning io thread.
@@ -60,6 +56,12 @@ enum : unsigned { pre_conn_tag_timed_out = 1u };
 typedef struct duct_pre_conn {
     duct_sock_t            fd;
     duct_pre_conn_kind_t   kind;
+    /** @brief Flag: the dial's deadline already fired.
+     *  Set only by @c s_pre_conn_timeout_fire, which closes the fd. A reactive fire
+     *  resolves on the spot; on IOCP the completion its cancel owes reads this to
+     *  report @c rc_conn_timeout and to touch no socket the fire closed.
+     */
+    bool                    timed_out;
     duct_timer_handle_t     timeout; /**< timer_handle_null if none armed. */
     union {
         struct {

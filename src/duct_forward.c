@@ -248,8 +248,10 @@ duct_result_t duct_fwd_path_join(duct_fwd_path_t *p, duct_session_t *s,
         }
         s_fwd_go_live(p, s, out);
         return rc_ok;
+    case fwd_phase_count:
+        duct_unreachable();
     }
-    return rc_ok;
+    duct_unreachable();
 }
 
 duct_result_t duct_fwd_path_frame(duct_fwd_path_t *p, duct_session_t *s,
@@ -296,8 +298,10 @@ duct_result_t duct_fwd_path_frame(duct_fwd_path_t *p, duct_session_t *s,
             return rc_ok;
         }
         return rc_drop;
+    case fwd_phase_count:
+        duct_unreachable();
     }
-    return rc_drop;
+    duct_unreachable();
 }
 
 duct_result_t duct_fwd_path_send_done(duct_fwd_path_t *p, duct_session_t *s,
@@ -332,8 +336,10 @@ duct_result_t duct_fwd_path_lost(duct_fwd_path_t *p, duct_session_t *s,
         }
         s_fwd_walk_or_close(p, s, out);
         return rc_ok;
+    case fwd_phase_count:
+        duct_unreachable();
     }
-    return rc_ok;
+    duct_unreachable();
 }
 
 duct_result_t duct_fwd_path_timer(duct_fwd_path_t *p, duct_session_t *s,

@@ -23,7 +23,7 @@ pub struct DuctNoiseKeypair {
 
 impl DuctNoiseKeypair {
     pub fn generate() -> DuctResult<Self> {
-        let kex = unsafe { ffi::duct_noise_kex_default() };
+        let kex = unsafe { ffi::duct_ffi_noise_kex() };
         if kex.is_null() {
             return Err(DuctError::CreationFailed);
         }
@@ -37,7 +37,7 @@ impl DuctNoiseKeypair {
     }
 
     pub fn from_private(private: impl AsRef<[u8]>) -> DuctResult<Self> {
-        let kex = unsafe { ffi::duct_noise_kex_default() };
+        let kex = unsafe { ffi::duct_ffi_noise_kex() };
         if kex.is_null() {
             return Err(DuctError::CreationFailed);
         }
@@ -295,9 +295,60 @@ impl DuctNoiseKeyMaterial {
     }
 }
 
+/// The two partitions the binding's Noise suite is built on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuctNoiseHandshake {
+    /// `IKpsk2`: the initiator's static key rides message 1.
+    Ikpsk2,
+    /// `XKpsk3`: the initiator's static key rides message 3 under a PSK.
+    Xkpsk3,
+}
+
+/// The binding's Noise suite and the storage its pointers name.
+struct DuctNoiseSuite {
+    slots: Box<[ffi::duct_noise_slot_spec_t; 2]>,
+    psk_lens: Box<[u8; 1]>,
+    raw: ffi::duct_noise_suite_t,
+}
+
+impl DuctNoiseSuite {
+    fn new(handshake: DuctNoiseHandshake, datagram: bool) -> DuctResult<Self> {
+        let handshake = match handshake {
+            DuctNoiseHandshake::Ikpsk2 => ffi::duct_ffi_noise_handshake_duct_ffi_noise_ikpsk2,
+            DuctNoiseHandshake::Xkpsk3 => ffi::duct_ffi_noise_handshake_duct_ffi_noise_xkpsk3,
+        };
+        let mut slots = Box::new([ffi::duct_noise_slot_spec_t::default(); 2]);
+        let mut psk_lens = Box::new([0u8; 1]);
+        let mut raw = ffi::duct_noise_suite_t::default();
+        let ok = unsafe {
+            ffi::duct_ffi_noise_suite(
+                handshake,
+                datagram,
+                slots.as_mut_ptr(),
+                psk_lens.as_mut_ptr(),
+                &mut raw,
+            )
+        };
+        if !ok {
+            return Err(DuctError::CreationFailed);
+        }
+        Ok(Self { slots, psk_lens, raw })
+    }
+
+    /// The suite, pointing at the storage this object keeps alive.
+    fn raw(&self) -> ffi::duct_noise_suite_t {
+        let mut raw = self.raw;
+        raw.slots = self.slots.as_ptr();
+        raw.psk_lens = self.psk_lens.as_ptr();
+        raw
+    }
+}
+
 /// Owned Noise-sealed wire builder and runtime wire handle.
 pub struct DuctNoiseWire {
     raw: NonNull<ffi::duct_wire_t>,
+    /// The binding's suite and its storage, `None` over a suite the caller named.
+    suite: Option<Box<DuctNoiseSuite>>,
     cfg: Box<ffi::duct_noise_cfg_t>,
     vtbl: Box<ffi::duct_seal_engine_vtbl_t>,
     keys: Box<DuctNoiseKeyMaterial>,
@@ -319,7 +370,7 @@ impl DuctNoiseWire {
         initiator: bool,
         datagram: bool,
     ) -> DuctResult<Self> {
-        let kex = unsafe { ffi::duct_noise_kex_default() };
+        let kex = unsafe { ffi::duct_ffi_noise_kex() };
         if kex.is_null() {
             local_private.zeroize();
             psk.zeroize();
@@ -338,10 +389,17 @@ impl DuctNoiseWire {
             psk.zeroize();
             return Err(DuctError::InvalidInput);
         }
+        let suite = match DuctNoiseSuite::new(DuctNoiseHandshake::Ikpsk2, datagram) {
+            Ok(s) => s,
+            Err(e) => {
+                psk.zeroize();
+                return Err(e);
+            }
+        };
         let remote = remote_public.map(|k| k.to_vec()).unwrap_or_default();
         let res = unsafe {
             Self::new_with_suite(
-                ffi::duct_noise_suite_t::default(),
+                suite.raw(),
                 &[(&pair.private, &pair.public, &remote)],
                 &[&psk],
                 initiator,
@@ -349,7 +407,10 @@ impl DuctNoiseWire {
             )
         };
         psk.zeroize();
-        res
+        res.map(|mut wire| {
+            wire.suite = Some(Box::new(suite));
+            wire
+        })
     }
 
     /// Build a Noise wire from an explicit `duct_noise_suite_t`, static key slots, and PSKs.
@@ -407,6 +468,7 @@ impl DuctNoiseWire {
             .ok_or(DuctError::CreationFailed)?;
         Ok(Self {
             raw,
+            suite: None,
             cfg,
             vtbl,
             keys,
@@ -417,8 +479,13 @@ impl DuctNoiseWire {
         })
     }
 
-    pub fn with_pattern(mut self, pattern: ffi::duct_noise_pattern_t) -> DuctResult<Self> {
-        self.cfg.suite.pattern = pattern;
+    /// Rebuild the wire over the binding's suite for `handshake`, in the wire's own framing.
+    pub fn with_handshake(mut self, handshake: DuctNoiseHandshake) -> DuctResult<Self> {
+        let datagram =
+            self.spec.framing == ffi::duct_seal_framing_seal_framing_datagram;
+        let suite = Box::new(DuctNoiseSuite::new(handshake, datagram)?);
+        self.cfg.suite = suite.raw();
+        self.suite = Some(suite);
         self.rebuild()?;
         Ok(self)
     }

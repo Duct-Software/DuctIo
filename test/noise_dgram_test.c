@@ -59,11 +59,22 @@
 
 #include "test_helpers.h"
 #include "dgram_test_helpers.h"
+#include "noise_test_suites.h"
 
 static constexpr size_t nd_prefix = 2u;
 
 /* The handshake pattern of the whole run, named on the command line. */
-static duct_noise_pattern_t g_pattern = noise_pattern_ikpsk2;
+static t_noise_handshake_t g_pattern = t_noise_ikpsk2;
+
+/** @brief @p cfg around the run's suite of one framing: the stream template's
+ *  engines resolve as streams even under a datagram wire, the datagram
+ *  template's as datagrams, so a config reaches each with its own codecs. */
+static duct_noise_cfg_t nd_cfg_framed(const duct_noise_cfg_t *cfg, bool dgram)
+{
+    duct_noise_cfg_t use = *cfg;
+    use.suite = t_noise_suite(g_pattern, dgram);
+    return use;
+}
 
 static atomic_int g_srv_frames = 0;
 static atomic_int g_cli_echo   = 0;
@@ -166,10 +177,12 @@ static const char *nd_budget_cap(duct_noise_cfg_t *cfg)
     };
     for (unsigned i = 0u; i < sizeof cases / sizeof cases[0]; ++i)
         for (size_t past = 0u; past < 2u; ++past) {
+            bool dgram = cases[i].framing == seal_framing_datagram;
+            duct_noise_cfg_t use = nd_cfg_framed(cfg, dgram);
             duct_seal_engine_vtbl_t vt;
             duct_noise_vtbl_make(&vt, cases[i].framing, cases[i].cap + past);
             auto wire = duct_wire_create_sealed(&(duct_sealed_wire_cfg_t){
-                .engine = &vt, .engine_cfg = cfg,
+                .engine = &vt, .engine_cfg = &use,
                 .role = seal_role_initiator, .framing = cases[i].framing,
                 .tx_prefix_len = cases[i].prefix });
             if (wire)
@@ -196,16 +209,17 @@ static const char *nd_framing_half(duct_noise_cfg_t *cfg)
     duct_noise_vtbl_make(&vt, seal_framing_datagram, duct_noise_vtbl()->engine_hs_budget);
     vt.pdu_len = nullptr;
     vt.pdu_hdr_size = 0u;
+    duct_noise_cfg_t use = nd_cfg_framed(cfg, true);
 
     auto dgram = duct_wire_create_sealed(&(duct_sealed_wire_cfg_t){
-        .engine = &vt, .engine_cfg = cfg,
+        .engine = &vt, .engine_cfg = &use,
         .role = seal_role_initiator, .framing = seal_framing_datagram });
     if (!dgram)
         return "a datagram wire was refused an engine carrying no PDU framing";
     duct_wire_destroy(dgram);
 
     auto stream = duct_wire_create_sealed(&(duct_sealed_wire_cfg_t){
-        .engine = &vt, .engine_cfg = cfg,
+        .engine = &vt, .engine_cfg = &use,
         .role = seal_role_initiator, .framing = seal_framing_stream });
     if (stream) {
         duct_wire_destroy(stream);
@@ -376,7 +390,7 @@ static bool nd_psk_for(void *ctx, [[maybe_unused]] uint8_t slot,
 /** @brief The responder's handshake under the pattern of the run. */
 static duct_noise_hs_t *nd_resp_new(const duct_noise_static_slot_t *srv_slot, const uint8_t *psk)
 {
-    const duct_noise_suite_t s = { .pattern = g_pattern };
+    const duct_noise_suite_t s = t_noise_suite(g_pattern, false);
     const duct_view_cu8 psk_v = { psk, duct_noise_key_size };
     return duct_noise_hs_create(&s, seal_framing_stream, 1u, srv_slot,
                                 psk ? 1u : 0u, psk ? &psk_v : nullptr,
@@ -406,7 +420,7 @@ static bool nd_resp_write2(duct_noise_hs_t *hs, uint8_t *out, size_t cap, size_t
 static const char *nd_resp_last(duct_sock_t fd, duct_noise_hs_t *hs, const uint8_t *psk,
                                 size_t prefix, struct sockaddr_in *peer)
 {
-    if (g_pattern != noise_pattern_xkpsk3)
+    if (g_pattern != t_noise_xkpsk3)
         return nullptr;
     uint8_t buf[512],
             learned[duct_noise_key_size],
@@ -761,9 +775,9 @@ static const char *nd_inner(duct_engine_t *io, const duct_noise_static_slot_t *s
                             const duct_noise_static_slot_t *cli_slot, nd_inner_t *keep)
 {
     keep->srv_cfg = (duct_noise_cfg_t){ .n_static_slots = 1u, .static_slots = srv_slot,
-                                        .suite.pattern = g_pattern };
+                                        .suite = t_noise_suite(g_pattern, false), .psk = t_noise_psk() };
     keep->cli_cfg = (duct_noise_cfg_t){ .n_static_slots = 1u, .static_slots = cli_slot,
-                                        .suite.pattern = g_pattern };
+                                        .suite = t_noise_suite(g_pattern, false), .psk = t_noise_psk() };
     keep->inner = duct_wire_create_length_prefix(0u);
     keep->srv = keep->inner
         ? nd_inner_proto(duct_noise_vtbl(), keep->inner, &keep->srv_cfg,
@@ -982,7 +996,8 @@ static const char *nd_open(duct_engine_t *io, const duct_noise_static_slot_t *sr
 {
     keep->cli_cfg = (duct_noise_cfg_t){ .n_static_slots = 1u, .static_slots = cli_slot,
                                         .opening_next = nd_open_next,
-                                        .suite.pattern = g_pattern };
+                                        .suite = t_noise_suite(g_pattern, false),
+                                        .psk = { psk, duct_noise_key_size } };
     keep->cli = nd_inner_proto(duct_noise_vtbl(), nullptr, &keep->cli_cfg,
                                seal_role_initiator, (duct_proto_cfg_t){
         .name = "noise-dgram-open-cli", .on_frame = nd_open_frame,
@@ -1007,8 +1022,8 @@ static const char *nd_run(uint16_t port,
     ssize_t got = 0;
     size_t len = 0u;
 
-    bool xk = g_pattern == noise_pattern_xkpsk3;
-    const duct_noise_suite_t cs = { .pattern = g_pattern };
+    bool xk = g_pattern == t_noise_xkpsk3;
+    const duct_noise_suite_t cs = t_noise_suite(g_pattern, false);
     const duct_view_cu8 psk_v = { psk, duct_noise_key_size };
     auto hs = duct_noise_hs_create(&cs, seal_framing_stream, 1u, cli_slot,
                                    psk ? 1u : 0u, psk ? &psk_v : nullptr,
@@ -1317,9 +1332,11 @@ static const char *nd_dgram(duct_engine_t *io, const duct_noise_static_slot_t *s
                             nd_dgram_t *keep)
 {
     keep->srv_cfg = (duct_noise_cfg_t){ .n_static_slots = 1u, .static_slots = srv_slot,
-                                        .suite.pattern = g_pattern };
+                                        .suite = t_noise_suite(g_pattern, true),
+                                        .psk = { psk, duct_noise_key_size } };
     keep->cli_cfg = (duct_noise_cfg_t){ .n_static_slots = 1u, .static_slots = cli_slot,
-                                        .suite.pattern = g_pattern };
+                                        .suite = t_noise_suite(g_pattern, true),
+                                        .psk = { psk, duct_noise_key_size } };
     keep->hand_cfg = keep->cli_cfg;
     auto err = nd_dgram_vtbl(&keep->cli_cfg);
     if (!err)
@@ -1330,15 +1347,16 @@ static const char *nd_dgram(duct_engine_t *io, const duct_noise_static_slot_t *s
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
     if (argc > 1 && strcmp(argv[1], "xk") == 0)
-        g_pattern = noise_pattern_xkpsk3;
+        g_pattern = t_noise_xkpsk3;
 
     uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
             cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ srv_priv, sizeof srv_priv },
             (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ cli_priv, sizeof cli_priv },
             (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "noise_dgram: keypair generation failed\n");
@@ -1358,7 +1376,8 @@ int main(int argc, char **argv)
     duct_noise_cfg_t srv_cfg = {
         .n_static_slots = 1u,
         .static_slots   = &srv_slot,
-        .suite.pattern  = g_pattern,
+        .suite        = t_noise_suite(g_pattern, false),
+        .psk          = { psk, sizeof psk },
     };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
@@ -1371,7 +1390,8 @@ int main(int argc, char **argv)
                  *forge_proto = nullptr;
     duct_wire_t *wire = nullptr, *cli_wire = nullptr;
     duct_noise_cfg_t cli_cfg = {};
-    cli_cfg.suite.pattern = g_pattern;
+    cli_cfg.suite = t_noise_suite(g_pattern, false);
+    cli_cfg.psk = (duct_view_cu8){ psk, sizeof psk };
     nd_inner_t inner_keep = {};
     nd_open_t open_keep = {};
     nd_dgram_t dgram_keep = {};
@@ -1514,6 +1534,6 @@ done:
     }
     printf("noise_dgram: OK (%s, sealed wire on a datagram listener, "
            "engine-driven handshake, three sealed round trips)\n",
-           g_pattern == noise_pattern_xkpsk3 ? "XKpsk3" : "IKpsk2");
+           g_pattern == t_noise_xkpsk3 ? "XKpsk3" : "IKpsk2");
     return 0;
 }

@@ -86,16 +86,19 @@ typedef struct duct_conn_tx_done {
     alignas(duct_cacheline_size) uint64_t _Atomic seq;
 } duct_conn_tx_done_t;
 
-/* Page-0 context region: dgram shared ctx or device link at offset 0, plus unified proto hold. */
+/* Page-0 context region: dgram shared ctx, device link or a leg's pending hop
+ * target at offset 0, plus unified proto hold. */
 typedef struct duct_conn_ctx {
     union {
         duct_dgram_shared_ctx_t dgram;
         void                   *link;
+        duct_peer_t             hop;
     };
     const duct_proto_t * _Atomic proto;
 } duct_conn_ctx_t;
 
-static_assert(offsetof(duct_conn_ctx_t, dgram) == 0u && offsetof(duct_conn_ctx_t, link) == 0u,
+static_assert(offsetof(duct_conn_ctx_t, dgram) == 0u && offsetof(duct_conn_ctx_t, link) == 0u
+                  && offsetof(duct_conn_ctx_t, hop) == 0u,
               "the ctx union must stay at offset 0 of duct_conn_ctx_t");
 
 /** @name Page-0 offsets
@@ -616,6 +619,13 @@ duct_nonnull(1) static inline duct_device_ops_t *
 duct_conn_device_ops(const duct_conn_t *conn)
 {
     return duct_conn_ctx(conn)->link;
+}
+
+/** @brief The hop target @c fl_conn_hopping stands for on an @c x_udp_peer conn:
+ *  the worker's own record, written ahead of the flag and read under the flag. */
+duct_nonnull(1) static inline duct_peer_t *duct_conn_hop_peer(const duct_conn_t *conn)
+{
+    return &duct_conn_ctx(conn)->hop;
 }
 
 /** @brief The listener pointer slot of page 0's context region. */

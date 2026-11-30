@@ -459,9 +459,11 @@ duct_result_t duct_session_invoke_done(duct_engine_t *e,
  *  @param tok  Session token.
  *  @param fn   Work to run on the worker.
  *  @param ctx  Argument forwarded to @p fn.
- *  @return The result @c fn returned, on success.
- *  @retval rc_closed   @p tok is stale or the engine is not running.
- *  @retval rc_timeout  The bound elapsed first.
+ *  @return The code @c fn returned, when @c fn finished before the bound.
+ *          @c rc_closed when @p tok is stale, the engine is not running, or the post was refused.
+ *          @c rc_timeout when the bound elapsed first.
+ *          @c rc_invalid_arg when @p e or @p fn is null.
+ *          @c rc_no_memory when the wait record cannot be allocated.
  */
 duct_result_t duct_session_invoke_sync(duct_engine_t *e,
                                         duct_handle_t tok,

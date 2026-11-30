@@ -22,6 +22,7 @@
 
 #include "duct_crypto.h"
 #include "duct_noise.h"
+#include "noise_test_suites.h"
 #include "duct_seal_engine.h"
 
 #include <stdio.h>
@@ -141,10 +142,10 @@ static bool cb_psk(void *ctx, [[maybe_unused]] uint8_t psk_slot,
 static bool setup_open(setup_t *s)
 {
     *s = (setup_t){ .hello_good = true, .peer_good = true };
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ s->kc_priv, sizeof s->kc_priv },
             (duct_view_u8){ s->kc_pub, sizeof s->kc_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ s->ks_priv, sizeof s->ks_priv },
             (duct_view_u8){ s->ks_pub, sizeof s->ks_pub }, (duct_view_u8){})
         || !duct_random_bytes(s->psk, sizeof s->psk)
@@ -165,13 +166,13 @@ static bool setup_open(setup_t *s)
     s->cli.psk            = (duct_view_cu8){ s->psk, sizeof s->psk };
     s->cli.wire_key       = (duct_view_cu8){ s->wire_key, sizeof s->wire_key };
     s->cli.hello          = (duct_view_cu8){ s->hello_stage, k_hello_len };
-    s->cli.suite.pattern  = noise_pattern_xkpsk3;
+    s->cli.suite         = t_noise_suite(t_noise_xkpsk3, true);
     s->srv.n_static_slots = 1u;
     s->srv.static_slots   = &s->srv_slot;
     s->srv.psk            = (duct_view_cu8){ s->psk, sizeof s->psk };
     s->srv.wire_key       = (duct_view_cu8){ s->wire_key, sizeof s->wire_key };
     s->srv.hello          = (duct_view_cu8){ .size = k_hello_len };
-    s->srv.suite.pattern  = noise_pattern_xkpsk3;
+    s->srv.suite         = t_noise_suite(t_noise_xkpsk3, true);
     s->srv.verify_peer    = cb_verify;
     s->srv.peer_psk       = cb_psk;
     s->srv.hello_ok       = cb_hello_ok;
@@ -595,10 +596,10 @@ static const char *sc_create(const duct_seal_engine_vtbl_t *vt)
     flow_t w;
     if (!setup_open(&s))
         return "the setup did not open";
-    s.cli.suite.pattern = noise_pattern_count;
+    s.cli.suite.rekey_prog = nullptr;
     if (vt->create(vt,&s.cli, seal_role_initiator))
-        return "an engine was made over a pattern past the last";
-    s.cli.suite.pattern = noise_pattern_xkpsk3;
+        return "an engine was made over a suite naming no rekey";
+    s.cli.suite.rekey_prog = duct_noise_prog_ikpsk2();
     if (!pair_open(&w.pair, vt, &s))
         return "the engines did not open";
     pair_close(&w.pair);
@@ -773,6 +774,7 @@ static const char *sc_silent(const duct_seal_engine_vtbl_t *vt)
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
     static const struct { const char *name; const char *(*fn)(const duct_seal_engine_vtbl_t *); } cases[] = {
         { "exchange", sc_exchange },
         { "hello",    sc_hello },

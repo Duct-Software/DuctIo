@@ -7,6 +7,7 @@
 #include "duct_stream_framer.h"
 #include "duct_crypto.h"
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 #if DUCT_TEST_WITH_OPENSSL
     #include "duct_crypto_ossl.h"
@@ -301,11 +302,11 @@ static const char *s_test_enc_len2_unit(const duct_crypto_hash_t *hash,
                                         bool with_kex_static)
 {
     const duct_noise_slot_spec_t slots[2] = {
-        duct_noise_slot(kex, fl_nslot_none),
-        duct_noise_slot(kex, fl_nslot_static),
+        duct_noise_slot_kex(kex, fl_nslot_none),
+        duct_noise_slot_kex(kex, fl_nslot_static),
     };
     duct_noise_suite_t su = {
-        .prog  = duct_noise_prog_nx(),
+        .prog  = t_prog_nx(), .rekey_prog = t_prog_nx(),
         .n_slots = 2u, .slots = slots,
         .hash  = hash,
         .aead  = aead,
@@ -316,7 +317,7 @@ static const char *s_test_enc_len2_unit(const duct_crypto_hash_t *hash,
         },
     };
     duct_seal_engine_vtbl_t vt;
-    if (!duct_noise_vtbl_for_suite(&vt, &su, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt, &su, seal_framing_stream, 0u))
         return "vtbl_for_suite failed";
     if (!duct_has(vt.flags, fl_seal_stream_self_frame) || vt.pdu_hdr_size != 0u
         || vt.pdu_len != nullptr || vt.pdu_overhead != 2u + 2u * aead->tag_len)
@@ -526,11 +527,11 @@ static const char *s_test_live_tcp(const duct_crypto_hash_t *hash,
     g_tcp_err = nullptr;
 
     const duct_noise_slot_spec_t slots[2] = {
-        duct_noise_slot(kex, fl_nslot_none),
-        duct_noise_slot(kex, fl_nslot_static),
+        duct_noise_slot_kex(kex, fl_nslot_none),
+        duct_noise_slot_kex(kex, fl_nslot_static),
     };
     duct_noise_suite_t su = {
-        .prog    = duct_noise_prog_nx(),
+        .prog    = t_prog_nx(), .rekey_prog = t_prog_nx(),
         .n_slots = 2u, .slots = slots,
         .hash    = hash,
         .aead    = aead,
@@ -541,7 +542,7 @@ static const char *s_test_live_tcp(const duct_crypto_hash_t *hash,
         },
     };
     duct_seal_engine_vtbl_t vt;
-    if (!duct_noise_vtbl_for_suite(&vt, &su, seal_framing_stream, 0u))
+    if (!t_vtbl_for_suite(&vt, &su, seal_framing_stream, 0u))
         return "live tcp vtbl failed";
 
     uint8_t sp_priv[32], sp_pub[32], sp_wpub[32];
@@ -561,8 +562,8 @@ static const char *s_test_live_tcp(const duct_crypto_hash_t *hash,
     };
     duct_noise_cfg_t cli_cfg = { .suite = su };
 
-    auto srv_inner = duct_wire_create_length_prefix(65536u);
-    auto cli_inner = duct_wire_create_length_prefix(65536u);
+    auto srv_inner = duct_wire_create_length_prefix(duct_frame_ceiling);
+    auto cli_inner = duct_wire_create_length_prefix(duct_frame_ceiling);
     if (!srv_inner || !cli_inner) {
         if (srv_inner) duct_wire_destroy(srv_inner);
         if (cli_inner) duct_wire_destroy(cli_inner);

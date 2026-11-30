@@ -4,7 +4,7 @@ use duct_ffi as ffi;
 use ductio::{
     duct_ct_equal, duct_hmac_sha256, duct_random_bytes, DuctConnCounters, DuctCustomWire,
     DuctDialId, DuctEngine, DuctError, DuctFrameAction, DuctFrameCtx, DuctHandler, DuctInterHost,
-    DuctNoiseKeypair, DuctParseResult, DuctProto, DuctResult, DuctSession,
+    DuctNoiseHandshake, DuctNoiseKeypair, DuctParseResult, DuctProto, DuctResult, DuctSession,
     DUCT_SESSION_TIMER_KEYS,
 };
 use std::{
@@ -1363,7 +1363,7 @@ fn sealed_tcp_echo_supports_large_hello_and_pattern_selection() {
     let responder = server_keys
         .into_wire(None, [117; 32], false, false)
         .unwrap()
-        .with_pattern(ffi::duct_noise_pattern_noise_pattern_xkpsk3)
+        .with_handshake(DuctNoiseHandshake::Xkpsk3)
         .unwrap()
         .with_hello(&vec![0u8; big_hello.len()])
         .unwrap()
@@ -1375,7 +1375,7 @@ fn sealed_tcp_echo_supports_large_hello_and_pattern_selection() {
     let initiator = client_keys
         .into_wire(Some(server_pub), [117; 32], true, false)
         .unwrap()
-        .with_pattern(ffi::duct_noise_pattern_noise_pattern_xkpsk3)
+        .with_handshake(DuctNoiseHandshake::Xkpsk3)
         .unwrap()
         .with_hello(&big_hello)
         .unwrap();

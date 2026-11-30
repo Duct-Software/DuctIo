@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
+/** @file duct_core.c
+ *  @brief Windows side of the memory, wait and thread primitives.
+ *
+ *  Stores the page size and the active CPU count, pins a thread to one logical
+ *  CPU of each physical core in group 0, and performs the anonymous mappings,
+ *  the address wait and the console stop hook. Starts Winsock 2.2 and resolves
+ *  @c WSARecvMsg while probing UDP segmentation.
+ */
+
 #include "duct_core.h"
 
 #include "duct_xport.h"
@@ -12,7 +21,9 @@
 size_t pg_size;
 unsigned cpu_count;
 
+/** @brief @c WSARecvMsg resolved by @c s_probe_udp. Null when the lookup failed. */
 static LPFN_WSARECVMSG s_wsa_recvmsg;
+/** @brief Stack acceptance of @c UDP_SEND_MSG_SIZE, recorded by @c s_probe_udp. */
 static bool s_gso;
 
 LPFN_WSARECVMSG duct_x_wsa_recvmsg(void)
@@ -25,15 +36,23 @@ bool duct_x_has_gso(void)
     return s_gso;
 }
 
+/**
+ *  @name CPU pin pool
+ *  One slot is one physical core in processor group 0. The pool is filled from
+ *  the process affinity mask before any thread is pinned.
+ *  @{
+ */
 typedef struct {
     KAFFINITY avail,        /**< Cpus of group 0 this process may run on. Zero marks the pool unfilled. */
               core[64];     /**< Per cpu, the mask of every logical cpu sharing its physical core. */
 } pin_pool_t;
 
-/** @brief Cpus this process may pin onto, and the physical core of each.
- *  Filled by duct_ctor's first call, so every later bind resolves against one
- *  map. A process affinity mask is never legitimately zero, which lets
- *  @c avail double as the filled marker.
+/** @brief CPUs this process may pin onto, and the sibling mask of each core.
+ *  The first call reads the process affinity mask and the processor-core topology.
+ *  A process that spans several processor groups is refused: @c avail stays 0
+ *  and pinning stays off. Only group 0 is recorded. A topology buffer that is
+ *  too small leaves each CPU as its own core.
+ *  @return The pool. @c avail of 0 means it is still unfilled.
  */
 static const pin_pool_t *s_pin_pool(void)
 {
@@ -43,8 +62,6 @@ static const pin_pool_t *s_pin_pool(void)
 
     DWORD_PTR proc,
               sys;
-    /* A process spanning several processor groups reports failure here;
-     * pinning stays disabled to avoid addressing a cpu in the wrong group. */
     BOOL ok = GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
     duct_do_if(!ok, return &pool);
 
@@ -78,9 +95,9 @@ static const pin_pool_t *s_pin_pool(void)
     return &pool;
 }
 
-/** @brief Resolve pin slot @p slot to a logical cpu, one per physical core.
- *  Walks ascending; -1 once the walk runs out, which an empty pool does
- *  immediately.
+/** @brief Logical CPU for pin slot @p slot.
+ *  Slots count distinct sibling masks in ascending CPU order.
+ *  @return The logical CPU. -1 when @p slot is past the last core.
  */
 static int s_pin_cpu_at(unsigned slot)
 {
@@ -91,19 +108,19 @@ static int s_pin_cpu_at(unsigned slot)
         KAFFINITY bit = (KAFFINITY)1 << cpu;
         if (!(pool->avail & bit) || (taken & bit))
             continue;
-        /* Claiming the whole SMT group keeps two pinned roles off one core.
-         * The mask always carries this cpu, so the walk cannot stall on it. */
         taken |= pool->core[cpu];
         if (n++ == slot)
             return (int)cpu;
     }
     return -1;
 }
+/** @} */
 
-/** @brief Settle @c s_wsa_recvmsg and @c s_gso on a throwaway UDP socket.
- *  A failed socket leaves both at their zero values and a refused option
- *  leaves @c s_gso false; the early exits end this function, clear of the
- *  rest of @c duct_ctor. */
+/** @brief Resolve @c WSARecvMsg and test UDP send segmentation.
+ *  Uses one throwaway UDP socket. @c s_wsa_recvmsg stays null when the socket
+ *  or the extension lookup fails. @c s_gso becomes true when
+ *  @c UDP_SEND_MSG_SIZE is accepted.
+ */
 static void s_probe_udp(void)
 {
     auto probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -120,6 +137,12 @@ static void s_probe_udp(void)
 }
 
 static void duct_ctor(void) __attribute__((constructor(DUCT_CTOR_PRI_CORE)));
+/** @brief Core-tier process startup.
+ *  Runs as a constructor at @c DUCT_CTOR_PRI_CORE, before @c main.
+ *  Stores the page size, or 4096 when @c GetSystemInfo reports 0, and the active
+ *  CPU count across all processor groups, or 0 when @c GetActiveProcessorCount returns 0.
+ *  Fills the pin pool, starts Winsock 2.2, and probes UDP segmentation.
+ */
 static void duct_ctor(void)
 {
     SYSTEM_INFO si;
@@ -136,9 +159,9 @@ static void duct_ctor(void)
     s_probe_udp();
 }
 
-/** @brief Winsock teardown at process exit.
- *  CORE tier runs last among destructors, which keeps sockets usable through
- *  any STATE-tier teardown.
+/** @brief Winsock teardown.
+ *  A destructor at @c DUCT_CTOR_PRI_CORE runs after a destructor at
+ *  @c DUCT_CTOR_PRI_STATE, so sockets stay usable through state teardown.
  */
 static void duct_dtor(void) __attribute__((destructor(DUCT_CTOR_PRI_CORE)));
 static void duct_dtor(void)
@@ -146,8 +169,10 @@ static void duct_dtor(void)
     duct_discard WSACleanup();
 }
 
-/** @brief Allocate @p size bytes, rounded up to the page size, as @p type with protection @p protect.
- *  @return Zeroed handle on failure.
+/** @brief Allocate at least @p size bytes as @c VirtualAlloc type @p type.
+ *  @p protect is the page protection. The length is rounded up to the page size.
+ *  @return A handle with @c base and @c size. A zeroed handle when @p size is 0,
+ *          the rounded length overflows, or @c VirtualAlloc fails.
  */
 static duct_vm_handle_t s_vm_map(size_t size, DWORD type, DWORD protect)
 {
@@ -174,9 +199,9 @@ duct_vm_handle_t duct_vm_reserve_lazy(size_t size)
     return s_vm_map(size, MEM_RESERVE, PAGE_NOACCESS);
 }
 
-/* MEM_COMMIT, then VirtualLock. A lock refused for the working-set quota is tried once more after
- * the process's minimum and maximum working set are raised by size; a range not locked is
- * decommitted. */
+/* MEM_COMMIT, then VirtualLock. A refusal with ERROR_WORKING_SET_QUOTA is tried
+ * once more after the process working set is raised by size. A range that stays
+ * unlocked is decommitted. */
 duct_result_t duct_vm_lock(void *base, size_t size)
 {
     auto committed = VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE);
@@ -201,8 +226,8 @@ void duct_vm_del(duct_vm_handle_t *h)
     *h = (duct_vm_handle_t){};
 }
 
-/* DiscardVirtualMemory gives the RAM back at once and leaves the range committed,
- * so a later touch faults nothing and finds undefined contents. */
+/* DiscardVirtualMemory drops the contents and leaves the range committed.
+ * The next access demand-zeros the pages. */
 void duct_vm_discard(void *base, size_t size)
 {
     if (size)
@@ -240,20 +265,23 @@ void duct_thread_set_name(const char *name)
     duct_discard pthread_setname_np(pthread_self(), name);
 }
 
-/* Console control events arrive on a thread the system starts, so there is no
- * signal mask to set. */
+/* Console events arrive on a thread the system starts, so there is no signal mask. */
 void duct_thread_block_stop_signals(void)
 {
 }
 
-/* Windows ends the process when the handler for a closed console returns, so
- * that handler waits instead: main's teardown runs meanwhile and its return ends
- * the process inside the wait. The figure stays under the few seconds the system
- * allows such a handler. */
+/** @brief How long a close-console handler waits, in milliseconds.
+ *  Windows ends the process when the close handler returns, so the wait stays
+ *  inside the time Windows allows the handler to run.
+ */
 static constexpr DWORD s_close_hold_ms = 4000u;
 
-/** @brief Turn Ctrl-C, Ctrl-Break and a closed console into a stop request.
- *  Any other event answers FALSE, which leaves it to the next handler.
+/** @brief Console control handler.
+ *  @c CTRL_CLOSE_EVENT waits @c s_close_hold_ms after recording the stop,
+ *  because returning from @c CTRL_CLOSE_EVENT ends the process.
+ *  @retval TRUE   @c CTRL_C_EVENT, @c CTRL_BREAK_EVENT or @c CTRL_CLOSE_EVENT.
+ *                 The stop request is recorded.
+ *  @retval FALSE  Any other event. The next handler receives it.
  */
 static BOOL WINAPI s_on_console_event(DWORD type)
 {
@@ -281,7 +309,10 @@ void duct_stop_hook_disarm(void)
     duct_discard SetConsoleCtrlHandler(s_on_console_event, FALSE);
 }
 
-/** @brief Convert @p ft, a count of 100 ns ticks, to nanoseconds. */
+/** @brief Convert @p ft to nanoseconds.
+ *  @p ft counts 100 ns ticks.
+ *  @return The tick count times 100.
+ */
 static uint64_t s_filetime_ns(FILETIME ft)
 {
     return ((uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime) * 100u;

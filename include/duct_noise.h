@@ -10,8 +10,8 @@
  *  @c engine_cfg, as the OpenSSL vtbl is passed with an @c SSL_CTX.
  *
  *  An integrator supplies KEX slot keys in @c duct_noise_cfg_t and lets the
- *  wire drive the handshake and rekey pattern. @c cfg.suite selects the suite
- *  and handshake pattern (default @c Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s).
+ *  wire drive the handshake and rekey pattern. @c cfg.suite names the suite
+ *  whole: programs, slots, primitives, codecs and PSK widths.
  *
  *  @see @ref duct_seal_engine_vtbl_t for what the engine owes the wire.
  */
@@ -35,17 +35,13 @@ extern "C" {
 /** @brief Default X25519 key / PSK byte width used by built-in Noise suites. */
 static constexpr size_t duct_noise_key_size = 32u;
 
-/** @brief Built-in default X25519 KEX primitive when built with OpenSSL (@c DUCT_WITH_OPENSSL),
- *  or @c nullptr in no-OpenSSL builds (where callers supply custom KEX slots). */
-const duct_crypto_kex_t *duct_noise_kex_default(void);
-
-/** @brief Generate a fresh keypair for @p kex (default X25519 when null) into bounds-checked slices.
+/** @brief Generate a fresh keypair for @p kex into bounds-checked slices.
  *  Pass empty @p wire_pub (@c .data = nullptr, .size = 0) to discard separate wire encoding. */
 duct_zero_regs bool
 duct_noise_keypair_generate_for(const duct_crypto_kex_t *kex,
                                 duct_view_u8 priv, duct_view_u8 pub, duct_view_u8 wire_pub);
 
-/** @brief Derive public key(s) for @p kex (default X25519 when null) from private key slice @p priv.
+/** @brief Derive public key(s) for @p kex from private key slice @p priv.
  *  Pass empty @p wire_pub (@c .data = nullptr, .size = 0) to discard separate wire encoding. */
 duct_zero_regs bool
 duct_noise_keypair_from_priv_for(const duct_crypto_kex_t *kex,
@@ -139,33 +135,46 @@ typedef struct duct_noise_slot_spec {
     duct_noise_slot_flags_t flags;
 } duct_noise_slot_spec_t;
 
-/** @brief Construct a KEX (DH/KEM) @ref duct_noise_slot_spec_t entry. */
-static inline duct_noise_slot_spec_t
-duct_noise_slot_kex(const duct_crypto_kex_t *kex, duct_noise_slot_flags_t flags)
-{
-    return (duct_noise_slot_spec_t){ .kex = kex, .flags = flags };
-}
+/**
+ *  @name Slot literals
+ *  A slot is one entry of @c duct_noise_suite_t.slots: it names a key exchange or a
+ *  signature primitive. Both macros expand to a constant expression, so a suite
+ *  lists its slots in a static initializer:
+ *  @code
+ *  static const duct_noise_slot_spec_t slots[] = {
+ *      duct_noise_slot_kex(&duct_crypto_ossl_x25519, fl_nslot_none),
+ *      duct_noise_slot_kex(&duct_crypto_ossl_x25519, fl_nslot_static | fl_nslot_pre_resp),
+ *  };
+ *  @endcode
+ *  The flags are the bits of @ref duct_noise_slot_flags_t.
+ *  @{
+ */
 
-/** @brief Construct a signature @ref duct_noise_slot_spec_t entry (sets @c fl_nslot_sig). */
-static inline duct_noise_slot_spec_t
-duct_noise_slot_sig(const duct_crypto_sig_t *sig, duct_noise_slot_flags_t flags)
-{
-    return (duct_noise_slot_spec_t){
-        .sig   = sig,
-        .flags = (duct_noise_slot_flags_t)(flags | fl_nslot_sig),
-    };
-}
+/** @brief A slot for the key exchange primitive @p kex_.
+ *  @param kex_    Pointer to the @ref duct_crypto_kex_t descriptor of the primitive.
+ *  @param flags_  Role of the slot.
+ *  @return The slot, as a constant expression.
+ *  @hideinitializer
+ */
+#define duct_noise_slot_kex(kex_, flags_) \
+    ((duct_noise_slot_spec_t){ .kex = (kex_), .flags = (flags_) })
 
-#ifndef __cplusplus
-/** @brief Type-dispatched @ref duct_noise_slot_spec_t builder picking @c .kex vs @c .sig at compile time. */
-#define duct_noise_slot(alg_, flags_)                                       \
-    (_Generic((alg_),                                                       \
-        const duct_crypto_sig_t *: duct_noise_slot_sig,                     \
-        duct_crypto_sig_t *:       duct_noise_slot_sig,                     \
-        default:                   duct_noise_slot_kex))((alg_), (flags_))
-#endif
+/** @brief A slot for the signature primitive @p sig_.
+ *
+ *  @c fl_nslot_sig is set on top of @p flags_.
+ *
+ *  @param sig_    Pointer to the @ref duct_crypto_sig_t descriptor of the primitive.
+ *  @param flags_  Role of the slot.
+ *  @return The slot, as a constant expression.
+ *  @hideinitializer
+ */
+#define duct_noise_slot_sig(sig_, flags_) \
+    ((duct_noise_slot_spec_t){ .sig = (sig_), .flags = (flags_) | fl_nslot_sig })
+
+/** @} */
 
 /** @brief Declarative handshake program compiled over @c duct_noise_suite_t.n_slots slots.
+ *
  *  @c name plus deduplicated @c kex->name values form @c Noise_<prog>_<kex>_<aead>_<hash>;
  *  distinct KEX providers in custom suites must expose distinct @c name strings. */
 typedef struct duct_noise_prog {
@@ -178,18 +187,104 @@ typedef struct duct_noise_prog {
 static_assert(sizeof(duct_noise_prog_t) == 24u,
     "duct_noise_prog_t packed width");
 
-/** @brief Define a static @ref duct_noise_prog_t and its null-terminated @ref duct_noise_insn_t array. */
-#define DUCT_NOISE_DEF_PROG(sym_, wire_name_, msgs_, psk_, ...)             \
-    static const duct_noise_insn_t duct_noise_insns_##sym_[] = {            \
-        __VA_ARGS__,                                                        \
-        duct_noise_op(noise_op_pat_end, 0u, 0u),                            \
-    };                                                                      \
-    static const duct_noise_prog_t sym_ = {                                 \
-        .name    = (wire_name_),                                            \
-        .n_msgs  = (msgs_),                                                 \
-        .has_psk = (psk_),                                                  \
-        .insns   = duct_noise_insns_##sym_,                                 \
+/**
+ *  @name Handshake programs
+ *  A handshake program is a list of instructions. @ref DUCT_NOISE_DEFINE_HANDSHAKE
+ *  takes the list as a macro and builds two objects from it: the instruction table
+ *  and the @ref duct_noise_prog_t. It walks the list twice: once through
+ *  @c duct_noise_token_insn, which emits the instructions; once through
+ *  @c duct_noise_token_msgs and @c duct_noise_token_psk, which count the messages
+ *  and set @c has_psk.
+ *
+ *  The list macro takes one parameter; its body calls that parameter once per
+ *  instruction, with these arguments:
+ *  @li @c op   The operation, a @ref duct_noise_op_t value.
+ *  @li @c a    The slot the operation reads or writes.
+ *  @li @c b    The second slot for @c noise_op_dh, or the flags for @c noise_op_ephem
+ *              and @c noise_op_psk; the other operations ignore it.
+ *  @li @c ...  Optional condition: a @ref duct_noise_pred_mode_t value and its slot.
+ *              The instruction runs only while the condition is true; without a
+ *              condition it always runs.
+ *
+ *  A message ends with a @c noise_op_msg_end token; one message per line keeps the
+ *  list readable. To define a program, write the list and name it in
+ *  @ref DUCT_NOISE_DEFINE_HANDSHAKE.
+ *  @{
+ */
+
+/** @brief The instruction of one token.
+ *  @return A @ref duct_noise_insn_t, as a constant expression.
+ *  @hideinitializer
+ */
+#define duct_noise_token_insn(op_, a_, b_, ...)                                             \
+    ((duct_noise_insn_t){ (op_), (uint8_t)(a_), (uint8_t)(b_),                               \
+                          0u __VA_OPT__(+ duct_noise_pred(__VA_ARGS__)) }),
+
+/** @brief The weight of one token in the message count.
+ *  @return @c + 1 for @c noise_op_msg_end, @c + 0 for every other operation; summed
+ *          over the whole list, it is the message count.
+ */
+#define duct_noise_token_msgs(op_, ...)                                                     \
+    + ((op_) == noise_op_msg_end)
+
+/** @brief The share of one token in the PSK flag.
+ *  @return @c || 1 for @c noise_op_psk, @c || 0 for every other operation; OR-ed
+ *          over the whole list, it is true when the handshake mixes a PSK.
+ */
+#define duct_noise_token_psk(op_, ...)                                                      \
+    || ((op_) == noise_op_psk)
+
+/** @brief Definition of the handshake program @p sym_ and its instruction table.
+ *
+ *  Both are @c static const; the table's name is @c duct_noise_insns_ followed by
+ *  @p sym_, and the table ends with @c noise_op_pat_end.
+ *
+ *  @param sym_        Name of the @ref duct_noise_prog_t object.
+ *  @param wire_name_  Name of the pattern on the wire, kept in @c duct_noise_prog_t.name.
+ *  @param tokens_     The token list: a macro of one parameter; its body calls that
+ *                    parameter once per instruction.
+ *  @code
+ *  #define s_tokens_nn(T) T(noise_op_ephem, 0u, fl_op_none) T(noise_op_msg_end, 0u, 0u)
+ *  DUCT_NOISE_DEFINE_HANDSHAKE(nn, "NN", s_tokens_nn);
+ *  #undef s_tokens_nn
+ *  @endcode
+ *  @hideinitializer
+ */
+#define DUCT_NOISE_DEFINE_HANDSHAKE(sym_, wire_name_, tokens_)                               \
+    static const duct_noise_insn_t duct_noise_insns_##sym_[] = {                             \
+        tokens_(duct_noise_token_insn)                                                       \
+        duct_noise_op(noise_op_pat_end, 0u, 0u),                                             \
+    };                                                                                       \
+    static const duct_noise_prog_t sym_ = {                                                  \
+        .name    = (wire_name_),                                                             \
+        .n_msgs  = 0u tokens_(duct_noise_token_msgs),                                         \
+        .has_psk = false tokens_(duct_noise_token_psk),                                       \
+        .insns   = duct_noise_insns_##sym_,                                                  \
     }
+
+/** @brief Definition of the handshake program @p sym_ for other translation units.
+ *
+ *  The same as @ref DUCT_NOISE_DEFINE_HANDSHAKE, except that the program is visible
+ *  to other translation units under the name @c duct_noise_ followed by @p sym_.
+ *
+ *  @param sym_        Name of the program; the prefix @c duct_noise_ is added.
+ *  @param wire_name_  Name of the pattern on the wire.
+ *  @param tokens_     The token list, as for @ref DUCT_NOISE_DEFINE_HANDSHAKE.
+ *  @hideinitializer
+ */
+#define DUCT_NOISE_PUBLISH_HANDSHAKE(sym_, wire_name_, tokens_)                              \
+    static const duct_noise_insn_t duct_noise_insns_##sym_[] = {                             \
+        tokens_(duct_noise_token_insn)                                                       \
+        duct_noise_op(noise_op_pat_end, 0u, 0u),                                             \
+    };                                                                                       \
+    const duct_noise_prog_t duct_noise_##sym_ = {                                            \
+        .name    = (wire_name_),                                                             \
+        .n_msgs  = 0u tokens_(duct_noise_token_msgs),                                         \
+        .has_psk = false tokens_(duct_noise_token_psk),                                       \
+        .insns   = duct_noise_insns_##sym_,                                                  \
+    }
+
+/** @} */
 
 /** @brief Caller-provided key material for one @c fl_nslot_static slot in slot order. */
 typedef struct duct_noise_static_slot {
@@ -232,6 +327,8 @@ const duct_noise_hs_codec_t *duct_noise_hs_len2_be(void);
 const duct_noise_hs_codec_t *duct_noise_hs_raw(void);
 const duct_noise_hs_codec_t *duct_noise_hs_dgram_frag(void);
 const duct_noise_hs_codec_t *duct_noise_hs_stream_chunk(void);
+extern const duct_noise_hs_codec_t duct_noise_hs_codec_len2_be, duct_noise_hs_codec_raw,
+                                    duct_noise_hs_codec_dgram_frag, duct_noise_hs_codec_stream_chunk;
 
 /** @brief Capability flags of a @ref duct_noise_tp_codec_t transport framing object. */
 typedef enum duct_noise_tp_codec_flags : uint8_t {
@@ -292,6 +389,8 @@ typedef struct duct_noise_tp_codec {
 const duct_noise_tp_codec_t *duct_noise_tp_len2_be_ctr8(void);
 const duct_noise_tp_codec_t *duct_noise_tp_dgram_ctr4(void);
 const duct_noise_tp_codec_t *duct_noise_tp_enc_len2_le(void);
+extern const duct_noise_tp_codec_t duct_noise_tp_codec_len2_be_ctr8, duct_noise_tp_codec_dgram_ctr4,
+                                    duct_noise_tp_codec_enc_len2_le;
 
 typedef enum duct_noise_mask_mode : uint8_t {
     noise_mask_ephemeral = 0,
@@ -311,34 +410,7 @@ typedef struct duct_noise_wire_fmt {
 
 const duct_noise_prog_t *duct_noise_prog_ikpsk2(void);
 const duct_noise_prog_t *duct_noise_prog_xkpsk3(void);
-const duct_noise_prog_t *duct_noise_prog_xxpsk3(void);
-const duct_noise_prog_t *duct_noise_prog_nx(void);
-const duct_noise_prog_t *duct_noise_prog_xx(void);
-const duct_noise_prog_t *duct_noise_prog_nn(void);
-const duct_noise_prog_t *duct_noise_prog_ikhfspsk2(void);
-const duct_noise_prog_t *duct_noise_prog_kem_ikpsk2(void);
-
-/** @brief Built-in Noise handshake pattern selector when @c duct_noise_suite_t.prog is null.
- *  The transcript starts from the pattern's full protocol name, so two ends
- *  running different patterns do not agree on a key. */
-typedef enum duct_noise_pattern : uint8_t {
-    noise_pattern_ikpsk2 = 0, /**< Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s: two messages, the initiator's
-                                *  static key in message 1. */
-    noise_pattern_xkpsk3,     /**< Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s: three messages, the initiator's
-                                *  static key in message 3 and the PSK mixed at its end. */
-    noise_pattern_xxpsk3,     /**< Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s: three messages, mutual unknown
-                                *  statics plus trailing PSK. */
-    noise_pattern_nx,         /**< Noise_NX_25519_ChaChaPoly_BLAKE2s: two messages, responder static
-                                *  transmitted in message 2. */
-    noise_pattern_xx,         /**< Noise_XX_25519_ChaChaPoly_BLAKE2s: three messages, mutual static
-                                *  keys transmitted without pre-messages. */
-    noise_pattern_nn,         /**< Noise_NN_25519_ChaChaPoly_BLAKE2s: two messages, unauthenticated
-                                *  ephemeral-only DH. */
-    noise_pattern_count,      /**< Count of built-in DH patterns, not a pattern. */
-} duct_noise_pattern_t;
-
-static_assert(sizeof(duct_noise_pattern_t) == sizeof(uint8_t),
-    "duct_noise_pattern_t must be 8 bits wide");
+extern const duct_noise_prog_t duct_noise_ikpsk2, duct_noise_xkpsk3;
 
 typedef enum duct_noise_transport_flags : uint8_t {
     fl_noise_xport_none   = 0u,
@@ -359,26 +431,28 @@ typedef enum duct_noise_rekey_flags : uint8_t {
 static_assert(sizeof(duct_noise_rekey_flags_t) == sizeof(uint8_t),
     "duct_noise_rekey_flags_t width");
 
-/** @brief Unified handshake suite of a Noise engine instance (zero selects @c Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s). */
+/** @brief Unified handshake suite of a Noise engine instance: every field is the consumer's word. */
 typedef struct duct_noise_suite {
-    duct_noise_pattern_t          pattern; /**< Built-in pattern when @c prog is null (0 = @c noise_pattern_ikpsk2). */
+    /** @brief Framings the suite resolves under; @c fl_noise_xport_none admits both. */
     duct_noise_transport_flags_t  transport_flags;
-    /** @brief Optional extended single-slot PSK width in bytes (0 defaults to @ref duct_noise_key_size). */
-    uint8_t                       psk_len;
-    /** @brief Optional explicit per-slot PSK widths (0 uses single @c psk_len slot). */
+    /** @brief PSK slots, one width each in @c psk_lens; a program mixing a PSK needs at least one. */
     uint8_t                       n_psk_slots;
+    /** @brief Who may open a rekey, and whether the last PSK slot carries the epoch into it. */
     duct_noise_rekey_flags_t      rekey_flags;
     /** @brief Number of KEX/SIG slots in @c slots (at most @ref duct_noise_max_kex_slots). */
     uint8_t                       n_slots;
+    /** @brief Hash of the transcript, the keys and the masks. */
     const duct_crypto_hash_t     *hash;
+    /** @brief AEAD of the handshake and the transport; its key length at most the hash length. */
     const duct_crypto_aead_t     *aead;
     const uint8_t                *psk_lens duct_ptr_counted_by(n_psk_slots);
     /** @brief KEX/SIG slot definitions indexed by @c prog and @c rekey_prog. */
     const duct_noise_slot_spec_t *slots duct_ptr_counted_by(n_slots);
-    /** @brief Custom slot bytecode program for the initial handshake (nullptr uses built-in @c pattern). */
+    /** @brief Slot bytecode program of the initial handshake. */
     const duct_noise_prog_t      *prog;
-    /** @brief Optional custom rekey bytecode program (2..8 messages; defaults to compatible 2-msg exchange). */
+    /** @brief Slot bytecode program of the rekey exchange (2..8 messages with authentication). */
     const duct_noise_prog_t      *rekey_prog;
+    /** @brief Handshake and transport codecs and the mask mode, named for the framing the suite resolves under. */
     duct_noise_wire_fmt_t         fmt;
 } duct_noise_suite_t;
 
@@ -386,7 +460,7 @@ typedef struct duct_noise_suite {
 typedef struct duct_noise_cfg {
     size_t                          n_static_slots;
     const duct_noise_static_slot_t *static_slots duct_ptr_counted_by(n_static_slots);
-    /** @brief Single-slot PSK slice when @c n_psks == 0 (empty uses all-zero default). */
+    /** @brief Single-slot PSK slice when @c n_psks == 0; an initiator of a PSK program names it. */
     duct_view_cu8                   psk;
     /** @brief Optional multi-PSK array matching @c suite.psk_lens in slot order. */
     size_t                          n_psks;
@@ -413,9 +487,9 @@ typedef struct duct_noise_cfg {
     unsigned                        n_allowed;
     /** @brief First resend delay on a datagram handshake, milliseconds (0 disables timer resend). */
     uint16_t                        hs_rto_ms;
-    /** @brief Optional pre-resolved suite snapshot from @ref duct_noise_resolve (skips per-conn resolve/warm-up). */
+    /** @brief Optional pre-resolved suite snapshot from @ref duct_noise_resolve_suite (skips per-conn resolve/warm-up). */
     const struct duct_noise_resolved *resolved;
-    /** @brief Suite of a conn's first exchange (zero selects @c Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s). */
+    /** @brief Suite of a conn's first exchange, resolved per conn unless @c resolved is set. */
     duct_noise_suite_t              suite;
 } duct_noise_cfg_t;
 
@@ -449,32 +523,11 @@ duct_noise_resolve_suite(duct_noise_resolved_t *out, const duct_noise_suite_t *s
 [[nodiscard]] bool
 duct_noise_resolve_suite_diag(duct_noise_resolved_t *out, const duct_noise_suite_t *suite,
                               duct_seal_framing_t framing, duct_noise_diag_t *out_diag);
-[[nodiscard]] bool
-duct_noise_resolve_pattern(duct_noise_resolved_t *out, duct_noise_pattern_t pattern,
-                           duct_seal_framing_t framing);
-[[nodiscard]] bool
-duct_noise_resolve_pattern_diag(duct_noise_resolved_t *out, duct_noise_pattern_t pattern,
-                                duct_seal_framing_t framing, duct_noise_diag_t *out_diag);
 
 /** @brief Build a Noise vtbl from a pre-resolved @ref duct_noise_resolved_t without re-validating. */
 [[nodiscard]] bool
 duct_noise_vtbl_for_resolved(duct_seal_engine_vtbl_t *out, const duct_noise_resolved_t *resolved,
                              duct_seal_framing_t framing, size_t hs_budget, size_t hello_max);
-
-#ifndef __cplusplus
-/** @brief Type-dispatched @c duct_noise_resolve entry point accepting @c (out, spec, framing[, out_diag]). */
-#define duct_noise_resolve(out_, spec_, framing_, ...)                          \
-    ({                                                                          \
-        duct_noise_diag_t *_nd[] = { nullptr __VA_OPT__(, __VA_ARGS__) };       \
-        constexpr size_t _nnd = sizeof(_nd) / sizeof(_nd[0]);                   \
-        static_assert(_nnd <= 2u,                                               \
-            "duct_noise_resolve takes (out, spec, framing[, out_diag])");       \
-        (_Generic((spec_),                                                      \
-            duct_noise_pattern_t:              duct_noise_resolve_pattern_diag, \
-            default:                           duct_noise_resolve_suite_diag))  \
-            ((out_), (spec_), (framing_), _nnd == 2u ? _nd[1] : nullptr);       \
-    })
-#endif
 
 /** @brief Noise engine vtbl whose PDUs lead with a 2-byte big-endian length.
  *
@@ -520,32 +573,6 @@ duct_noise_vtbl_for_suite(duct_seal_engine_vtbl_t *out, const duct_noise_suite_t
 [[nodiscard]] bool
 duct_noise_vtbl_for_cfg(duct_seal_engine_vtbl_t *out, const duct_noise_cfg_t *cfg,
                         duct_seal_framing_t framing, size_t hs_budget, size_t hello_max);
-
-/** @brief Build a Noise vtbl directly from a built-in @ref duct_noise_pattern_t enum. */
-[[nodiscard]] bool
-duct_noise_vtbl_for_pattern(duct_seal_engine_vtbl_t *out, duct_noise_pattern_t pattern,
-                            duct_seal_framing_t framing, size_t hs_budget, size_t hello_max);
-
-#ifndef __cplusplus
-/** @brief Arity- and type-overloaded @c duct_noise_vtbl_for_suite entry point.
- *  Accepts @c (out, suite|resolved|cfg|pattern, framing[, hs_budget[, hello_max]]).
- *  Omitted optional arguments default to 0, auto-sizing @c engine_hs_budget from the suite/config. */
-#define duct_noise_vtbl_for_suite(out, spec, framing, ...)                                          \
-    ({                                                                                              \
-        size_t _nv[] = { 0u __VA_OPT__(, __VA_ARGS__), 0u, 0u };                                    \
-        constexpr size_t _nc = sizeof(_nv) / sizeof(size_t) - 3u;                                   \
-        static_assert(_nc <= 2u,                                                                    \
-            "duct_noise_vtbl_for_suite takes (out, spec, framing[, hs_budget[, hello_max]])");       \
-        (_Generic((spec),                                                                           \
-            const duct_noise_cfg_t *:          duct_noise_vtbl_for_cfg,                             \
-            duct_noise_cfg_t *:                duct_noise_vtbl_for_cfg,                             \
-            const duct_noise_resolved_t *:     duct_noise_vtbl_for_resolved,                        \
-            duct_noise_resolved_t *:           duct_noise_vtbl_for_resolved,                        \
-            duct_noise_pattern_t:              duct_noise_vtbl_for_pattern,                         \
-            default:                           (duct_noise_vtbl_for_suite)))                        \
-            ((out), (spec), (framing), _nc >= 1u ? _nv[1] : 0u, _nc >= 2u ? _nv[2] : 0u);           \
-    })
-#endif
 
 /** @name Standalone handshake & transport state machine
  *  Direct step-by-step Noise execution for integrators and tests driving framing

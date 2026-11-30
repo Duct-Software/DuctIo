@@ -46,6 +46,7 @@
 
 #include "test_helpers.h"
 #include "dgram_test_helpers.h"
+#include "noise_test_suites.h"
 
 static constexpr size_t  dl_lead  = duct_seal_lead_size;
 static constexpr size_t  dl_cap   = 2048u;
@@ -675,10 +676,11 @@ done:
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (!duct_noise_keypair_generate_for(nullptr,
+    t_noise_suites_init();
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ g_srv_priv, sizeof g_srv_priv },
             (duct_view_u8){ g_srv_pub, sizeof g_srv_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ g_cli_priv, sizeof g_cli_priv },
             (duct_view_u8){ g_cli_pub, sizeof g_cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "dgram_lead: keypair generation failed\n");
@@ -695,8 +697,12 @@ int main(void)
     };
     g_srv_cfg.n_static_slots = 1u;
     g_srv_cfg.static_slots   = &g_srv_slot;
+    g_srv_cfg.suite          = t_noise_suite(t_noise_ikpsk2, true);
+    g_srv_cfg.psk            = t_noise_psk();
     g_cli_cfg.n_static_slots = 1u;
     g_cli_cfg.static_slots   = &g_cli_slot;
+    g_cli_cfg.suite          = t_noise_suite(t_noise_ikpsk2, true);
+    g_cli_cfg.psk            = t_noise_psk();
 
     static constexpr size_t widths[] = { dl_lead, dl_lead + 4u };
     auto err = dl_cfg();

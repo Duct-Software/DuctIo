@@ -310,6 +310,24 @@ duct_ffi_noise_slot_kex(const duct_crypto_kex_t *kex, duct_noise_slot_flags_t fl
 DUCT_FFI_API duct_noise_slot_spec_t
 duct_ffi_noise_slot_sig(const duct_crypto_sig_t *sig, duct_noise_slot_flags_t flags);
 
+/** @brief The two partitions the binding's Noise suite is built on. */
+typedef enum duct_ffi_noise_handshake : uint8_t {
+    duct_ffi_noise_ikpsk2 = 0, /**< @c IKpsk2: the initiator's static key rides message 1. */
+    duct_ffi_noise_xkpsk3,     /**< @c XKpsk3: the initiator's static key rides message 3 under a PSK. */
+} duct_ffi_noise_handshake_t;
+
+/** @brief The binding's Noise KEX: X25519, @c nullptr in a build without the OpenSSL primitives. */
+DUCT_FFI_API const duct_crypto_kex_t *duct_ffi_noise_kex(void);
+
+/** @brief Write the binding's Noise suite for @p handshake into @p out: X25519, ChaChaPoly, BLAKE2s,
+ *  one PSK of 32 bytes, @c IKpsk2 as the rekey exchange and the codecs of @p datagram framing.
+ *  @p slots_out takes the two KEX slots and @p psk_lens_out the PSK width that @p out points at.
+ *  @return false in a build without the OpenSSL primitives. */
+DUCT_FFI_API bool
+duct_ffi_noise_suite(duct_ffi_noise_handshake_t handshake, bool datagram,
+                     duct_noise_slot_spec_t slots_out[2], uint8_t psk_lens_out[1],
+                     duct_noise_suite_t *out);
+
 /** @} */
 #endif
 

@@ -50,6 +50,7 @@
 #endif
 
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 static constexpr unsigned wait_ms = 5000u;
 static constexpr duct_conn_id_t ur_host_leg = 1u;
@@ -482,12 +483,13 @@ static const char *ur_device_dropped(duct_engine_t *io)
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
 
     uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size];
     uint8_t cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ srv_priv, sizeof srv_priv }, (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ cli_priv, sizeof cli_priv }, (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "unseal_redirect: keypair generation failed\n");
         return 1;
@@ -500,8 +502,10 @@ int main(void)
         .priv = { cli_priv, sizeof cli_priv }, .pub = { cli_pub, sizeof cli_pub },
         .remote_pub = { srv_pub, sizeof srv_pub },
     };
-    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = &srv_slot };
-    duct_noise_cfg_t cli_cfg = { .n_static_slots = 1u, .static_slots = &cli_slot };
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = &srv_slot,
+                                 .suite = t_noise_suite(t_noise_ikpsk2, true), .psk = t_noise_psk() };
+    duct_noise_cfg_t cli_cfg = { .n_static_slots = 1u, .static_slots = &cli_slot,
+                                 .suite = t_noise_suite(t_noise_ikpsk2, true), .psk = t_noise_psk() };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){
         .io_threads = 1, .workers = 1,

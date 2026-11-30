@@ -55,6 +55,7 @@
 
 #include "test_helpers.h"
 #include "dgram_test_helpers.h"
+#include "noise_test_suites.h"
 
 #ifndef _WIN32
 #include <netinet/in.h>
@@ -320,7 +321,7 @@ vpn_create_state(duct_session_t *s, void *ctx, void **out)
     vst->psk = pctx->psk;
     vst->reject_after_ms = pctx->reject_after_ms;
     const duct_view_cu8 psk_v = { pctx->psk, 32u };
-    vst->hs = duct_noise_hs_create(nullptr, seal_framing_datagram, 1u, pctx->server_slot,
+    vst->hs = duct_noise_hs_create(t_noise_ptr(t_noise_ikpsk2, true), seal_framing_datagram, 1u, pctx->server_slot,
                                    1u, &psk_v, (duct_view_cu8){}, false, (duct_view_cu8){});
     if (!vst->hs) {
         vpn_index_free(pctx->idx_table, vst->recv_index);
@@ -515,7 +516,7 @@ vpn_handle_handshake(vpn_session_state_t *vst, const duct_frame_t *frame, duct_r
             return rc_ok;
         }
         const duct_view_cu8 psk_v = { vst->psk, 32u };
-        vst->hs = duct_noise_hs_create(nullptr, seal_framing_datagram, 1u, vst->server_slot,
+        vst->hs = duct_noise_hs_create(t_noise_ptr(t_noise_ikpsk2, true), seal_framing_datagram, 1u, vst->server_slot,
                                        1u, &psk_v, (duct_view_cu8){}, false, (duct_view_cu8){});
         return rc_drop;
     }
@@ -523,7 +524,7 @@ vpn_handle_handshake(vpn_session_state_t *vst, const duct_frame_t *frame, duct_r
     if (vst->rehandshake_hs)
         duct_noise_hs_destroy(vst->rehandshake_hs);
     const duct_view_cu8 psk_v = { vst->psk, 32u };
-    vst->rehandshake_hs = duct_noise_hs_create(nullptr, seal_framing_datagram, 1u, vst->server_slot,
+    vst->rehandshake_hs = duct_noise_hs_create(t_noise_ptr(t_noise_ikpsk2, true), seal_framing_datagram, 1u, vst->server_slot,
                                                1u, &psk_v, (duct_view_cu8){}, false, (duct_view_cu8){});
     duct_do_if(!vst->rehandshake_hs, return rc_drop);
 
@@ -676,6 +677,7 @@ s_client_round(duct_sock_t fd, duct_noise_transport_t *t, uint32_t recv_index,
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
 
     duct_engine_t *io = nullptr;
     duct_wire_t *wire = nullptr;
@@ -698,9 +700,9 @@ int main(void)
     vpn_proto_ctx_t pctx = {};
     uint32_t recv_index = 0u, recv_index_rekeyed = 0u;
 
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ srv_priv, sizeof srv_priv }, (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ cli_priv, sizeof cli_priv }, (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         err = "keypair generation failed";
         goto cleanup;
@@ -778,7 +780,7 @@ int main(void)
     }
 
     const duct_view_cu8 psk_v = { psk, sizeof psk };
-    hs_i = duct_noise_hs_create(nullptr, seal_framing_datagram, 1u, &cli_slot, 1u, &psk_v,
+    hs_i = duct_noise_hs_create(t_noise_ptr(t_noise_ikpsk2, true), seal_framing_datagram, 1u, &cli_slot, 1u, &psk_v,
                                 (duct_view_cu8){}, true, (duct_view_cu8){});
     if (!hs_i) { err = "handshake state create failed"; goto cleanup; }
 
@@ -814,7 +816,7 @@ int main(void)
      * same wire type byte that started the original handshake must work
      * again here, this time producing a fresh message 2 and swapping in
      * fresh transport keys, in place, on the same session/recv_index. */
-    hs_i = duct_noise_hs_create(nullptr, seal_framing_datagram, 1u, &cli_slot, 1u, &psk_v,
+    hs_i = duct_noise_hs_create(t_noise_ptr(t_noise_ikpsk2, true), seal_framing_datagram, 1u, &cli_slot, 1u, &psk_v,
                                 (duct_view_cu8){}, true, (duct_view_cu8){});
     if (!hs_i) { err = "re-handshake state create failed"; goto cleanup; }
     err = s_client_handshake(fd, hs_i, mac1_key, &recv_index_rekeyed);

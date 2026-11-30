@@ -52,6 +52,12 @@ typedef struct {
     app_ctx_t *app;
 } session_state_t;
 
+#define s_tokens_custom_ikpsk2(T)                                                                \
+    T(noise_op_ephem, 0u, fl_op_none) T(noise_op_dh, 0u, 1u) T(noise_op_static, 1u, fl_op_none)  \
+    T(noise_op_dh, 1u, 1u) T(noise_op_msg_end, 0u, 0u)                                            \
+    T(noise_op_ephem, 0u, fl_op_mix_key) T(noise_op_dh, 0u, 0u) T(noise_op_dh, 1u, 0u)            \
+    T(noise_op_psk, 0u, fl_op_psk_dynamic) T(noise_op_msg_end, 0u, 0u)
+
 /** @brief Application-owned Noise preset descriptor: minimal 2-message IKpsk2 on
  *  explicit KEX slots using SHA-256 + AES-256-GCM over length-prefixed PDUs. */
 static duct_result_t s_custom_suite_init(duct_noise_slot_spec_t slots_out[static 2],
@@ -63,24 +69,17 @@ static duct_result_t s_custom_suite_init(duct_noise_slot_spec_t slots_out[static
     auto aead = duct_crypto_aead_ossl_aes256gcm();
     duct_do_if(!kex || !hash || !aead, return rc_not_supported);
 
-    DUCT_NOISE_DEF_PROG(prog, "CustomIKpsk2", 2u, true,
-        duct_noise_op(noise_op_ephem,   0u, fl_op_none),
-        duct_noise_op(noise_op_dh,      0u, 1u),
-        duct_noise_op(noise_op_static,  1u, fl_op_none),
-        duct_noise_op(noise_op_dh,      1u, 1u),
-        duct_noise_op(noise_op_msg_end, 0u, 0u),
-        duct_noise_op(noise_op_ephem,   0u, fl_op_mix_key),
-        duct_noise_op(noise_op_dh,      0u, 0u),
-        duct_noise_op(noise_op_dh,      1u, 0u),
-        duct_noise_op(noise_op_psk,     0u, fl_op_psk_dynamic),
-        duct_noise_op(noise_op_msg_end, 0u, 0u));
+    DUCT_NOISE_DEFINE_HANDSHAKE(prog, "CustomIKpsk2", s_tokens_custom_ikpsk2);
+    static const uint8_t psk_lens[] = { 32u };
 
     slots_out[0] = (duct_noise_slot_spec_t){ .kex = kex, .flags = fl_nslot_none };
     slots_out[1] = (duct_noise_slot_spec_t){ .kex = kex, .flags = fl_nslot_static | fl_nslot_pre_resp };
 
     const duct_noise_suite_t suite = {
-        .hash    = hash,
-        .aead    = aead,
+        .hash        = hash,
+        .aead        = aead,
+        .n_psk_slots = 1u,
+        .psk_lens    = psk_lens,
         .fmt     = {
             .hs_codec  = duct_noise_hs_len2_be(),
             .tp_codec  = duct_noise_tp_len2_be_ctr8(),
@@ -88,15 +87,18 @@ static duct_result_t s_custom_suite_init(duct_noise_slot_spec_t slots_out[static
         },
         .n_slots = 2u,
         .slots   = slots_out,
-        .prog    = &prog,
+        .prog       = &prog,
+        .rekey_prog = &prog,
     };
 
     duct_noise_diag_t diag = {};
-    bool ok = duct_noise_resolve(resolved_out, &suite, seal_framing_stream, &diag);
+    bool ok = duct_noise_resolve_suite_diag(resolved_out, &suite, seal_framing_stream, &diag);
     duct_do_if(!ok, return diag.code != rc_ok ? diag.code : rc_invalid_arg);
-    return duct_noise_vtbl_for_suite(vtbl_out, resolved_out, seal_framing_stream, 0u, s_hello_len)
+    return duct_noise_vtbl_for_resolved(vtbl_out, resolved_out, seal_framing_stream, 0u, s_hello_len)
          ? rc_ok : rc_invalid_arg;
 }
+
+#undef s_tokens_custom_ikpsk2
 
 static bool s_verify_peer(void *ctx, duct_view_cu8 peer_pub)
 {

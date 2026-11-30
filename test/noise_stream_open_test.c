@@ -32,6 +32,7 @@
 #endif
 
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 #ifdef __linux__
 /** @brief Byte offset of @c tcpi_data_segs_in in the kernel's @c struct tcp_info.
@@ -144,7 +145,7 @@ static bool so_psk_for(void *ctx, [[maybe_unused]] uint8_t psk_slot,
  *  @return nullptr when each held, else what failed. */
 static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
                            const duct_noise_static_slot_t *srv_slot, const uint8_t *psk,
-                           duct_noise_pattern_t pattern)
+                           t_noise_handshake_t pattern)
 {
     struct pollfd pfd = { .fd = lfd, .events = POLLIN };
     if (poll(&pfd, 1, TH_ROUNDTRIP_TIMEOUT_MS) <= 0)
@@ -190,14 +191,14 @@ static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
         goto done;
     }
 #endif
-    const duct_noise_suite_t hs_suite = { .pattern = pattern };
+    const duct_noise_suite_t hs_suite = t_noise_suite(pattern, false);
     const duct_view_cu8 psk_v = { psk, duct_noise_key_size };
     hs = duct_noise_hs_create(&hs_suite, seal_framing_stream, 1u, srv_slot,
                               psk ? 1u : 0u, psk ? &psk_v : nullptr,
                               (duct_view_cu8){}, false, (duct_view_cu8){});
     if (!hs) { err = "responder handshake create failed"; goto done; }
     ok = duct_noise_hs_read_step(hs, (duct_view_cu8){ buf, len }, nullptr,
-                                 pattern == noise_pattern_xkpsk3 ? (duct_view_u8){}
+                                 pattern == t_noise_xkpsk3 ? (duct_view_u8){}
                                                                  : (duct_view_u8){ learned, sizeof learned },
                                  nullptr, (duct_view_u8){ offer, sizeof offer }, &offer_len);
     if (!ok) {
@@ -216,7 +217,7 @@ static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
         err = "message 2 send failed";
         goto done;
     }
-    if (pattern == noise_pattern_xkpsk3) {
+    if (pattern == t_noise_xkpsk3) {
         len = so_read_pdu(fd, buf, sizeof buf);
         if (!len) {
             err = "the client's message 3 never arrived";
@@ -231,7 +232,7 @@ static const char *so_peer(duct_sock_t lfd, const so_case_t *c,
         }
     }
     if (!duct_noise_hs_split(hs, &tp)) { err = "responder split failed"; goto done; }
-    if (pattern == noise_pattern_xkpsk3)
+    if (pattern == t_noise_xkpsk3)
         goto done;
     len = so_read_pdu(fd, buf, sizeof buf);
     if (!len) {
@@ -252,15 +253,16 @@ done:
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    duct_noise_pattern_t pattern = argc > 1 && strcmp(argv[1], "xk") == 0 ? noise_pattern_xkpsk3
-                                                                          : noise_pattern_ikpsk2;
+    t_noise_suites_init();
+    t_noise_handshake_t pattern = argc > 1 && strcmp(argv[1], "xk") == 0 ? t_noise_xkpsk3
+                                                                          : t_noise_ikpsk2;
 
     uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
             cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ srv_priv, sizeof srv_priv },
             (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ cli_priv, sizeof cli_priv },
             (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "noise_stream_open: keypair generation failed\n");
@@ -278,7 +280,8 @@ int main(int argc, char **argv)
     uint8_t psk[duct_noise_key_size] = {};
     duct_noise_cfg_t cli_cfg = { .n_static_slots = 1u, .static_slots = &cli_slot,
                                  .opening_next = so_next,
-                                 .suite = { .pattern = pattern } };
+                                 .suite = t_noise_suite(pattern, false),
+                                 .psk = { psk, sizeof psk } };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) {
@@ -338,6 +341,6 @@ done:
     }
     printf("noise_stream_open: OK (%s, the opening's packets ahead of message 1 on a stream, "
            "the stream's limit, a ceiling that cuts it, none without one)\n",
-           pattern == noise_pattern_xkpsk3 ? "XKpsk3" : "IKpsk2");
+           pattern == t_noise_xkpsk3 ? "XKpsk3" : "IKpsk2");
     return 0;
 }

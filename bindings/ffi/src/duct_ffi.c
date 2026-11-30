@@ -112,7 +112,7 @@ static const duct_ffi_type_info_t s_ffi_types[] = {
     s_ffi_type_item(duct_noise_tp_codec_t)
     s_ffi_type_item(duct_noise_mask_mode_t)
     s_ffi_type_item(duct_noise_wire_fmt_t)
-    s_ffi_type_item(duct_noise_pattern_t)
+    s_ffi_type_item(duct_ffi_noise_handshake_t)
     s_ffi_type_item(duct_noise_transport_flags_t)
     s_ffi_type_item(duct_noise_rekey_flags_t)
     s_ffi_type_item(duct_noise_suite_t)
@@ -216,7 +216,6 @@ static const duct_ffi_const_info_t s_ffi_consts[] = {
     s_ffi_uconst_item(duct_noise_max_psk_len)
     s_ffi_uconst_item(duct_noise_resolved_words)
     s_ffi_uconst_item(duct_noise_hs_pad_max)
-    s_ffi_uconst_item(noise_pattern_count)
 #endif
 };
 
@@ -666,5 +665,48 @@ duct_noise_slot_spec_t
 duct_ffi_noise_slot_sig(const duct_crypto_sig_t *sig, duct_noise_slot_flags_t flags)
 {
     return duct_noise_slot_sig(sig, flags);
+}
+
+const duct_crypto_kex_t *duct_ffi_noise_kex(void)
+{
+#if DUCT_BUILD_WITH_OPENSSL
+    return duct_crypto_kex_ossl_x25519();
+#else
+    return nullptr;
+#endif
+}
+
+bool duct_ffi_noise_suite([[maybe_unused]] duct_ffi_noise_handshake_t handshake,
+                          [[maybe_unused]] bool datagram,
+                          [[maybe_unused]] duct_noise_slot_spec_t slots_out[2],
+                          [[maybe_unused]] uint8_t psk_lens_out[1],
+                          duct_noise_suite_t *out)
+{
+    if (!out)
+        return false;
+#if DUCT_BUILD_WITH_OPENSSL
+    const duct_crypto_kex_t *kex = duct_crypto_kex_ossl_x25519();
+    slots_out[0] = duct_noise_slot_kex(kex, fl_nslot_none);
+    slots_out[1] = duct_noise_slot_kex(kex, fl_nslot_static | fl_nslot_pre_resp);
+    psk_lens_out[0] = 32u;
+    *out = (duct_noise_suite_t){
+        .hash        = duct_crypto_hash_ossl_blake2s(),
+        .aead        = duct_crypto_aead_ossl_chachapoly(),
+        .n_psk_slots = 1u,
+        .psk_lens    = psk_lens_out,
+        .n_slots     = 2u,
+        .slots       = slots_out,
+        .prog        = handshake == duct_ffi_noise_xkpsk3 ? duct_noise_prog_xkpsk3() : duct_noise_prog_ikpsk2(),
+        .rekey_prog  = duct_noise_prog_ikpsk2(),
+        .fmt         = {
+            .hs_codec  = datagram ? duct_noise_hs_dgram_frag() : duct_noise_hs_len2_be(),
+            .tp_codec  = datagram ? duct_noise_tp_dgram_ctr4() : duct_noise_tp_len2_be_ctr8(),
+            .mask_mode = noise_mask_ephemeral,
+        },
+    };
+    return true;
+#else
+    return false;
+#endif
 }
 #endif

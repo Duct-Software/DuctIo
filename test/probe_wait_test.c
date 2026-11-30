@@ -1079,6 +1079,120 @@ static bool sc_hold_park_refused(void)
     return ok;
 }
 
+/* ── Scenario 7c: a dial the engine makes from behind the parks ───────── */
+
+static atomic_int g_dial_open;
+static atomic_int g_dial_errs;
+static atomic_int g_dial_err_code;
+
+/** @brief Counts the opens of the sessions the engine's own dials carry. */
+static duct_result_t
+dial_on_open([[maybe_unused]] duct_session_t *s, [[maybe_unused]] duct_handle_t tok,
+             [[maybe_unused]] void *user_ctx, [[maybe_unused]] duct_response_t *out,
+             [[maybe_unused]] void *proto_state)
+{
+    duct_atomic_fetch(add, &g_dial_open, 1, release);
+    return rc_ok;
+}
+
+/** @brief Counts a dial's failure and keeps its code. */
+static duct_result_t
+dial_on_error([[maybe_unused]] duct_session_t *s, duct_result_t error,
+              [[maybe_unused]] duct_response_t *out, [[maybe_unused]] void *proto_state)
+{
+    duct_atomic_store(&g_dial_err_code, (int)error, relaxed);
+    duct_atomic_fetch(add, &g_dial_errs, 1, release);
+    return rc_ok;
+}
+
+/** @brief duct_io_connect past the window in which the io thread is still
+ *  taking the engine to running. */
+static duct_result_t s_dial_retry(duct_engine_t *io, const char *addr, duct_proto_t *proto)
+{
+    duct_result_t rc = rc_invalid_order;
+    for (unsigned waited = 0u; waited < 3000u && rc == rc_invalid_order; waited += 5u) {
+        rc = duct_io_connect(io, addr, proto, nullptr, x_tcp);
+        if (rc == rc_invalid_order)
+            th_sleep_ms(5u);
+    }
+    return rc;
+}
+
+/** @brief A dial the engine makes while silent peers hold a listener's parks: its record
+ *  sits past the parks' in the io thread's slab, and a record of the slab is no block of its
+ *  own, so the dial opens the way the first one does whatever sits in the bytes under its
+ *  record. Three dials from behind two, sixty-four and a hundred twenty-six parks read three
+ *  links of the slab apart. */
+static bool sc_dial_behind_parks(void)
+{
+    duct_atomic_store(&g_dial_open, 0, relaxed);
+    duct_atomic_store(&g_dial_errs, 0, relaxed);
+    auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
+    if (!io)
+        return false;
+    auto parked_wire = duct_wire_create_length_prefix(0u);
+    auto peer_wire = duct_wire_create_length_prefix(0u);
+    auto dial_wire = duct_wire_create_length_prefix(0u);
+    auto parked = duct_proto_create(&(duct_proto_cfg_t){
+        .name = "behind-parked", .wire = parked_wire, .on_frame = on_frame,
+        .preparse = lead_preparse, .preparse_mode = resolve_sync, .max_response = 4096u,
+    });
+    auto peer = duct_proto_create(&(duct_proto_cfg_t){
+        .name = "behind-peer", .wire = peer_wire, .on_frame = on_frame,
+    });
+    auto dial = duct_proto_create(&(duct_proto_cfg_t){
+        .name = "behind-dial", .wire = dial_wire, .on_frame = on_frame,
+        .on_session_open = dial_on_open, .on_error = dial_on_error,
+    });
+    if (parked) parked->owned_wire = parked_wire; else duct_wire_destroy(parked_wire);
+    if (peer) peer->owned_wire = peer_wire; else duct_wire_destroy(peer_wire);
+    if (dial) dial->owned_wire = dial_wire; else duct_wire_destroy(dial_wire);
+    const duct_proto_t *parked_protos[] = { parked };
+    uint16_t park_port = 0u, peer_port = 0u;
+    bool ok = parked && peer && dial
+           && duct_listener_bind(io, &(duct_listener_cfg_t){
+                  .addr = "127.0.0.1", .n_protos = 1u, .protos = parked_protos,
+                  .probe_wait_ms = 3u * long_wait_ms, .peek_min = sizeof lead_tag,
+              }, &park_port, nullptr, 0u, nullptr) == rc_ok
+           && duct_io_listen(io, "127.0.0.1", &peer_port, peer) == rc_ok;
+    pthread_t th;
+    bool running = ok && pthread_create(&th, nullptr, th_run, io) == 0;
+    duct_sock_t held[126] = {};
+    size_t parks = 0u;
+    if (ok) {
+        static const size_t behind[] = { 2u, 64u, sizeof held / sizeof *held };
+        char addr[32];
+        snprintf(addr, sizeof addr, "127.0.0.1:%u", (unsigned)peer_port);
+        for (size_t i = 0u; ok && i < sizeof behind / sizeof *behind; ++i) {
+            for (; parks < behind[i]; ++parks) {
+                held[parks] = th_connect(park_port);
+                ok = held[parks] != duct_sock_bad;
+            }
+            th_sleep_ms(300u); /* the parks settle ahead of the dial */
+            ok = ok && s_dial_retry(io, addr, dial) == rc_ok
+              && th_wait_int(&g_dial_open, (int)i + 1, 3000u)
+              && duct_atomic_load(&g_dial_errs, acquire) == 0;
+            if (!ok)
+                fprintf(stderr, "probe_wait: dial_behind_parks: behind %zu parks: opens=%d errors=%d code=%d\n",
+                        behind[i], duct_atomic_load(&g_dial_open, acquire),
+                        duct_atomic_load(&g_dial_errs, acquire),
+                        duct_atomic_load(&g_dial_err_code, relaxed));
+        }
+    }
+    for (size_t i = 0u; i < parks; ++i)
+        if (held[i] != duct_sock_bad)
+            close(held[i]);
+    if (running) {
+        duct_engine_stop(io);
+        pthread_join(th, nullptr);
+    }
+    duct_engine_destroy(io);
+    duct_proto_destroy(parked);
+    duct_proto_destroy(peer);
+    duct_proto_destroy(dial);
+    return ok;
+}
+
 /* ── Scenario 8: a minimum that can never be met is refused at the bind ── */
 
 static bool sc_min_args(void)
@@ -1168,6 +1282,7 @@ int main(void)
     if (!sc_hold_park_answer()) { fprintf(stderr, "probe_wait: hold_park_answer failed\n"); pass = 0; }
     if (!sc_park_cap())       { fprintf(stderr, "probe_wait: park_cap failed\n");       pass = 0; }
     if (!sc_hold_park_refused()) { fprintf(stderr, "probe_wait: hold_park_refused failed\n"); pass = 0; }
+    if (!sc_dial_behind_parks()) { fprintf(stderr, "probe_wait: dial_behind_parks failed\n"); pass = 0; }
     if (!sc_min_args())       { fprintf(stderr, "probe_wait: min_args failed\n");       pass = 0; }
 
     if (pass) {
@@ -1178,7 +1293,8 @@ int main(void)
                "a retry's reply leaves on the stranger's own stream, "
                "an admitted dial's reply leaves ahead of its session, "
                "a full park bound classifies the next dial at once, its refused hold "
-               "closing unanswered)\n");
+               "closing unanswered, "
+               "a dial from behind the parks opens whole)\n");
         return 0;
     }
     return 1;

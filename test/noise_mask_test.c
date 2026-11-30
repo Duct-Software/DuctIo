@@ -32,6 +32,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "noise_test_suites.h"
+
 static constexpr size_t draws   = 4096u;
 static constexpr size_t replays = 64u;
 
@@ -45,12 +47,12 @@ typedef struct {
     uint8_t              srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size];
     uint8_t              cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
     uint8_t              psk[duct_noise_key_size];
-    duct_noise_pattern_t pattern;
+    t_noise_handshake_t pattern;
 } world_t;
 
 /** @brief Both ends of one handshake and the messages between them. */
 typedef struct {
-    duct_noise_pattern_t pattern;
+    t_noise_handshake_t pattern;
     duct_noise_hs_t *init,
                     *resp;
     uint8_t          m1[256],
@@ -69,13 +71,21 @@ static struct {
     double top1, top2, curve1, curve2;
 } g_share;
 
+static bool s_mask(const uint8_t psk[duct_noise_key_size], uint8_t msg,
+                   const uint8_t tag[duct_noise_tag_size], uint8_t out[duct_noise_key_size])
+{
+    return duct_noise_ephemeral_mask(duct_crypto_hash_ossl_blake2s(),
+        (duct_view_cu8){ psk, duct_noise_key_size }, msg, (duct_view_cu8){ tag, duct_noise_tag_size },
+        duct_noise_key_size, out);
+}
+
 static bool world_open(world_t *w)
 {
     *w = (world_t){};
-    return duct_noise_keypair_generate_for(nullptr,
+    return duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ w->srv_priv, sizeof w->srv_priv },
             (duct_view_u8){ w->srv_pub,  sizeof w->srv_pub },  (duct_view_u8){})
-        && duct_noise_keypair_generate_for(nullptr,
+        && duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ w->cli_priv, sizeof w->cli_priv },
             (duct_view_u8){ w->cli_pub,  sizeof w->cli_pub },  (duct_view_u8){})
         && RAND_bytes(w->psk, (int)sizeof w->psk) == 1;
@@ -96,7 +106,7 @@ static void duel_close(duel_t *d)
 
 static bool xk(const duel_t *d)
 {
-    return d->pattern == noise_pattern_xkpsk3;
+    return d->pattern == t_noise_xkpsk3;
 }
 
 /** @brief Open both ends, the responder under @p psk_resp, and write message 1
@@ -112,7 +122,7 @@ static bool duel_open(duel_t *d, const world_t *w, const uint8_t *psk_resp, size
     const duct_noise_static_slot_t sr = {
         .priv = { w->srv_priv, sizeof w->srv_priv }, .pub = { w->srv_pub, sizeof w->srv_pub },
     };
-    const duct_noise_suite_t ws = { .pattern = w->pattern };
+    const duct_noise_suite_t ws = t_noise_suite(w->pattern, false);
     const duct_view_cu8 psk_i = { w->psk, sizeof w->psk };
     const duct_view_cu8 psk_r = { psk_resp, sizeof w->psk };
     d->init = duct_noise_hs_create(&ws, seal_framing_stream, 1u, &si, 1u, &psk_i,
@@ -317,18 +327,18 @@ static const char *sc_kat([[maybe_unused]] const world_t *w)
         0x56, 0x01, 0x9c, 0xa5, 0xcb, 0xb2, 0x93, 0x45, 0xe9, 0x6e, 0x9b, 0x27, 0x9e, 0x75, 0x00, 0x32,
     };
     uint8_t got1[duct_noise_key_size], got2[duct_noise_key_size], other[duct_noise_key_size];
-    if (!duct_noise_ephemeral_mask(psk, duct_noise_mask_msg1, tag, got1)
-        || !duct_noise_ephemeral_mask(psk, duct_noise_mask_msg2, tag, got2))
+    if (!s_mask(psk, duct_noise_mask_msg1, tag, got1)
+        || !s_mask(psk, duct_noise_mask_msg2, tag, got2))
         return "the mask did not compute";
     if (memcmp(got1, want1, sizeof got1) != 0 || memcmp(got2, want2, sizeof got2) != 0)
         return "the mask is not the one an independent HMAC-BLAKE2s computes";
     psk[7] ^= 0x01u;
-    if (!duct_noise_ephemeral_mask(psk, duct_noise_mask_msg1, tag, other)
+    if (!s_mask(psk, duct_noise_mask_msg1, tag, other)
         || memcmp(other, got1, sizeof other) == 0)
         return "a changed pre-shared key left the mask as it was";
     psk[7] ^= 0x01u;
     tag[3] ^= 0x01u;
-    if (!duct_noise_ephemeral_mask(psk, duct_noise_mask_msg1, tag, other)
+    if (!s_mask(psk, duct_noise_mask_msg1, tag, other)
         || memcmp(other, got1, sizeof other) == 0)
         return "a changed tag left the mask as it was";
     return nullptr;
@@ -406,7 +416,7 @@ static const char *sc_unmask(const world_t *w)
         for (unsigned m = 1u; !err && m <= 2u; ++m) {
             const field_t *f = m == 1u ? &g_m1[i] : &g_m2[i];
             uint8_t mask[duct_noise_key_size], point[duct_noise_key_size];
-            if (!duct_noise_ephemeral_mask(w->psk, (uint8_t)m, f->tag, mask)) {
+            if (!s_mask(w->psk, (uint8_t)m, f->tag, mask)) {
                 err = "the mask did not compute";
                 break;
             }
@@ -437,7 +447,7 @@ static const char *sc_replay(const world_t *w)
     const duct_noise_static_slot_t sr = {
         .priv = { w->srv_priv, sizeof w->srv_priv }, .pub = { w->srv_pub, sizeof w->srv_pub },
     };
-    const duct_noise_suite_t ws = { .pattern = w->pattern };
+    const duct_noise_suite_t ws = t_noise_suite(w->pattern, false);
     const duct_view_cu8 psk_v = { w->psk, sizeof w->psk };
     for (size_t i = 0u; i < replays; ++i) {
         duel_t r = { .pattern = w->pattern };
@@ -533,7 +543,7 @@ static const char *sc_raw(const world_t *w)
         return "message 1 did not start";
     }
     uint8_t raw[sizeof d.m1], mask[duct_noise_key_size];
-    if (!duct_noise_ephemeral_mask(w->psk, duct_noise_mask_msg1, d.m1 + d.n1 - duct_noise_tag_size, mask))
+    if (!s_mask(w->psk, duct_noise_mask_msg1, d.m1 + d.n1 - duct_noise_tag_size, mask))
         err = "the mask did not compute";
     memcpy(raw, d.m1, d.n1);
     for (unsigned k = 0u; !err && k < sizeof mask; ++k)
@@ -542,7 +552,7 @@ static const char *sc_raw(const world_t *w)
         err = "a message 1 carrying the raw key was read by a mask build";
     if (!err && (!duel_read1(&d, d.m1, d.n1) || !duel_write2(&d, 0u)))
         err = "the masked message 1 was refused after the raw one";
-    if (!err && !duct_noise_ephemeral_mask(w->psk, duct_noise_mask_msg2,
+    if (!err && !s_mask(w->psk, duct_noise_mask_msg2,
                                            d.m2 + d.n2 - duct_noise_tag_size, mask))
         err = "the mask did not compute";
     memcpy(raw, d.m2, d.n2);
@@ -559,6 +569,7 @@ static const char *sc_raw(const world_t *w)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
     world_t w;
     if (!world_open(&w)) {
         fprintf(stderr, "noise_mask: key generation failed\n");
@@ -574,9 +585,9 @@ int main(int argc, char **argv)
         { "psk",       sc_psk },
         { "raw",       sc_raw },
     };
-    static const struct { duct_noise_pattern_t pattern; const char *name; } patterns[] = {
-        { noise_pattern_ikpsk2, "IKpsk2" },
-        { noise_pattern_xkpsk3, "XKpsk3" },
+    static const struct { t_noise_handshake_t pattern; const char *name; } patterns[] = {
+        { t_noise_ikpsk2, "IKpsk2" },
+        { t_noise_xkpsk3, "XKpsk3" },
     };
     /* A scenario named on the command line runs alone, `unmask` needing `form`'s
      * draws. */

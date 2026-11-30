@@ -27,6 +27,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "noise_test_suites.h"
+
 static constexpr size_t k_cap = 256u;
 static constexpr size_t k_xk_msg1_fixed = duct_noise_key_size + duct_noise_tag_size;
 static constexpr size_t k_xk_msg2_fixed = duct_noise_key_size + duct_noise_tag_size;
@@ -109,10 +111,10 @@ static duct_view_cu8 s_text(const char *s)
 static bool run_open(run_t *r, duct_view_cu8 prologue)
 {
     *r = (run_t){ .p1 = s_text(k_hello), .p2 = s_text(k_pad2), .p3 = s_text(k_pad3) };
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ r->ki.priv, sizeof r->ki.priv },
             (duct_view_u8){ r->ki.pub, sizeof r->ki.pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ r->kr.priv, sizeof r->kr.priv },
             (duct_view_u8){ r->kr.pub, sizeof r->kr.pub }, (duct_view_u8){})
         || !duct_random_bytes(r->psk, sizeof r->psk))
@@ -121,7 +123,7 @@ static bool run_open(run_t *r, duct_view_cu8 prologue)
     const duct_noise_static_slot_t si = s_slot(&r->ki, r->kr.pub);
     const duct_noise_static_slot_t sr = s_slot(&r->kr, nullptr);
     const duct_view_cu8 psk = { r->psk, sizeof r->psk };
-    const duct_noise_suite_t xk_suite = { .pattern = noise_pattern_xkpsk3 };
+    const duct_noise_suite_t xk_suite = t_noise_suite(t_noise_xkpsk3, false);
     r->hi = duct_noise_hs_create(&xk_suite, seal_framing_stream, 1u, &si, 1u, &psk, (duct_view_cu8){}, true, prologue);
     r->hr = duct_noise_hs_create(&xk_suite, seal_framing_stream, 1u, &sr, 1u, &psk, (duct_view_cu8){}, false, prologue);
     return r->hi && r->hr;
@@ -136,7 +138,7 @@ static bool run_twin(run_t *r, const run_t *like)
     const duct_noise_static_slot_t si = s_slot(&r->ki, r->kr.pub);
     const duct_noise_static_slot_t sr = s_slot(&r->kr, nullptr);
     const duct_view_cu8 psk = { r->psk, sizeof r->psk };
-    const duct_noise_suite_t xk_suite = { .pattern = noise_pattern_xkpsk3 };
+    const duct_noise_suite_t xk_suite = t_noise_suite(t_noise_xkpsk3, false);
     r->hi = duct_noise_hs_create(&xk_suite, seal_framing_stream, 1u, &si, 1u, &psk, (duct_view_cu8){}, true, (duct_view_cu8){});
     r->hr = duct_noise_hs_create(&xk_suite, seal_framing_stream, 1u, &sr, 1u, &psk, (duct_view_cu8){}, false, (duct_view_cu8){});
     return r->hi && r->hr;
@@ -427,7 +429,7 @@ static const char *sc_foreign(void)
         return "the exchange did not open";
     duct_noise_hs_destroy(b.hi);
     const duct_noise_static_slot_t b_si = s_slot(&b.ki, b.kr.pub);
-    const duct_noise_suite_t xk_s = { .pattern = noise_pattern_xkpsk3 };
+    const duct_noise_suite_t xk_s = t_noise_suite(t_noise_xkpsk3, false);
     const duct_view_cu8 psk_a = { a.psk, sizeof a.psk };
     b.hi = duct_noise_hs_create(&xk_s, seal_framing_stream, 1u, &b_si,
                                 1u, &psk_a, (duct_view_cu8){}, true, (duct_view_cu8){});
@@ -519,21 +521,22 @@ static const char *sc_order(void)
     uint8_t psk[duct_noise_key_size] = {};
     xk_keypair_t ki,
                  kr;
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ ki.priv, sizeof ki.priv },
             (duct_view_u8){ ki.pub, sizeof ki.pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ kr.priv, sizeof kr.priv },
             (duct_view_u8){ kr.pub, sizeof kr.pub }, (duct_view_u8){}))
         return "the keys did not generate";
     const duct_noise_static_slot_t si = s_slot(&ki, kr.pub);
     const duct_noise_static_slot_t si_no_rs = s_slot(&ki, nullptr);
     const duct_view_cu8 psk_view = { psk, sizeof psk };
-    const duct_noise_suite_t bad_suite = { .pattern = noise_pattern_count };
-    const duct_noise_suite_t xk_s = { .pattern = noise_pattern_xkpsk3 };
+    const duct_noise_suite_t xk_s = t_noise_suite(t_noise_xkpsk3, false);
+    duct_noise_suite_t bad_suite = xk_s;
+    bad_suite.rekey_prog = nullptr;
     if (duct_noise_hs_create(&bad_suite, seal_framing_stream, 1u, &si, 1u, &psk_view, (duct_view_cu8){}, true, (duct_view_cu8){})
         || duct_noise_hs_create(&xk_s, seal_framing_stream, 1u, &si_no_rs, 1u, &psk_view, (duct_view_cu8){}, true, (duct_view_cu8){}))
-        return "a state was made with a pattern past the last or an initiator knowing no server";
+        return "a state was made with a suite naming no rekey or an initiator knowing no server";
     return nullptr;
 }
 
@@ -548,7 +551,7 @@ static const char *sc_prologue(void)
     duct_noise_hs_destroy(r.hr);
     const duct_noise_static_slot_t sr = s_slot(&r.kr, nullptr);
     const duct_view_cu8 psk = { r.psk, sizeof r.psk };
-    const duct_noise_suite_t xk_s = { .pattern = noise_pattern_xkpsk3 };
+    const duct_noise_suite_t xk_s = t_noise_suite(t_noise_xkpsk3, false);
     r.hr = duct_noise_hs_create(&xk_s, seal_framing_stream, 1u, &sr, 1u, &psk, (duct_view_cu8){}, false, s_text(b));
     if (!err && (!r.hr || r1(&r, r.m1, r.n1)))
         err = "a message 1 was read under another prologue";
@@ -571,7 +574,7 @@ static const char *sc_mask(void)
     other[0] ^= 0x01u;
     duct_noise_hs_destroy(r.hr);
     const duct_noise_static_slot_t sr = s_slot(&r.kr, nullptr);
-    const duct_noise_suite_t xk_s = { .pattern = noise_pattern_xkpsk3 };
+    const duct_noise_suite_t xk_s = t_noise_suite(t_noise_xkpsk3, false);
     const duct_view_cu8 psk_other = { other, sizeof other };
     r.hr = duct_noise_hs_create(&xk_s, seal_framing_stream, 1u, &sr, 1u, &psk_other,
                                 (duct_view_cu8){}, false, (duct_view_cu8){});
@@ -587,6 +590,7 @@ static const char *sc_mask(void)
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
     static const struct { const char *name; const char *(*fn)(void); } cases[] = {
         { "roundtrip", sc_roundtrip },
         { "sizes",     sc_sizes },

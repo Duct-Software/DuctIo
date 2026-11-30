@@ -1,6 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
+/** @file duct_time.c
+ *  @brief Local time from an epoch second.
+ *
+ *  @c duct_localtime fills a @c struct tm. Windows calls @c _localtime64_s.
+ *  Every other platform calls @c localtime_r.
+ */
+
 #include "duct_core.h"
 
 #include <time.h>

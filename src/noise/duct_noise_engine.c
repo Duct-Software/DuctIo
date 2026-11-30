@@ -157,17 +157,6 @@ static duct_noise_transport_t *s_tx(noise_engine_t *e)
     return e->keys == key_pending && !s_hs_is_init(e) ? e->prev : e->tp;
 }
 
-static duct_view_cu8 s_cfg_psk_view(const duct_noise_cfg_t *cfg, size_t psk_len)
-{
-    if (cfg->psk.size != 0u)
-        return cfg->psk;
-    if (psk_len > 0u && psk_len <= duct_noise_max_psk_len) {
-        static const uint8_t zero[duct_noise_max_psk_len]; /* default all-zero PSK up to suite psk_len */
-        return (duct_view_cu8){ .data = zero, .size = psk_len };
-    }
-    return (duct_view_cu8){};
-}
-
 duct_zero_regs static bool s_bytes_zero(size_t n, const uint8_t p[static n])
 {
     uint8_t acc = 0u;
@@ -181,8 +170,9 @@ duct_zero_regs static duct_view_cu8 s_mask_key(const duct_noise_cfg_t *cfg)
     if (cfg->wire_key.data && cfg->wire_key.size != 0u
         && !s_bytes_zero(cfg->wire_key.size, cfg->wire_key.data))
         return cfg->wire_key;
-    if (cfg->n_psks > 0u && cfg->psks && cfg->psks[0].size != 0u)
-        return cfg->psks[0];
+    for (size_t i = 0u; cfg->psks && i < cfg->n_psks; ++i)
+        if (cfg->psks[i].data && cfg->psks[i].size != 0u)
+            return cfg->psks[i];
     if (cfg->psk.size != 0u)
         return cfg->psk;
     static const uint8_t zero[duct_noise_key_size]; /* all-zero fallback mask key */
@@ -238,7 +228,7 @@ s_hs_new_for(noise_engine_t *e, const duct_noise_suite_res_t *su, bool hs_init)
         for (size_t i = 0u; i < n_psks; ++i)
             psks[i] = e->cfg->psks[i];
     } else {
-        psks[0] = s_cfg_psk_view(e->cfg, su->psk_lens[0]);
+        psks[0] = e->cfg->psk;
         if (!hs_init && psks[0].size == 0u && e->cfg->peer_psk != nullptr)
             psks[0] = (duct_view_cu8){ .data = zero_dyn_psk, .size = su->psk_lens[0] };
         n_psks = psks[0].data != nullptr ? 1u : 0u;
@@ -1577,8 +1567,8 @@ static bool s_vtbl_from_resolved(duct_seal_engine_vtbl_t *out, const duct_noise_
     return true;
 }
 
-bool (duct_noise_vtbl_for_suite)(duct_seal_engine_vtbl_t *out, const duct_noise_suite_t *suite,
-                                 duct_seal_framing_t framing, size_t hs_budget, size_t hello_max)
+bool duct_noise_vtbl_for_suite(duct_seal_engine_vtbl_t *out, const duct_noise_suite_t *suite,
+                               duct_seal_framing_t framing, size_t hs_budget, size_t hello_max)
 {
     duct_do_if(!out, return false);
     duct_noise_suite_res_t su;
@@ -1603,12 +1593,5 @@ bool duct_noise_vtbl_for_cfg(duct_seal_engine_vtbl_t *out, const duct_noise_cfg_
     size_t eff_hello = duct_max(cfg->hello.size, hello_max);
     if (cfg->resolved)
         return duct_noise_vtbl_for_resolved(out, cfg->resolved, framing, hs_budget, eff_hello);
-    return (duct_noise_vtbl_for_suite)(out, &cfg->suite, framing, hs_budget, eff_hello);
-}
-
-bool duct_noise_vtbl_for_pattern(duct_seal_engine_vtbl_t *out, duct_noise_pattern_t pattern,
-                                 duct_seal_framing_t framing, size_t hs_budget, size_t hello_max)
-{
-    const duct_noise_suite_t suite = { .pattern = pattern };
-    return (duct_noise_vtbl_for_suite)(out, &suite, framing, hs_budget, hello_max);
+    return duct_noise_vtbl_for_suite(out, &cfg->suite, framing, hs_budget, eff_hello);
 }

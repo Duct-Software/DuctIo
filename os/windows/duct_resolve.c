@@ -2,21 +2,11 @@
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
 /** @file duct_resolve.c
- *  @brief Windows async DNS — overlapped @c GetAddrInfoExW, shared by both
- *  Windows backends. The completion routine runs on a system thread-pool
- *  thread and delivers through the thread-safe @c duct_io_post_connect*
- *  family; sole caller is the portable connect dispatch.
+ *  @brief Windows overlapped DNS for a hostname dial.
  *
- *  @c GetAddrInfoExW is the only family member that supports overlapped
- *  completion — the ANSI variant fails @c WSAEINVAL. It may also complete
- *  synchronously — @c NO_ERROR with no routine invocation; @ref
- *  duct_resolve_start then runs the same tail inline.
- *
- *  In-flight resolves live in a fixed slot table @c s_jobs, one @c duct_new
- *  block made at load, behind a Treiber free-list; a per-slot generation
- *  packed into @c state_gen lets
- *  @ref duct_resolve_cancel_all walk the table lock-free against concurrent
- *  acquire/release from io and thread-pool threads.
+ *  @c GetAddrInfoExW performs the lookup. Its completion runs on a system
+ *  thread-pool thread and posts the connect. In-flight lookups occupy slots
+ *  of one table created at load.
  */
 
 #include "duct_core.h"
@@ -125,9 +115,8 @@ static void s_jobs_dtor(void)
         duct_del(s_jobs);
 }
 
-/** @brief Pop a free slot and mark it active under
- *  a fresh generation.
- *  @return @c nullptr once all slots are in flight.
+/** @brief Pop a free slot and mark it active under a new generation.
+ *  @return The slot. @c nullptr when every slot is in flight.
  */
 static resolve_job_t *s_job_acquire(void)
 {

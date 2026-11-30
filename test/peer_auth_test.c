@@ -27,6 +27,7 @@
 #include "duct.h"
 #include "duct_noise.h"
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 #include <stdatomic.h>
 
@@ -231,13 +232,14 @@ static void s_reset(void)
  *  the session has run by then.
  */
 static const char *sc_silent(const duct_noise_static_slot_t *srv_slot,
-                             duct_noise_pattern_t pattern)
+                             t_noise_handshake_t pattern)
 {
     s_reset();
     duct_noise_cfg_t srv_cfg = {
         .n_static_slots = 1u,
         .static_slots   = srv_slot,
-        .suite.pattern  = pattern,
+        .suite         = t_noise_suite(pattern, false),
+        .psk           = t_noise_psk(),
     };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
@@ -276,14 +278,14 @@ static const char *sc_silent(const duct_noise_static_slot_t *srv_slot,
 static const char *sc_auth(duct_seal_framing_t framing,
                            const duct_noise_static_slot_t *srv_slot,
                            const duct_noise_static_slot_t *cli_slot,
-                           duct_noise_pattern_t pattern)
+                           t_noise_handshake_t pattern)
 {
     bool dgram = framing == seal_framing_datagram;
     s_reset();
     duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot,
-                                 .suite.pattern = pattern },
+                                 .suite = t_noise_suite(pattern, dgram), .psk = t_noise_psk() },
                      cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot,
-                                 .suite.pattern = pattern };
+                                 .suite = t_noise_suite(pattern, dgram), .psk = t_noise_psk() };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) return "io create failed";
@@ -352,13 +354,14 @@ static const char *sc_auth(duct_seal_framing_t framing,
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
 
     uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
             cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
-    if (!duct_noise_keypair_generate_for(nullptr,
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ srv_priv, sizeof srv_priv },
             (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
-        || !duct_noise_keypair_generate_for(nullptr,
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
             (duct_view_u8){ cli_priv, sizeof cli_priv },
             (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "peer_auth: keypair generation failed\n");
@@ -382,9 +385,9 @@ int main(void)
         return 1;
     }
 
-    static const struct { duct_noise_pattern_t pattern; const char *name; } patterns[] = {
-        { noise_pattern_ikpsk2, "IKpsk2" },
-        { noise_pattern_xkpsk3, "XKpsk3" },
+    static const struct { t_noise_handshake_t pattern; const char *name; } patterns[] = {
+        { t_noise_ikpsk2, "IKpsk2" },
+        { t_noise_xkpsk3, "XKpsk3" },
     };
     int pass = 1;
     for (size_t i = 0u; i < sizeof patterns / sizeof patterns[0]; ++i) {

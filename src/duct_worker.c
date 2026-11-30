@@ -25,7 +25,7 @@
 #include "duct_build_config.h"
 #include "duct_conn_block.h"
 #include "duct_session_block.h"
-#include "../pool/duct_block_pool.h"
+#include "duct_block_pool.h"
 #include "duct_relay.h"
 #include "duct_dgram_out.h"
 #include "duct_protocol.h"
@@ -2690,13 +2690,18 @@ static bool s_unseal_tx_append_dgram(duct_unseal_ctx_t *self, duct_view_u8 bytes
 static duct_result_t s_hs_arm(duct_unseal_ctx_t *self, uint32_t delay_ms);
 
 /** @brief The conn's peer address: the RX ring's own for a socket conn, the
- *  shared ctx's for a shared leg, none for a conn that names no address.
- *  Read into every engine context the worker builds. */
+ *  shared ctx's for a shared leg, none for a conn that names no address. A
+ *  socket conn mid-hop answers the hop's target: the I/O thread rewrites the
+ *  ring's copy under @c fl_conn_hopping, so the worker reads it only past
+ *  that flag. Read into every engine context the worker builds. */
 static duct_peer_t s_conn_peer(const duct_conn_t *conn)
 {
     auto rx = duct_conn_rx_olb(conn);
-    if (rx)
+    if (rx) {
+        if (duct_has(duct_conn_state(conn), fl_conn_hopping))
+            return *duct_conn_hop_peer(conn);
         return rx->peer;
+    }
     if (conn->xport_type == x_udp_shared && duct_conn_dgram_ctx(conn)->listener)
         return duct_conn_dgram_ctx(conn)->peer;
     return (duct_peer_t){};
@@ -8764,6 +8769,7 @@ duct_result_t duct_conn_path_mtu(duct_session_t *s, duct_conn_id_t conn_id, uint
     duct_do_if(!conn, return rc_invalid_order);
     if (conn->xport_type != x_tcp && conn->xport_type != x_udp_peer)
         return rc_not_supported;
+    duct_do_if(duct_has(duct_conn_state(conn), fl_conn_hopping), return rc_again);
     return duct_io_path_mtu(conn, out) ? rc_ok : rc_invalid_order;
 }
 
@@ -8776,6 +8782,7 @@ duct_result_t duct_conn_addrs(duct_session_t *s, duct_conn_id_t conn_id,
     if (conn->xport_type != x_tcp && conn->xport_type != x_udp_peer
         && conn->xport_type != x_udp_shared)
         return rc_not_supported;
+    duct_do_if(duct_has(duct_conn_state(conn), fl_conn_hopping), return rc_again);
     return duct_io_addrs(conn, local, remote);
 }
 

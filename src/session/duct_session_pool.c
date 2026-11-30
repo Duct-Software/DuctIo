@@ -18,7 +18,7 @@
 #include "duct_session.h"
 #include "duct_session_block.h"
 #include "duct_types.h"
-#include "../pool/duct_block_pool.h"
+#include "duct_block_pool.h"
 
 #include <assert.h>
 #include <string.h>
