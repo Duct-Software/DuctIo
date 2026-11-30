@@ -3,6 +3,8 @@
 #define DUCT_NOISE_TEST_SUITES_H
 
 #include <assert.h>
+/* The whole header is Noise: nothing of it stands in a build without Noise. */
+#if DUCT_TEST_WITH_NOISE || DUCT_BUILD_WITH_NOISE
 #if DUCT_TEST_WITH_OPENSSL || DUCT_BUILD_WITH_OPENSSL
 #include "duct_crypto_ossl.h"
 #endif
@@ -15,12 +17,15 @@ static inline duct_noise_slot_spec_t *t_noise_slots(void)
     return slots;
 }
 
+/* The helpers that name the OpenSSL provider stand only in a build that has it. */
+#if DUCT_TEST_WITH_OPENSSL || DUCT_BUILD_WITH_OPENSSL
 static inline void t_noise_suites_init(void)
 {
     const duct_crypto_kex_t *kex = duct_crypto_kex_ossl_x25519();
     t_noise_slots()[0] = duct_noise_slot_kex(kex, fl_nslot_none);
     t_noise_slots()[1] = duct_noise_slot_kex(kex, fl_nslot_static | fl_nslot_pre_resp);
 }
+#endif
 
 static inline duct_noise_wire_fmt_t t_wire_fmt(bool dgram, duct_noise_mask_mode_t mask)
 {
@@ -48,6 +53,7 @@ static inline duct_view_cu8 t_noise_psk(void)
     return (duct_view_cu8){ .data = psk, .size = sizeof psk };
 }
 
+#if DUCT_TEST_WITH_OPENSSL || DUCT_BUILD_WITH_OPENSSL
 static inline duct_noise_suite_t t_noise_suite(t_noise_handshake_t hs, bool dgram)
 {
     const duct_noise_slot_spec_t *slots = t_noise_slots();
@@ -64,18 +70,21 @@ static inline duct_noise_suite_t t_noise_suite(t_noise_handshake_t hs, bool dgra
         .fmt         = t_wire_fmt(dgram, noise_mask_ephemeral),
     };
 }
+#endif
 
 static inline const char *t_noise_name(t_noise_handshake_t hs)
 {
     return hs == t_noise_xkpsk3 ? "XKpsk3" : "IKpsk2";
 }
 
+#if DUCT_TEST_WITH_OPENSSL || DUCT_BUILD_WITH_OPENSSL
 static inline const duct_noise_suite_t *t_noise_ptr(t_noise_handshake_t hs, bool dgram)
 {
     static duct_noise_suite_t held[2];
     held[dgram] = t_noise_suite(hs, dgram);
     return &held[dgram];
 }
+#endif
 
 #define t_tokens_nn(T)                                                                            \
     T(noise_op_ephem, 0u, fl_op_none) T(noise_op_msg_end, 0u, 0u)                                 \
@@ -154,4 +163,5 @@ static inline const duct_noise_prog_t *t_rekey_psk2(void)
         size_t t_args_[] = { 0u __VA_OPT__(, __VA_ARGS__), 0u, 0u };                      \
         duct_noise_vtbl_for_suite((out_), (su_), (framing_), t_args_[1], t_args_[2]);     \
     })
+#endif
 #endif
