@@ -25,6 +25,9 @@ static void s_hint_lower(duct_block_pool_t *pool, uint32_t w)
     }
 }
 
+/** Thread-exit destructor of a stash; defined beside the stash machinery below. */
+static void s_stash_dtor(void *arg);
+
 /** @brief Claim the whole free word @p w for the sweeper: the bits to zero
  *  by compare-exchange, the word's own run bit set. */
 static void s_run_claim(duct_block_pool_t *pool, uint32_t w)
@@ -130,6 +133,9 @@ bool duct_block_pool_init(duct_block_pool_t *pool, uint32_t n_blocks, uint32_t b
     duct_do_if(!free_bits || !dirty_bits || !run_bits || !meta,
                duct_del(free_bits); duct_del(dirty_bits); duct_del(run_bits); duct_del(meta);
                duct_vm_del(&vm); return false);
+    duct_do_if(pthread_key_create(&pool->stash_key, s_stash_dtor) != 0,
+               duct_del(free_bits); duct_del(dirty_bits); duct_del(run_bits); duct_del(meta);
+               duct_vm_del(&vm); return false);
     pool->vm = vm;
     pool->free_bits = free_bits;
     pool->dirty_bits = dirty_bits;
@@ -209,6 +215,77 @@ void duct_block_pool_release(duct_block_pool_t *pool, uint32_t idx, uint16_t tou
     s_hint_lower(pool, w);
     if ((word | bit) == UINT64_MAX && w >= pool->floor_words)
         s_run_claim(pool, w);
+}
+
+/** @brief Give a whole bitmap word's blocks back in one shared write.
+ *  Every block of @p mask turns warm free ahead of a single fetch_or that
+ *  returns the batch, so the shared word takes one write per batch and the
+ *  block states ride the fetch_or's release.
+ */
+static void s_release_word(duct_block_pool_t *pool, uint32_t w, uint64_t mask)
+{
+    mask &= duct_blk_word_mask(pool, w);
+    duct_do_if(!mask, return);
+    auto meta = duct_at(pool->meta);
+    for (auto bits = mask; bits; bits &= bits - 1u)
+        duct_atomic_store(&meta[(w << 6) + (unsigned)duct_ctz_ull(bits)].state,
+                          blk_warm_free, relaxed);
+    s_hint_lower(pool, w);
+    duct_atomic_fetch(or, &duct_at(pool->free_bits)[w], mask, release);
+}
+
+/** Word masks of one thread against one pool: bits parked between commits,
+ *  returned by one shared write per touched word. */
+typedef struct duct_blk_stash {
+    pthread_key_t     key;  /**< Own key, detached ahead of the dtor's return. */
+    duct_block_pool_t *pool; /**< Pool the parked bits return to. */
+    uint64_t          mask[];/**< One bit per block, over the pool's words. */
+} duct_blk_stash_t;
+
+static void s_stash_commit(duct_blk_stash_t *stash)
+{
+    auto pool = stash->pool;
+    for (uint32_t w = 0u; w < duct_blk_words(pool->n_blocks); ++w) {
+        auto mask = stash->mask[w];
+        if (!mask)
+            continue;
+        stash->mask[w] = 0ull;
+        s_release_word(pool, w, mask);
+    }
+}
+
+/** Thread-exit destructor: commit every word the thread parked, free its stash. */
+static void s_stash_dtor(void *arg)
+{
+    auto stash = (duct_blk_stash_t *)arg;
+    pthread_setspecific(stash->key, nullptr);
+    s_stash_commit(stash);
+    duct_del(stash);
+}
+
+void duct_block_pool_release_defer(duct_block_pool_t *pool, uint32_t idx)
+{
+    duct_do_if(!pool->vm.base, return);
+    auto stash = (duct_blk_stash_t *)pthread_getspecific(pool->stash_key);
+    if (!stash) {
+        stash = duct_at(duct_new(duct_blk_stash_t, 1u, 0u,
+                                 (size_t)duct_blk_words(pool->n_blocks) * sizeof(uint64_t)));
+        if (!stash) {
+            duct_block_pool_release(pool, idx, 0u);
+            return;
+        }
+        stash->pool = pool;
+        stash->key = pool->stash_key;
+        pthread_setspecific(pool->stash_key, stash);
+    }
+    stash->mask[idx >> 6] |= 1ull << (idx & 63u);
+}
+
+void duct_block_pool_release_commit(duct_block_pool_t *pool)
+{
+    duct_do_if(!pool->vm.base, return);
+    auto stash = (duct_blk_stash_t *)pthread_getspecific(pool->stash_key);
+    duct_do_if(stash, s_stash_commit(stash));
 }
 
 void *duct_block_pool_block(const duct_block_pool_t *pool, uint32_t idx)
@@ -447,5 +524,6 @@ void duct_block_pool_shutdown(duct_block_pool_t *pool)
     duct_del(pool->dirty_bits);
     duct_del(pool->run_bits);
     duct_del(pool->meta);
+    pthread_key_delete(pool->stash_key);
     *pool = (duct_block_pool_t){};
 }

@@ -486,11 +486,12 @@ static_assert(offsetof(duct_worker_t, wake_latch) < offsetof(duct_worker_t, time
     "the fields other threads write fill cachelines of their own");
 
 typedef struct {
-    duct_worker_t   *workers;
-    pthread_t       *threads;
-    unsigned         n_workers;
-    uint64_t _Atomic warm;
-    uint64_t         seal_key_lifetime_ms;
+    duct_worker_t    *workers;
+    pthread_t        *threads;
+    unsigned          n_workers;
+    uint64_t _Atomic  warm;
+    uint64_t          seal_key_lifetime_ms;
+    duct_block_pool_t log_blocks;
 } duct_worker_module_state_t;
 
 static duct_worker_module_state_t s_wmod;
@@ -498,14 +499,21 @@ static duct_worker_module_state_t s_wmod;
 duct_msg_chain_decl(duct_msg_log_line,
     FILE    *out;
     uint32_t len;
+    uint32_t blk;
     char     text[];
 );
 
+/* A pooled node's block returns with the thread's next release commit and
+ * the drain's exec_done path never touches the node again; a heap node frees
+ * like any message. */
 static duct_exec_rc_t s_msg_exec_log_line(void *self)
 {
     auto m = (duct_msg_log_line *)self;
     duct_log_cell_put(m->out, m->text, m->len);
-    return duct_msg_done(m);
+    if (m->blk == duct_blk_none)
+        return duct_msg_done(m);
+    duct_block_pool_release_defer(&s_wmod.log_blocks, m->blk);
+    return exec_done;
 }
 
 static thread_local unsigned s_log_pick;
@@ -537,14 +545,26 @@ static unsigned s_log_warm_pick(void)
 static bool s_log_handoff(FILE *out, const char *line, size_t len)
 {
     auto id = s_log_warm_pick();
-    auto m = duct_msg_new(duct_msg_log_line, s_msg_exec_log_line, nullptr, len);
-    if (!m)
-        return false;
+    auto blk = duct_block_pool_acquire(&s_wmod.log_blocks);
+    duct_msg_log_line *m;
+    if (blk == duct_blk_none) {
+        m = duct_msg_new(duct_msg_log_line, s_msg_exec_log_line, msg_kind_log_line, len);
+        if (!m)
+            return false;
+    } else {
+        m = (duct_msg_log_line *)duct_block_pool_at(&s_wmod.log_blocks, blk);
+        m->msg.exec_fn = s_msg_exec_log_line;
+        m->msg.arg = (void *)msg_kind_log_line;
+    }
     m->out = out;
     m->len = (uint32_t)len;
+    m->blk = blk;
     memcpy(m->text, line, len);
     if (!duct_worker_post_ctrl_msg(id, &m->msg)) {
-        duct_msg_done(m);
+        if (blk == duct_blk_none)
+            duct_msg_done(m);
+        else
+            duct_block_pool_release(&s_wmod.log_blocks, blk, 0u);
         return false;
     }
     return true;
@@ -7986,6 +8006,7 @@ static duct_nonnull(1) void s_shutdown_drain(duct_worker_t *w)
      * refill them. */
     s_defer_clear(&w->defer_q);
     s_retry_clear(w);
+    duct_block_pool_release_commit(&s_wmod.log_blocks);
 }
 
 /** @brief Run one worker sub-pass over every source of worker work.
@@ -8015,6 +8036,7 @@ static size_t s_run_pass(duct_worker_t *w, unsigned hi_lane, unsigned norm_lane,
     s_worker_dgram_flush();
     s_vnet_train_flush(w);
     duct_log_flush();
+    duct_block_pool_release_commit(&s_wmod.log_blocks);
     assert(!w->tx_train.frames);
     return drained ? drained : progress;
 }
@@ -8140,6 +8162,18 @@ bool duct_worker_module_init(unsigned n_workers,
                              uint64_t seal_key_lifetime_ms)
 {
     duct_do_if(s_wmod.workers, return false);
+#if DUCT_BUILD_WITH_LOG_POOL
+    /* One page per block, page0 the whole block, floor the whole pool: the
+     * handoff keeps one mebibyte of lines in flight and hands the overflow to
+     * the heap. The init orders the pool ahead of the worker array so a later
+     * failure leaves nothing posted into it. */
+    auto log_pool_bytes = kbytes(1024u);
+    duct_do_if(!duct_block_pool_init(&s_wmod.log_blocks,
+                                     (uint32_t)(log_pool_bytes / duct_page_size()),
+                                     (uint32_t)duct_page_size(), (uint32_t)duct_page_size(),
+                                     log_pool_bytes),
+               return false);
+#endif
     s_wmod.seal_key_lifetime_ms = seal_key_lifetime_ms;
 
     s_wmod.workers = duct_at(duct_new(duct_worker_t, n_workers));
@@ -8283,7 +8317,12 @@ void duct_worker_module_join(void)
 
 void duct_worker_module_cleanup(void)
 {
-    duct_do_if(!s_wmod.workers, return);
+    if (!s_wmod.workers) {
+        /* A module_init that failed before the worker array: give the pool
+         * back so a retry does not inherit the reserve. */
+        duct_do_if(s_wmod.log_blocks.vm.base, duct_block_pool_shutdown(&s_wmod.log_blocks));
+        return;
+    }
     for (unsigned i = 0u; i < s_wmod.n_workers; ++i) {
         duct_timers_destroy(&s_wmod.workers[i].timers);
         s_defer_clear(&s_wmod.workers[i].defer_q);
@@ -8292,12 +8331,13 @@ void duct_worker_module_cleanup(void)
          * executed — sessions are being torn down, so conn-lost and open
          * callbacks have no observable sink — but a stranded invoke or dialed
          * open still reports rc_closed to its completion, then the node is
-         * freed. */
+         * freed; a pooled log line only gives its block back. */
         auto head = duct_msg_stack_detach(&s_wmod.workers[i].ctrl_stack);
         while (head) {
             auto next = duct_msg_next(head);
             s_ctrl_msg_abandon(head);
-            duct_msg_done(head);
+            if ((uintptr_t)head->arg != msg_kind_log_line)
+                duct_msg_done(head);
             head = next;
         }
         if (s_wmod.workers[i].host_egress) {
@@ -8314,6 +8354,7 @@ void duct_worker_module_cleanup(void)
     s_wmod.n_workers = 0u;
     duct_del(s_wmod.workers);
     duct_del(s_wmod.threads);
+    duct_block_pool_shutdown(&s_wmod.log_blocks);
 }
 
 bool duct_worker_post_ctrl_msg(unsigned worker_id, duct_msg_t *msg)
@@ -8647,6 +8688,15 @@ static void s_ctrl_abandon_session_invoke(duct_msg_session_invoke *m)
 {
     if (m->on_done)
         m->on_done(rc_closed, m->done_ctx);
+}
+
+/** @brief Give a stranded log line's node back: the pool block, or the heap. */
+static void s_ctrl_abandon_log_line(duct_msg_log_line *m)
+{
+    if (m->blk == duct_blk_none)
+        duct_msg_done(m);
+    else
+        duct_block_pool_release(&s_wmod.log_blocks, m->blk, 0u);
 }
 
 /* One case per kind of the ctrl list, calling its handler on the message cast to the kind's type; the

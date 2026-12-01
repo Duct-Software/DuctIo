@@ -113,6 +113,7 @@
 [[maybe_unused]] constexpr bool     duct_handshake_mask        = @DUCT_HANDSHAKE_MASK@ != 0;
 
 /* Build option probes. */
+#define DUCT_BUILD_WITH_LOG_POOL     @DUCT_BUILD_WITH_LOG_POOL@
 #define DUCT_BUILD_WITH_NOISE        @DUCT_BUILD_WITH_NOISE@
 #define DUCT_BUILD_WITH_OPENSSL      @DUCT_BUILD_WITH_OPENSSL@
 

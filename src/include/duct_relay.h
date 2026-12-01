@@ -54,7 +54,7 @@ typedef struct duct_span          duct_span_t;
 /** @brief Kinds the worker sweep gives back, each also the kind @c msg_kind_NAME. */
 #define duct_msg_sweep_ctrl(X)                                            \
     X(session_open) X(session_invoke) X(proto_post)                       \
-    X(proto_disable) X(timer_start) X(connect_error)
+    X(proto_disable) X(timer_start) X(connect_error) X(log_line)
 
 /** @brief Types an io trunk accepts: its sweep kinds, the plain @c attach_inter and the embedded
  *  @c dgram_tx_kick and @c rx_resume.
@@ -66,7 +66,7 @@ typedef struct duct_span          duct_span_t;
  */
 #define duct_msg_post_ctrl(X)                                             \
     duct_msg_sweep_ctrl(X) X(pre_parse) X(conn_join)                      \
-    X(leg_error) X(worker_post) X(log_line)
+    X(leg_error) X(worker_post)
 /** @} */
 
 /** @brief Kind of a message on an io trunk or worker ctrl stack, stored in @c duct_msg_t::arg.

@@ -107,6 +107,15 @@ else()
     set(DUCT_RIO_FORCE_DISABLE 0)
 endif()
 
+option(DUCT_WITH_LOG_POOL
+    "Hand log lines through the worker's block pool (1 MiB of pages) with a heap overflow past it"
+    OFF)
+if(DUCT_WITH_LOG_POOL)
+    set(DUCT_BUILD_WITH_LOG_POOL 1)
+else()
+    set(DUCT_BUILD_WITH_LOG_POOL 0)
+endif()
+
 option(DUCT_WITH_OPENSSL
     "Build the OpenSSL TLS 1.3 engine adapter and tests"
     OFF)

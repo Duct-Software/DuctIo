@@ -543,8 +543,20 @@ static const char *sc_bench(void)
     bench_time(nullptr);
     uint32_t now_med = bench_median(), now_min = bench_samples[0];
 
-    printf("log: bench handoff %u/%uns cell %u/%uns now %u/%uns (median/min of %u calls)\n",
-           hand_med, hand_min, cell_med, cell_min, now_med, now_min, bench_calls);
+    for (unsigned n = 0u; n < bench_warm; ++n) {
+        void *p = calloc(1u, 128u);
+        free(p);
+    }
+    for (unsigned n = 0u; n < bench_calls; ++n) {
+        uint64_t at = duct_ticks_mono_ns();
+        void *p = calloc(1u, 128u);
+        free(p);
+        bench_samples[n] = (uint32_t)(duct_ticks_mono_ns() - at);
+    }
+    uint32_t alloc_med = bench_median(), alloc_min = bench_samples[0];
+
+    printf("log: bench handoff %u/%uns cell %u/%uns now %u/%uns alloc %u/%uns (median/min of %u calls)\n",
+           hand_med, hand_min, cell_med, cell_min, now_med, now_min, alloc_med, alloc_min, bench_calls);
 
     expect(duct_engine_stop(engine) == rc_ok, "the engine does not stop");
     duct_engine_destroy(engine);

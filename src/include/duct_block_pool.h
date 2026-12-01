@@ -27,6 +27,7 @@
 
 #include "duct_core.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 
@@ -98,6 +99,7 @@ typedef struct duct_block_pool {
                  floor_words;
         size_t            floor;
         duct_blk_commit_t commit_mode;
+        pthread_key_t     stash_key; /**< Stashes of the deferring threads. */
     );
     duct_cacheline_struct_ext(_hot_pad,
         uint32_t _Atomic acquire_hint;
@@ -184,6 +186,21 @@ duct_nonnull(1) uint32_t duct_block_pool_acquire(duct_block_pool_t *pool);
  *  run restores them.
  */
 duct_nonnull(1) void duct_block_pool_release(duct_block_pool_t *pool, uint32_t idx, uint16_t touched);
+
+/** @brief Park a released block in the calling thread's stash.
+ *  The block turns warm free only when the thread commits: the shared bitmap
+ *  word takes one write per commit instead of one per block, so a releaser
+ *  whose releases cluster pays the cross-core transfer once per batch. A
+ *  parked block gives up no dirty accounting; the commit returns it as
+ *  untouched. A thread that exits commits every pool it parked into.
+ */
+duct_nonnull(1) void duct_block_pool_release_defer(duct_block_pool_t *pool, uint32_t idx);
+
+/** @brief Return the calling thread's parked blocks of @p pool.
+ *  Every touched bitmap word comes back in one write; the stash stays in
+ *  place for the thread's next batch.
+ */
+duct_nonnull(1) void duct_block_pool_release_commit(duct_block_pool_t *pool);
 
 /** @brief Resolve block @p idx to its address, @c nullptr unless it is live.
  *  A stale index or a block below @c blk_active answers @c nullptr without
