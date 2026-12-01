@@ -1341,7 +1341,8 @@ static duct_result_t s_try_tp_unseal(noise_engine_t *e, duct_view_u8 pdu, duct_u
     duct_do_if(rc != rc_ok, return rc);
     if (duct_has(e->tp->flags, fl_tp_replay_started))
         stale = true;
-    s_tp_unseal_finish(e, stale, ctx);
+    e->rekey_fails = 0u;
+    ctx->rx_stale = stale;
     return rc_ok;
 }
 

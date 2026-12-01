@@ -16,7 +16,9 @@
  *  repeated message 1 with message 2 and a repeated message 2 with message 3, each
  *  at most @c 4 times, and takes a repeat after the end of the exchange without a
  *  word; the first authentic PDU of the peer ends that, and a stream recognises no
- *  repeat. `rekey` runs the IKpsk2 rekey over keys an XKpsk3 exchange made. `create`
+ *  repeat. `rekey` runs the IKpsk2 rekey over keys an XKpsk3 exchange made. `rekey repeat`
+ *  has a PDU under the replaced keys arrive between an offer and its repeat, at each end,
+ *  and the repeat still draws or takes the same answer. `create`
  *  refuses a pattern past the last and frees every stage of the exchange.
  */
 
@@ -590,6 +592,59 @@ static const char *sc_rekey(const duct_seal_engine_vtbl_t *vt)
     return err ? err : rekey_after(vt, false);
 }
 
+static const char *sc_rekey_repeat(const duct_seal_engine_vtbl_t *vt)
+{
+    if (vt != duct_noise_vtbl_dgram())
+        return nullptr;
+    static const char stale[] = "sealed under the replaced keys";
+    setup_t s;
+    flow_t w;
+    if (!setup_open(&s))
+        return "the setup did not open";
+    const char *err = flow_to(&w, vt, &s, 3u);
+    if (!err)
+        err = carry(vt, w.pair.srv, w.pair.cli, &g_c, "settles the first exchange");
+    if (!err)
+        err = carry(vt, w.pair.cli, w.pair.srv, &g_s, "settles the other end");
+    msg_t offer = {}, answer = {}, old = {};
+    if (!err) {
+        fake_reset(&g_c);
+        if (vt->rekey(w.pair.cli, &g_c.base) != rc_ok || g_c.appends != 1u)
+            err = "the initiator did not offer a rekey";
+        offer = take(&g_c);
+    }
+    if (!err) {
+        old.n = vt->seal_size(w.pair.cli, sizeof stale - 1u);
+        if (old.n == 0u || old.n > sizeof old.bytes)
+            err = "seal_size answered an unusable byte count";
+        else
+            vt->seal(w.pair.cli, &((duct_view_u8){ (void *)stale, sizeof stale - 1u }), 1u,
+                     (duct_view_u8){ old.bytes, old.n });
+    }
+    if (!err && (deliver(vt, w.pair.srv, &g_s, offer.n, offer.bytes) != rc_ok || g_s.appends != 1u))
+        err = "the responder did not answer the rekey offer";
+    if (!err)
+        answer = take(&g_s);
+    if (!err && (deliver(vt, w.pair.srv, &g_s, old.n, old.bytes) != rc_ok
+                 || g_s.ct_len != sizeof stale - 1u || memcmp(g_s.ct, stale, sizeof stale - 1u) != 0))
+        err = "a PDU under the replaced keys was refused beside the offer";
+    if (!err && (deliver(vt, w.pair.srv, &g_s, offer.n, offer.bytes) != rc_ok
+                 || g_s.appends != 1u || !same(&answer, &g_s)))
+        err = "a repeat of the offer past a PDU under the replaced keys did not draw the same answer";
+    if (!err && deliver(vt, w.pair.cli, &g_c, answer.n, answer.bytes) != rc_ok)
+        err = "the initiator did not take the answer";
+    if (!err)
+        err = carry(vt, w.pair.srv, w.pair.cli, &g_c, "from the responder under the replaced keys");
+    if (!err && (deliver(vt, w.pair.cli, &g_c, answer.n, answer.bytes) != rc_ok || g_c.appends != 0u))
+        err = "a repeat of the answer past a PDU under the replaced keys was not taken without a word";
+    if (!err)
+        err = carry(vt, w.pair.cli, w.pair.srv, &g_s, "under the fresh keys");
+    if (!err)
+        err = carry(vt, w.pair.srv, w.pair.cli, &g_c, "and back");
+    pair_close(&w.pair);
+    return err;
+}
+
 static const char *sc_create(const duct_seal_engine_vtbl_t *vt)
 {
     setup_t s;
@@ -787,6 +842,7 @@ int main(void)
         { "lossy",    sc_lossy },
         { "silent",   sc_silent },
         { "rekey",    sc_rekey },
+        { "rekey repeat", sc_rekey_repeat },
         { "create",   sc_create },
     };
     const duct_seal_engine_vtbl_t *vtbls[] = { duct_noise_vtbl(), duct_noise_vtbl_dgram() };
@@ -800,6 +856,6 @@ int main(void)
             }
         }
     printf("noise_xk_engine: OK (exchange, hello, peer, password, forged, reorder, repeat, retry, lossy, silent, "
-           "rekey, create; stream and datagram, mask %s)\n", duct_handshake_mask ? "on" : "off");
+           "rekey, rekey repeat, create; stream and datagram, mask %s)\n", duct_handshake_mask ? "on" : "off");
     return 0;
 }
