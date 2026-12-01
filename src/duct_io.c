@@ -541,14 +541,16 @@ static void s_connect_error(const duct_wfq_route_t *route,
                                    seed.proto, seed.user_ctx, err);
 }
 
-/** @brief Report @c rc_frame_too_large once per drive or error event to @p conn's protocol. */
+/** @brief Report a refused frame once per drive or error event to @p conn's protocol:
+ *  @c rc_drop on a packet device, @c rc_frame_too_large on a wire. */
 static void s_frame_refused(duct_conn_t *conn)
 {
     auto tok = duct_atomic_load(&conn->session_token, acquire);
     bool delimited = duct_xport_delimited(conn->xport_type);
     duct_do_if(!delimited || tok == handle_null, return);
     auto h = (duct_session_handle_t){ .word = tok };
-    duct_worker_post_leg_error(conn->worker_id, &h, rc_frame_too_large);
+    duct_worker_post_leg_error(conn->worker_id, &h,
+                               conn->xport_type == x_raw_packet ? rc_drop : rc_frame_too_large);
 }
 
 /** @brief Bind @p conn's wire and join it to @p seed's target — a leg's

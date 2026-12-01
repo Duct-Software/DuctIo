@@ -566,6 +566,7 @@ typedef struct duct_rt_stats {
              batch_partial_defer, /**< Partial batch defers (batch_defer_idx > 0). */
              defer_oom_drop,     /**< Frames ack+dropped: a defer-node alloc failed. */
              commit_internal,    /**< Commits that hit transient TX backpressure. */
+             unseal_refused,     /**< Datagrams whose unseal failed or held no whole inner frame. */
              retry_saved,        /**< Successful emit/frame/timer retry saves. */
              fastpath_armed_skip, /**< x_udp_peer/x_tcp/x_raw/x_raw_packet worker
                                     *  fast-path sends skipped without a syscall,
@@ -721,14 +722,14 @@ typedef struct duct_rt_stats {
  */
 #define duct_rt_stats_members(apply)                                                               \
     apply(wfq_drain) apply(futex_wait) apply(rx_resume_post) apply(batch_partial_defer)            \
-    apply(defer_oom_drop) apply(commit_internal) apply(retry_saved) apply(fastpath_armed_skip)     \
-    apply(fastpath_eagain) apply(dgram_shared_tx_drop) apply(tx_drain_posts)                       \
-    apply(tx_drain_deduped) apply(wfq_push_full) apply(fence_push_full) apply(rx_full_latch)       \
-    apply(io_loop_pass) apply(io_busy_spin) apply(io_busy_enter) apply(io_busy_exit)               \
-    apply(dgram_tx_real_kick) apply(dgram_tx_real_kick_idle) apply(dgram_hop_swap_fail)            \
-    apply(dgram_hop_wheel_give) apply(dgram_hop_wheel_reap) apply(dgram_hop_wheel_extend)          \
-    apply(dgram_hop_wheel_forced) apply(dgram_hop_band_taken) apply(dgram_hop_band_stall)          \
-    apply(dgram_hop_band_drop) apply(dgram_hop_band_error)                                         \
+    apply(defer_oom_drop) apply(commit_internal) apply(unseal_refused) apply(retry_saved)          \
+    apply(fastpath_armed_skip) apply(fastpath_eagain) apply(dgram_shared_tx_drop)                  \
+    apply(tx_drain_posts) apply(tx_drain_deduped) apply(wfq_push_full) apply(fence_push_full)      \
+    apply(rx_full_latch) apply(io_loop_pass) apply(io_busy_spin) apply(io_busy_enter)              \
+    apply(io_busy_exit) apply(dgram_tx_real_kick) apply(dgram_tx_real_kick_idle)                   \
+    apply(dgram_hop_swap_fail) apply(dgram_hop_wheel_give) apply(dgram_hop_wheel_reap)             \
+    apply(dgram_hop_wheel_extend) apply(dgram_hop_wheel_forced) apply(dgram_hop_band_taken)        \
+    apply(dgram_hop_band_stall) apply(dgram_hop_band_drop) apply(dgram_hop_band_error)             \
     apply(dgram_shared_rx_drop)           \
     apply(dgram_rx_slot_route) apply(dgram_rx_slot_copy) apply(dgram_tx_batch_calls)              \
     apply(dgram_tx_batch_msgs) apply(dgram_tx_batch_max) apply(dgram_fast_sent)                    \

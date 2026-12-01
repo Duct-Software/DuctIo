@@ -3906,6 +3906,7 @@ static void s_inter_pkt(duct_conn_handle_t handle,
         if (urc != rc_ok) {
             if (shared)
                 s_shared_peer_settle(conn, b, false);
+            duct_rtstat_obj_inc(s_this_worker, rtstats.unseal_refused, 1u);
             s_fire_error(s, cfg, urc);
             return;
         }
@@ -3932,6 +3933,7 @@ static void s_inter_pkt(duct_conn_handle_t handle,
             if (!whole) {
                 if (shared)
                     s_shared_peer_settle(conn, b, false);
+                duct_rtstat_obj_inc(s_this_worker, rtstats.unseal_refused, 1u);
                 s_fire_error(s, cfg, rc_invalid_arg);
                 return;
             }

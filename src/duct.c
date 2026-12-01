@@ -799,6 +799,7 @@ bool duct_engine_stats(duct_engine_t *e, duct_rt_stats_t *out)
         out->batch_partial_defer += duct_atomic_load(&st->batch_partial_defer, relaxed);
         out->defer_oom_drop      += duct_atomic_load(&st->defer_oom_drop, relaxed);
         out->commit_internal     += duct_atomic_load(&st->commit_internal, relaxed);
+        out->unseal_refused      += duct_atomic_load(&st->unseal_refused, relaxed);
         out->retry_saved         += duct_atomic_load(&st->retry_saved, relaxed);
         out->fastpath_armed_skip += duct_atomic_load(&st->fastpath_armed_skip, relaxed);
         out->fastpath_eagain     += duct_atomic_load(&st->fastpath_eagain, relaxed);
@@ -939,9 +940,9 @@ void duct_engine_stats_print(duct_engine_t *e, FILE *out, const char *tag)
             st.tcp_lowat_reads, st.tcp_lowat_sets, st.tcp_rcvbuf_reads, st.tcp_rcvbuf_sets);
     duct_log(out,
             "%s: drops tx=%" PRIu64 " rx=%" PRIu64 " defer_oom=%" PRIu64
-            " vnet_rx=%" PRIu64 " vnet_tx=%" PRIu64,
+            " unseal_refused=%" PRIu64 " vnet_rx=%" PRIu64 " vnet_tx=%" PRIu64,
             tag, st.dgram_shared_tx_drop, st.dgram_shared_rx_drop,
-            st.defer_oom_drop, st.vnet_rx_drop, st.vnet_tx_drop);
+            st.defer_oom_drop, st.unseal_refused, st.vnet_rx_drop, st.vnet_tx_drop);
     duct_log(out,
             "%s: hop swaps fail=%" PRIu64 " wheel give=%" PRIu64
             " reap=%" PRIu64 " extend=%" PRIu64 " forced=%" PRIu64
