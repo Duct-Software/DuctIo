@@ -44,7 +44,7 @@ bool duct_rio_protos_ok(const duct_proto_t *const *protos, unsigned n)
 
 bool duct_rio_listener_ok(const duct_listener_t *listener)
 {
-    auto box = listener ? listener->box : nullptr;
+    auto box = listener->box;
     return box && duct_rio_protos_ok(box->protos, box->n);
 }
 
