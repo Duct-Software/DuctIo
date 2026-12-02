@@ -53,18 +53,29 @@ static constexpr char     product[]   = "ductio_logfile_test";
 static constexpr unsigned thr_count  = 4u;
 static constexpr unsigned thr_lines  = 200u;
 static constexpr unsigned proc_lines = 100u;
-static constexpr size_t   log_stamp  = 24u;
+static constexpr size_t   log_stamp  = 26u;
 
 static bool g_skipped_root;
 
+/** RFC month names of the stamp, index = the number of the month minus one. */
+static constexpr char stamp_months[12][4] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+};
+
 static bool s_stamp_ok(const char *line)
 {
-    unsigned year, month, day, hour, minute, second, milli;
+    char month[4] = {};
+    unsigned day, hour, minute, second, milli;
     char blank = '\0';
-    return sscanf(line, "%4u-%2u-%2u %2u:%2u:%2u.%3u%c", &year, &month, &day, &hour, &minute, &second,
-                  &milli, &blank) == 8
-           && blank == ' ' && month >= 1u && month <= 12u && day >= 1u && day <= 31u && hour <= 23u
-           && minute <= 59u && second <= 61u;
+    if (sscanf(line, "%3[A-Za-z]%2u %2u:%2u:%2u.%3u%c", month, &day, &hour, &minute, &second,
+               &milli, &blank) != 7
+        || blank != ' ' || day < 1u || day > 31u || hour > 23u || minute > 59u || second > 61u)
+        return false;
+    unsigned which = 0u;
+    while (which < 12u && memcmp(stamp_months[which], month, 3u) != 0)
+        ++which;
+    return which < 12u;
 }
 
 static void s_env(const char *name, const char *value)
@@ -114,11 +125,11 @@ static const char *sc_append_reopen(void)
     duct_logfile_t sink = {};
     expect(duct_logfile_init(&sink, log_path), "the append open was refused");
     duct_logger_init(&sink.logger);
-    duct_log(stderr, "first %u", 1u);
+    duct_log(stderr, nullptr, duct_log_lvl_info, "first %u", 1u);
     duct_logfile_fini(&sink);
     expect(duct_logfile_init(&sink, log_path), "the reopen was refused");
     duct_logger_init(&sink.logger);
-    duct_log(stderr, "second %u", 2u);
+    duct_log(stderr, nullptr, duct_log_lvl_info, "second %u", 2u);
     duct_logfile_fini(&sink);
     FILE *f = fopen(log_path, "rb");
     expect(f, "the log file does not read back");
@@ -142,7 +153,7 @@ static void *s_writer(void *arg)
 {
     unsigned id = *(const unsigned *)arg;
     for (unsigned n = 0u; n < thr_lines; ++n)
-        duct_log(stderr, "t%u n%u", id, n);
+        duct_log(stderr, nullptr, duct_log_lvl_info, "t%u n%u", id, n);
     return nullptr;
 }
 
@@ -196,7 +207,7 @@ static const char *sc_echo(void)
     duct_logfile_t sink = {};
     expect(duct_logfile_init(&sink, log_path), "the log file does not open");
     duct_logger_init(&sink.logger);
-    duct_log(out, "fanout %u", 3u);
+    duct_log(out, nullptr, duct_log_lvl_info, "fanout %u", 3u);
     duct_logfile_fini(&sink);
     char file_line[1100],
          out_line[1100],
@@ -227,7 +238,7 @@ static const char *sc_crop(void)
     char big[2000];
     memset(big, 'x', sizeof big - 1u);
     big[sizeof big - 1u] = '\0';
-    duct_log(stderr, "%s", big);
+    duct_log(stderr, nullptr, duct_log_lvl_info, "%s", big);
     duct_logfile_fini(&sink);
     char line[1100],
          past[1100];
@@ -273,7 +284,7 @@ static unsigned s_capture_diag(FILE *cap)
     char line[1100];
     rewind(cap);
     while (fgets(line, sizeof line, cap))
-        if (strstr(line, "duct: log file"))
+        if (strstr(line, "log file"))
             ++total;
     return total;
 }
@@ -284,7 +295,7 @@ static unsigned s_capture_rest(FILE *cap)
     char line[1100];
     rewind(cap);
     while (fgets(line, sizeof line, cap))
-        if (!strstr(line, "duct: log file"))
+        if (!strstr(line, "log file"))
             ++total;
     return total;
 }
@@ -297,14 +308,14 @@ static const char *sc_selfremove(void)
     duct_logfile_t sink = {};
     expect(duct_logfile_init(&sink, "/dev/full"), "the full device does not open for append");
     duct_logger_init(&sink.logger);
-    duct_log(stderr, "lost %u", 6u);
+    duct_log(stderr, nullptr, duct_log_lvl_info, "lost %u", 6u);
     duct_logfile_fini(&sink);
     unsigned diags = s_capture_diag(cap);
     unsigned rest = s_capture_rest(cap);
     char raw_line[1100] = "";
     rewind(cap);
     while (fgets(raw_line, sizeof raw_line, cap))
-        if (!strstr(raw_line, "duct: log file"))
+        if (!strstr(raw_line, "log file"))
             break;
     s_stderr_release(cap, saved);
     fclose(cap);
@@ -318,7 +329,7 @@ static void *s_full_writer(void *arg)
 {
     unsigned id = *(const unsigned *)arg;
     for (unsigned n = 0u; n < 20u; ++n)
-        duct_log(stderr, "t%u n%u", id, n);
+        duct_log(stderr, nullptr, duct_log_lvl_info, "t%u n%u", id, n);
     return nullptr;
 }
 
@@ -350,7 +361,7 @@ static const char *sc_selfremove_threads(void)
     char line[1100];
     rewind(cap);
     while (fgets(line, sizeof line, cap)) {
-        if (strstr(line, "duct: log file"))
+        if (strstr(line, "log file"))
             continue;
         unsigned id, n;
         char end = '\0';
@@ -371,12 +382,12 @@ static const char *sc_fini_order(void)
     duct_logfile_t sink = {};
     expect(duct_logfile_init(&sink, log_path), "the log file does not open");
     duct_logger_init(&sink.logger);
-    duct_log(stderr, "before %u", 8u);
+    duct_log(stderr, nullptr, duct_log_lvl_info, "before %u", 8u);
     duct_logfile_fini(&sink);
     expect(sink.file == nullptr, "the fini leaves the file handle behind");
     FILE *out = tmpfile();
     expect(out, "no stream temporary file");
-    duct_log(out, "after %u", 8u);
+    duct_log(out, nullptr, duct_log_lvl_info, "after %u", 8u);
     rewind(out);
     char line[1100];
     bool stream_took = fgets(line, sizeof line, out) != nullptr;
@@ -438,7 +449,7 @@ static const char *sc_append_two_procs(void)
                 _exit(2);
             duct_logger_init(&sink.logger);
             for (unsigned n = 0u; n < proc_lines; ++n)
-                duct_log(stderr, "p%u n%u", k, n);
+                duct_log(stderr, nullptr, duct_log_lvl_info, "p%u n%u", k, n);
             duct_logfile_fini(&sink);
             _exit(0);
         }
@@ -483,7 +494,7 @@ static const char *sc_resolver_xdg(void)
     char saved[512];
     s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
     s_env("XDG_STATE_HOME", want);
-    bool got = duct_logfile_default_dir(dir, sizeof dir, product);
+    bool got = duct_set_state_dir(dir, sizeof dir, product);
     s_env("XDG_STATE_HOME", saved);
     char made_path[512];
     expect(snprintf(made_path, sizeof made_path, "%s/%s", want, product) > 0, "the product path does not build");
@@ -515,7 +526,7 @@ static const char *sc_resolver_home(void)
     s_env_keep(saved_home, sizeof saved_home, "HOME");
     s_env("XDG_STATE_HOME", nullptr);
     s_env("HOME", base);
-    bool got = duct_logfile_default_dir(dir, sizeof dir, product);
+    bool got = duct_set_state_dir(dir, sizeof dir, product);
     s_env("XDG_STATE_HOME", saved);
     s_env("HOME", saved_home);
     bool made = s_dir_exists(made_path);
@@ -541,7 +552,7 @@ static const char *sc_resolver_syslog(void)
     s_env("XDG_STATE_HOME", nullptr);
     s_env("HOME", nullptr);
     char dir[512];
-    bool got = duct_logfile_default_dir(dir, sizeof dir, product);
+    bool got = duct_set_state_dir(dir, sizeof dir, product);
     s_env("XDG_STATE_HOME", saved);
     s_env("HOME", saved_home);
     if (got) {
@@ -572,7 +583,7 @@ static const char *sc_resolver_rel(void)
     s_env_keep(saved_home, sizeof saved_home, "HOME");
     s_env("XDG_STATE_HOME", "relative/state");
     s_env("HOME", base);
-    bool got = duct_logfile_default_dir(dir, sizeof dir, product);
+    bool got = duct_set_state_dir(dir, sizeof dir, product);
     s_env("XDG_STATE_HOME", saved);
     s_env("HOME", saved_home);
     bool made = s_dir_exists(made_path);
@@ -588,22 +599,24 @@ static const char *sc_resolver_rel(void)
 static const char *sc_resolver_mkdir(void)
 {
     char ro[512],
-         made_path[512],
+         block[512],
          dir[512];
     snprintf(ro, sizeof ro, "/tmp/ductio_logfile_test_ro_XXXXXX");
-    expect(mkdtemp(ro), "the read-only base does not create");
-    expect(chmod(ro, 0555) == 0, "the base does not turn read-only");
-    expect(snprintf(made_path, sizeof made_path, "%s/%s", ro, product) > 0, "the product path does not build");
+    expect(mkdtemp(ro), "the refusal base does not create");
+    expect(snprintf(block, sizeof block, "%s/ductio_logfile_test_blk", ro) > 0, "the block path does not build");
+    /* A regular file stands where the state home belongs, so the mkdir under it
+     * refuses for every caller, the root's DAC bypass included. */
+    FILE *blk = fopen(block, "wb");
+    expect(blk, "the blocking file does not create");
+    fclose(blk);
     char saved[512];
     s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
-    s_env("XDG_STATE_HOME", ro);
-    bool got = duct_logfile_default_dir(dir, sizeof dir, product);
+    s_env("XDG_STATE_HOME", block);
+    bool got = duct_set_state_dir(dir, sizeof dir, product);
     s_env("XDG_STATE_HOME", saved);
-    expect(chmod(ro, 0755) == 0, "the base does not turn writable again");
-    rmdir(made_path);
+    unlink(block);
     rmdir(ro);
     expect(!got, "a mkdir refusal is not a no-default answer");
-    expect(!s_dir_exists(made_path), "a refused mkdir leaves the product directory behind");
     return nullptr;
 }
 #endif
@@ -611,7 +624,7 @@ static const char *sc_resolver_mkdir(void)
 static const char *sc_resolver_cap(void)
 {
     char tiny[4];
-    expect(!duct_logfile_default_dir(tiny, sizeof tiny, product), "a cap past the path is not a no-default answer");
+    expect(!duct_set_state_dir(tiny, sizeof tiny, product), "a cap past the path is not a no-default answer");
     return nullptr;
 }
 
@@ -630,7 +643,7 @@ static const char *sc_resolver_lad(void)
     char saved[512];
     s_env_keep(saved, sizeof saved, "LOCALAPPDATA");
     s_env("LOCALAPPDATA", base);
-    bool got = duct_logfile_default_dir(dir, sizeof dir, product);
+    bool got = duct_set_state_dir(dir, sizeof dir, product);
     s_env("LOCALAPPDATA", saved);
     bool made = s_dir_exists(made_path);
     RemoveDirectoryA(made_path);
@@ -656,7 +669,7 @@ static const char *sc_resolver_pd(void)
     s_env_keep(saved, sizeof saved, "ProgramData");
     s_env("LOCALAPPDATA", "");
     s_env("ProgramData", base);
-    bool got = duct_logfile_default_dir(dir, sizeof dir, product);
+    bool got = duct_set_state_dir(dir, sizeof dir, product);
     s_env("ProgramData", saved);
     bool made = s_dir_exists(made_path);
     RemoveDirectoryA(made_path);
@@ -676,7 +689,7 @@ static const char *sc_resolver_none(void)
     s_env("LOCALAPPDATA", "");
     s_env("ProgramData", "");
     char dir[512];
-    bool got = duct_logfile_default_dir(dir, sizeof dir, product);
+    bool got = duct_set_state_dir(dir, sizeof dir, product);
     s_env("LOCALAPPDATA", saved);
     s_env("ProgramData", saved_pd);
     expect(!got, "no environment variable is not a no-default answer");
@@ -704,14 +717,14 @@ static const char *sc_resolver_e2e(void)
     s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
     s_env("XDG_STATE_HOME", env_base);
 #endif
-    bool got = duct_logfile_default_dir(dir, sizeof dir, product);
+    bool got = duct_set_state_dir(dir, sizeof dir, product);
     size_t used = got ? strlen(dir) : 0u;
     bool path_ok = got && snprintf(dir + used, sizeof dir - used, ".log") > 0;
     duct_logfile_t sink = {};
     bool opened = path_ok && duct_logfile_init(&sink, dir);
     if (opened) {
         duct_logger_init(&sink.logger);
-        duct_log(stderr, "e2e %u", 25u);
+        duct_log(stderr, nullptr, duct_log_lvl_info, "e2e %u", 25u);
         duct_logfile_fini(&sink);
     }
     unsigned lines = opened ? s_count_lines(dir) : 0u;

@@ -130,6 +130,20 @@ duct_result_t duct_file_setbuf(duct_file_t *f, size_t bytes)
     return setvbuf(f->file, nullptr, _IOFBF, bytes) == 0 ? rc_ok : rc_fatal;
 }
 
+bool duct_file_color_vt(FILE *out)
+{
+    if (_isatty(_fileno(out)) == 0)
+        return false;
+    DWORD mode = 0u;
+    auto h = (HANDLE)_get_osfhandle(_fileno(out));
+    if (!GetConsoleMode(h, &mode))
+        return false;
+    if (!(mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+        && !SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
+        return false;
+    return true;
+}
+
 duct_result_t duct_file_seek(duct_file_t *f, uint64_t off)
 {
     if (f->mode == mapped) {

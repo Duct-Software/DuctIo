@@ -67,26 +67,44 @@
     #define duct_printf_like(f, a)
 #endif
 
-/** @brief Write one timestamped line to @p out.
+/** @brief Criticality of a log line, oldest first: the index is the severity,
+ *  so a runtime floor filters with one compare. The level of a line decides
+ *  its word on a plain sink and the color of the line on a colored console.
+ */
+typedef enum duct_log_lvl : uint8_t {
+    duct_log_lvl_fatal,   /**< duct_fatal — bold white on red. */
+    duct_log_lvl_err,     /**< duct_log_err — bold red. */
+    duct_log_lvl_warn,    /**< a warn line — yellow. */
+    duct_log_lvl_info,    /**< duct_log — gray. */
+    duct_log_lvl_dbg,     /**< a dbg line — faint. */
+} duct_log_lvl_t;
+
+/** @brief Write one timestamped line to @p out, at the level @p lvl and with the
+ *  module @p tag.
  *
- *  Prefixes the formatted @p fmt with @c YYYY-MM-DD HH:MM:SS.mmm and a space,
- *  and appends a newline. With a logger installed, hands the finished line and
- *  @p out to @c write of the @ref duct_logger_t instead of writing the stream
- *  with one @c fwrite.
+ *  A line opens with the RFC-styled local time to the millisecond and a space.
+ *  A tag that is not null renders as @c "[tag]" right after, the pad after the
+ *  closing bracket holding the field at sixteen columns; a null tag leaves the
+ *  field out. On a plain sink — a file, or a stream the color verdict turned
+ *  down — the level word follows over five columns; a colored console leaves
+ *  the word out and carries the level in the color of the whole line. With a
+ *  logger installed, hands the finished line and @p out to @c write of the
+ *  @ref duct_logger_t instead of writing the stream with one @c fwrite.
  *
- *  The stamp comes from the calling thread's wall clock. The call formats the
- *  date, the hour and the minute once per minute. The platform can reject the
- *  second that opens a minute. Every stamp of that minute then carries
- *  @c 0000-00-00 00:00: in place of the date, the hour and the minute. The
- *  call still writes the seconds and the milliseconds. A line holds at most
- *  1023 bytes, newline included; the call cuts a longer text and ends the
- *  text with @c "...".
+ *  The stamp comes from the calling thread's wall clock and formats the month,
+ *  the day, the hour and the minute once per minute. The platform can reject
+ *  the second that opens a minute; every stamp of that minute then carries
+ *  @c 000 00 00:00: in its place. A line holds at most 1023 bytes, newline
+ *  included; the call cuts a longer text and ends it with @c "...".
  *
  *  @param out  Destination stream of the line.
- *  @param fmt  printf format of the text after the stamp, without a newline.
+ *  @param tag  Module tag of the line without brackets, null for none.
+ *  @param lvl  Criticality of the line.
+ *  @param fmt  printf format of the text after the fixed header, without a newline.
  *  @param ...  Arguments of @p fmt.
  */
-duct_nonnull(1, 2) void duct_log(FILE *out, const char *fmt, ...) duct_printf_like(2, 3);
+duct_nonnull(1, 4) void duct_log(FILE *out, const char *tag, duct_log_lvl_t lvl,
+                                 const char *fmt, ...) duct_printf_like(4, 5);
 
 /** @brief Process logger that receives every line of @c duct_log.
  *
@@ -121,7 +139,8 @@ duct_nonnull(1) void duct_logger_fini(const duct_logger_t *logger);
 
 #if DUCT_DBG
 /** @brief Stderr note of the firing guard: file, line and function. */
-#define duct_dbg_err duct_log(stderr, "Condition fail at [%s]:%d %s()", \
+#define duct_dbg_err duct_log(stderr, nullptr, duct_log_lvl_dbg, \
+                              "Condition fail at [%s]:%d %s()", \
                               __FILE__, __LINE__, __func__);
 /** @brief Stderr note of a failed condition, with printf detail @p fmt.
  *
@@ -132,22 +151,21 @@ duct_nonnull(1) void duct_logger_fini(const duct_logger_t *logger);
  *  @param ...  Arguments of @p fmt.
  */
 #define duct_dbg_errf(fmt, ...) \
-    duct_log(stderr, "Condition fail at [%s]:%d %s(): " fmt, \
+    duct_log(stderr, nullptr, duct_log_lvl_dbg, \
+             "Condition fail at [%s]:%d %s(): " fmt, \
              __FILE__, __LINE__, __func__ __VA_OPT__(,) __VA_ARGS__)
 #else
 #define duct_dbg_err (void)0
 #define duct_dbg_errf(fmt, ...) ((void)0)
 #endif
 
-/** @brief Line on @c stderr with the prefix @c "duct: ", written through @c duct_log.
+/** @brief Diag line of the engine on @c stderr, under the module tag @c duct.
  *
  *  @param fmt  printf format of the line, a string literal without a newline.
  *  @param ...  Arguments of @p fmt.
- *
- *  @ref duct_log adds the stamp before the prefix and the newline after the text.
  */
 #define duct_diag(fmt, ...) \
-    duct_log(stderr, "duct: " fmt __VA_OPT__(,) __VA_ARGS__)
+    duct_log(stderr, "duct", duct_log_lvl_info, fmt __VA_OPT__(,) __VA_ARGS__)
 
 /* Cold-path hint: C23 statement attribute where the toolchain knows it
  * (clang 20+, gcc 15+); empty elsewhere — older libclang would warn. */
@@ -630,7 +648,7 @@ duct_nonnull(2) static inline const char *duct_strerr(int err, char *buf, size_t
  *  @param ...  Arguments of @p fmt.
  */
 #define duct_log_err(out, err, fmt, ...) \
-    duct_log(out, fmt ": %s", __VA_ARGS__ __VA_OPT__(,) \
+    duct_log(out, nullptr, duct_log_lvl_err, fmt ": %s", __VA_ARGS__ __VA_OPT__(,) \
              duct_strerr((int)(err), (char[duct_err_text_max]){}, duct_err_text_max))
 
 /** @name Endian fields
@@ -1610,11 +1628,12 @@ duct_nonnull(2) bool duct_localtime(int64_t sec, struct tm *out);
 #define DUCT_CTOR_PRI_STATE 102
 
 /** @brief If @p cond is true, log the condition text and call @c abort. */
-#define duct_fatal(cond)                                \
-    duct_do_if((cond),                                  \
-        duct_log(stderr, "%s:%d: %s: fatal error: %s",  \
-                 __FILE__, __LINE__, __func__, #cond);  \
-        abort();                                        \
+#define duct_fatal(cond)                                       \
+    duct_do_if((cond),                                         \
+        duct_log(stderr, nullptr, duct_log_lvl_fatal,          \
+                 "%s:%d: %s: fatal error: %s",                 \
+                 __FILE__, __LINE__, __func__, #cond);         \
+        abort();                                               \
     )
 
 /**

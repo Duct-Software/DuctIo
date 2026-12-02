@@ -497,10 +497,12 @@ typedef struct {
 static duct_worker_module_state_t s_wmod;
 
 duct_msg_chain_decl(duct_msg_log_line,
-    FILE    *out;
-    uint32_t len;
-    uint32_t blk;
-    char     text[];
+    FILE           *out;
+    uint16_t        len;   /**< Body bytes, a line never passes log_line_max. */
+    duct_log_lvl_t  lvl;
+    uint8_t         spare;
+    uint32_t        blk;
+    char            text[];
 );
 
 /* A pooled node's block returns with the thread's next release commit and
@@ -509,7 +511,7 @@ duct_msg_chain_decl(duct_msg_log_line,
 static duct_exec_rc_t s_msg_exec_log_line(void *self)
 {
     auto m = (duct_msg_log_line *)self;
-    duct_log_cell_put(m->out, m->text, m->len);
+    duct_log_cell_put(m->out, m->lvl, m->text, m->len);
     if (m->blk == duct_blk_none)
         return duct_msg_done(m);
     duct_block_pool_release_defer(&s_wmod.log_blocks, m->blk);
@@ -542,7 +544,7 @@ static unsigned s_log_warm_pick(void)
     return id;
 }
 
-static bool s_log_handoff(FILE *out, const char *line, size_t len)
+static bool s_log_handoff(FILE *out, duct_log_lvl_t lvl, const char *line, size_t len)
 {
     auto id = s_log_warm_pick();
     auto blk = duct_block_pool_acquire(&s_wmod.log_blocks);
@@ -557,7 +559,8 @@ static bool s_log_handoff(FILE *out, const char *line, size_t len)
         m->msg.arg = (void *)msg_kind_log_line;
     }
     m->out = out;
-    m->len = (uint32_t)len;
+    m->len = (uint16_t)len;
+    m->lvl = lvl;
     m->blk = blk;
     memcpy(m->text, line, len);
     if (!duct_worker_post_ctrl_msg(id, &m->msg)) {
@@ -965,8 +968,11 @@ static thread_local struct {
 static void s_rx_ack_check(duct_conn_t *conn, uint64_t prev_acked, uint64_t new_acked)
 {
     atomic_thread_fence(memory_order_seq_cst);
-    uint64_t target = duct_atomic_load(&duct_conn_rx_olb(conn)->resume_at, relaxed);
-    if (duct_olb_rx_resume_crossed(prev_acked, new_acked, target)) {
+    auto rx = duct_conn_rx_olb(conn);
+    uint64_t target = duct_atomic_load(&rx->resume_at, relaxed);
+    if (duct_olb_rx_resume_crossed(prev_acked, new_acked, target)
+        || (target != 0u && duct_olb_rx_room(rx) != 0u
+            && duct_atomic_load(&rx->h.head, relaxed) < duct_olb_rx_posted_total(rx))) {
         auto ch = duct_conn_handle_get(conn);
         duct_io_post_rx_read(&ch);
         duct_rtstat_obj_inc(s_this_worker, rtstats.rx_resume_post, 1);
@@ -1704,6 +1710,12 @@ static duct_nonnull(1) size_t s_drain_ext(duct_worker_t *w)
     return count + lines;
 }
 
+/** @brief Resolve outcome for @c s_dispatch_resolve. */
+typedef enum : uint8_t { res_ok, res_gone, res_no_proto, res_unbound, res_retired } resolve_rc_t;
+
+static resolve_rc_t
+s_dispatch_resolve(duct_conn_handle_t h, duct_conn_t **out_conn, duct_session_t **out_s);
+
 static duct_nonnull(1, 2) size_t s_drain_lane(const duct_vmq_lane_t *ln,
                                               duct_worker_t *w,
                                               size_t max_frames,
@@ -1721,6 +1733,12 @@ static duct_nonnull(1, 2) size_t s_drain_lane(const duct_vmq_lane_t *ln,
                charge_bytes = 0u;
         uint32_t batch_defer_idx = 0u;
         if (hdr->type == msg_frame_batch) {
+            duct_conn_t *bconn;
+            duct_session_t *bsess;
+            if (s_dispatch_resolve((duct_conn_handle_t){
+                    .word = ((const duct_msg_frame_batch_t *)&hdr->payload[0])->conn },
+                    &bconn, &bsess) == res_unbound)
+                break;
             rc = s_dispatch_batch(hdr, w, &batch_defer_idx);
             auto b = (const duct_msg_frame_batch_t *)&hdr->payload[0];
             /* On partial defer, only acked frames [0..i) count against quota,
@@ -2125,9 +2143,6 @@ static duct_exec_rc_t s_dispatch_msg(duct_vmq_hdr_t *hdr)
     auto m = (duct_msg_t *)&hdr->payload[0];
     return m->exec_fn ? m->exec_fn(m) : exec_done;
 }
-
-/** @brief Resolve outcome for @c s_dispatch_resolve. */
-typedef enum : uint8_t { res_ok, res_gone, res_no_proto, res_unbound, res_retired } resolve_rc_t;
 
 /** @brief Shared handle → conn → session → proto resolution for frame/inter-pkt
  *  dispatch and frame retry. @c res_unbound is a live conn with no session yet,
@@ -4077,6 +4092,10 @@ static bool s_inter_msg_take(duct_vmq_hdr_t *hdr, void *arg)
         return false;
     }
     auto h = (duct_conn_handle_t){ .word = b->conn };
+    duct_conn_t *rconn;
+    duct_session_t *rsess;
+    if (s_dispatch_resolve(h, &rconn, &rsess) == res_unbound)
+        return false;
     auto pkts = duct_msg_inter_pkts(b);
     auto held = duct_msg_inter_holds(b);
     w->hold_into = hold;

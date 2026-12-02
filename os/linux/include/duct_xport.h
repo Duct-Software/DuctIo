@@ -361,8 +361,8 @@ static inline void duct_x_tcp_close_diag(duct_sock_t fd, duct_close_reason_t rea
     int so_err = 0;
     socklen_t so_len = sizeof so_err;
     duct_discard getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len);
-    duct_log(stderr,
-             "duct: tcp close reason %u fd %d so_error %d state %u retrans %u rto %u "
+    duct_log(stderr, "duct", duct_log_lvl_info,
+             "tcp close reason %u fd %d so_error %d state %u retrans %u rto %u "
              "sent_ms %u recv_ms %u cwnd %u",
              (unsigned)reason, fd, so_err, info.tcpi_state, info.tcpi_retransmits,
              info.tcpi_rto, info.tcpi_last_data_sent, info.tcpi_last_data_recv,
@@ -521,7 +521,8 @@ duct_x_sock_rx_follow(duct_x_sock_rx_t *x, int fd, uint64_t consumed)
     if (duct_ckd_mul(&want, bytes, rtt_ns))
         want = UINT64_MAX;
     uint32_t prev = x->window;
-    want = duct_min(duct_max(want / span * 2u, (uint64_t)duct_max(x->floor, prev / 2u)),
+    want = duct_min(duct_max(duct_max(want / span * 2u, (uint64_t)info.tcpi_rcv_space),
+                             (uint64_t)duct_max(x->floor, prev / 2u)),
                     duct_min(2u * (uint64_t)prev, (uint64_t)INT32_MAX / 2u));
     uint32_t buf = duct_max((uint32_t)want, prev);
     x->window = (uint32_t)want;

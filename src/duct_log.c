@@ -4,30 +4,41 @@
 /** @file duct_log.c
  *  @brief Timestamped log line of the engine and of the programs built on it.
  *
- *  A line opens with the local time to the millisecond. Each thread keeps the date, hour
- *  and minute of the minute it last wrote as text and writes the seconds and milliseconds
- *  as digits from its wall clock, so a line inside that minute costs no calendar conversion.
+ *  A line opens with the RFC-styled local time to the millisecond, @c "Dec 02
+ *  14:44:46.724". Each thread keeps the month, day, hour and minute of the
+ *  minute it last wrote as text and writes the seconds and milliseconds as
+ *  digits from its wall clock, so a line inside that minute costs no calendar
+ *  conversion. A plain sink — a file, or a stream the color verdict turned
+ *  down — reads the level word between the stamp and the text; a colored
+ *  console leaves it out and carries the level in the line's color.
  *
- *  A finished line goes to the process's logger when one is installed, to the stream otherwise.
- *  The logger is one atomic pointer read once per line, so a line meets the old logger or the new.
+ *  A finished line goes to the process's logger when one is installed, to the
+ *  stream otherwise. The logger is one atomic pointer read once per line, so a
+ *  line meets the old logger or the new. Color rides the write, never the
+ *  line: a colored span is framed by its level's escape and one reset at the
+ *  flush, so every file receives the very bytes that were built.
  */
 
 #include "duct_core.h"
+#include "duct_file.h"
 #include "duct_log.h"
 #include "duct_ticks.h"
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /** Stamp head of a second the platform cannot convert, and the template the head's fields are written over. */
-static constexpr char log_blank_head[] = "0000-00-00 00:00:";
+static constexpr char log_blank_head[] = "000 00 00:00:";
 
-/** @brief Sizes of the line buffer and of the stamp, bytes. */
+/** @brief Sizes of the line buffer, the stamp and the tag field, bytes and columns. */
 enum : size_t {
-    log_line_max  = 1024u,                      /**< Buffer a line is built in. */
-    log_head_len  = sizeof log_blank_head - 1u, /**< Stamp head: date, hour and minute, ending in a colon. */
-    log_stamp_len = log_head_len + 7u,          /**< Whole stamp: the head, two digits of seconds, a point, three of milliseconds and a blank. */
+    log_line_max   = 1024u,                     /**< Buffer a line is built in. */
+    log_head_len   = sizeof log_blank_head - 1u, /**< Stamp head: month, day, hour and minute, ending in a colon. */
+    log_stamp_len  = log_head_len + 7u,         /**< Whole stamp: the head, two digits of seconds, a point, three of milliseconds and a blank. */
+    log_lvl_w      = 5u,                        /**< Columns of the level word of a plain sink. */
+    log_tag_field  = 16u,                       /**< Columns of the bracketed tag field, the pad after the closing bracket in. */
 };
 
 /** @brief Time constants of the stamp. */
@@ -38,17 +49,52 @@ enum : uint64_t {
     log_minute_s  = 60u,            /**< Seconds one stamp head serves. */
 };
 
+/** RFC month names of the stamp head, index = @c tm_mon. */
+static constexpr char log_months[12][4] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+};
+
+/** @brief Head escape and its length of a level, the frame a colored console
+ *  span opens with; the file never sees these bytes. Index = @c duct_log_lvl_t.
+ */
+struct lvl_color { char sgr[12]; uint8_t len; }; /**< The widest escape is the fatal's, ten bytes. */
+static constexpr struct lvl_color log_lvl_color[] = {
+    [duct_log_lvl_fatal] = { "\x1b[1;97;41m", 10u },
+    [duct_log_lvl_err]   = { "\x1b[1;31m", 7u },
+    [duct_log_lvl_warn]  = { "\x1b[33m", 5u },
+    [duct_log_lvl_info]  = { "\x1b[90m", 5u },
+    [duct_log_lvl_dbg]   = { "\x1b[2m", 4u },
+};
+
+/** @brief Level word of a plain sink, left-aligned over @c log_lvl_w columns;
+ *  a colored console carries the level in the color instead. Index = @c duct_log_lvl_t.
+ */
+struct lvl_word { char name[6]; uint8_t len; }; /**< The widest word is the fatal's, five bytes. */
+static constexpr struct lvl_word log_lvl_name[] = {
+    [duct_log_lvl_fatal] = { "FATAL", 5u },
+    [duct_log_lvl_err]   = { "ERR", 3u },
+    [duct_log_lvl_warn]  = { "WARN", 4u },
+    [duct_log_lvl_info]  = { "INFO", 4u },
+    [duct_log_lvl_dbg]   = { "DBG", 3u },
+};
+
 /** @brief The installed logger, nullptr for none. */
 static const duct_logger_t * _Atomic s_logger;
 
 static _Atomic duct_log_handoff_fn s_handoff;
 
+/** @brief Color verdicts of the two standard streams, fixed at engine launch;
+ *  every other out is a file and colors never. */
+static bool s_color_err, s_color_out;
+
 static thread_local duct_log_way_t s_way;
 
 typedef struct {
-    FILE    *out;
-    uint32_t len;
-    uint32_t pad;
+    FILE          *out;
+    uint32_t       len;
+    duct_log_lvl_t lvl;    /**< Was spare: the key of the color group of a flush. */
+    uint8_t        pad[3];
 } log_rec_t;
 
 typedef enum : uint8_t {
@@ -68,7 +114,7 @@ static thread_local log_cell_t *s_cell;
 typedef struct {
     duct_tickwall_t wall;  /**< Wall clock the seconds and milliseconds are read from. */
     int64_t         start; /**< Epoch second the head's minute began at, 0 before the first line. */
-    char            head[sizeof log_blank_head]; /**< Local date, hour and minute of that minute as YYYY-MM-DD HH:MM:. */
+    char            head[sizeof log_blank_head]; /**< RFC month, day, hour and minute of that minute as MMM 00 00:00:. */
 } log_stamp_t;
 
 /** @brief Write @p value at @p at as @p width decimal digits, zero padded.
@@ -93,28 +139,43 @@ static void s_minute(log_stamp_t *stamp, int64_t sec)
     memcpy(stamp->head, log_blank_head, sizeof stamp->head);
     if (!known)
         return;
-    s_digits(stamp->head, (unsigned)(local.tm_year + 1900), 4u);
-    s_digits(stamp->head + 5, (unsigned)(local.tm_mon + 1), 2u);
-    s_digits(stamp->head + 8, (unsigned)local.tm_mday, 2u);
-    s_digits(stamp->head + 11, (unsigned)local.tm_hour, 2u);
-    s_digits(stamp->head + 14, (unsigned)local.tm_min, 2u);
+    memcpy(stamp->head, log_months[local.tm_mon], 3u);
+    s_digits(stamp->head + 4, (unsigned)local.tm_mday, 2u);
+    s_digits(stamp->head + 7, (unsigned)local.tm_hour, 2u);
+    s_digits(stamp->head + 10, (unsigned)local.tm_min, 2u);
 }
 
-static void s_write_now(FILE *out, const char *line, size_t len)
+/** @brief Whether the stream @p out draws color; the verdict is runtime-fixed. */
+static bool s_color_stream(FILE *out)
+{
+    return out == stderr ? s_color_err : out == stdout && s_color_out;
+}
+
+static void s_write_now(FILE *out, duct_log_lvl_t lvl, const char *line, size_t total)
 {
     auto logger = duct_atomic_load(&s_logger, acquire);
     if (!logger) {
-        duct_discard fwrite(line, 1u, len, out);
+        auto esc = log_lvl_color[lvl];
+        if (!esc.len || !s_color_stream(out)) {
+            duct_discard fwrite(line, 1u, total, out);
+            return;
+        }
+        char buf[log_line_max + 16u]; /* the widest head + the line + one reset */
+        memcpy(buf, esc.sgr, esc.len);
+        memcpy(buf + esc.len, line, total);
+        memcpy(buf + esc.len + total, "\x1b[0m", 4u);
+        duct_discard fwrite(buf, 1u, esc.len + total + 4u, out);
         return;
     }
-    logger->write(logger->ctx, out, line, len);
+    logger->write(logger->ctx, out, line, total);
     if (logger->flush)
         logger->flush(logger->ctx);
 }
 
-/* The records of one group are handed over as one span of whole lines: the
- * walk squeezes each group's bodies together in place, closing the holes the
- * record heads leave between them. */
+/* The records of one group share the stream and the level: the walk squeezes
+ * each group's bodies together in place, closing the holes the record heads
+ * leave between them, and a colored console group is framed by its level's
+ * escape and one reset at the write. */
 static void s_cell_write(log_cell_t *cell)
 {
     auto logger = duct_atomic_load(&s_logger, acquire);
@@ -127,7 +188,7 @@ static void s_cell_write(log_cell_t *cell)
         while (end < cell->used) {
             log_rec_t next;
             memcpy(&next, cell->data + end, sizeof next);
-            if (next.out != head.out)
+            if (next.out != head.out || next.lvl != head.lvl)
                 break;
             end += sizeof next + next.len;
         }
@@ -141,10 +202,16 @@ static void s_cell_write(log_cell_t *cell)
             to += rec.len;
             walk = rbody + rec.len;
         }
-        if (logger)
+        auto esc = log_lvl_color[head.lvl];
+        if (logger) {
             logger->write(logger->ctx, head.out, cell->data + flat, to - flat);
-        else
+        } else if (esc.len && s_color_stream(head.out)) {
+            fwrite(esc.sgr, 1u, esc.len, head.out);
+            fwrite(cell->data + flat, 1u, to - flat, head.out);
+            fwrite("\x1b[0m", 1u, 4u, head.out);
+        } else {
             duct_discard fwrite(cell->data + flat, 1u, to - flat, head.out);
+        }
         flat = to;
         at = end;
     }
@@ -152,18 +219,18 @@ static void s_cell_write(log_cell_t *cell)
         logger->flush(logger->ctx);
 }
 
-void duct_log_cell_put(FILE *out, const char *line, size_t len)
+void duct_log_cell_put(FILE *out, duct_log_lvl_t lvl, const char *line, size_t len)
 {
     auto cell = s_cell ? s_cell
               : (s_cell = duct_at(duct_new(log_cell_t, 1u, 0u, duct_log_cell_bytes)));
     if (!cell || cell->state == cell_writing) {
-        s_write_now(out, line, len);
+        s_write_now(out, lvl, line, len);
         return;
     }
     size_t need = sizeof(log_rec_t) + len;
     if (cell->used + need > duct_log_cell_bytes)
         duct_log_flush();
-    log_rec_t head = { .out = out, .len = (uint32_t)len };
+    log_rec_t head = { .out = out, .len = (uint32_t)len, .lvl = lvl };
     memcpy(cell->data + cell->used, &head, sizeof head);
     memcpy(cell->data + cell->used + sizeof head, line, len);
     cell->used += need;
@@ -195,9 +262,18 @@ void duct_log_engine_set(duct_log_handoff_fn handoff)
     duct_atomic_store(&s_handoff, handoff, release);
 }
 
+void duct_log_color_init(void)
+{
+    duct_do_if(getenv("NO_COLOR"), return);
+    s_color_err = duct_file_color_vt(stderr);
+    s_color_out = duct_file_color_vt(stdout);
+}
+
 /* The head is rebuilt when the clock leaves its minute. The unsigned difference sends a clock
- * stepped back to the rebuild as well. */
-void duct_log(FILE *out, const char *fmt, ...)
+ * stepped back to the rebuild as well. A line's tag, when the call carries one, renders into
+ * the bracketed field after the stamp; the level word of a plain sink rides after the field,
+ * and a colored console carries the level in the color of the whole line instead. */
+static void s_line_v(FILE *out, const char *tag, duct_log_lvl_t lvl, const char *fmt, va_list args)
 {
     static thread_local log_stamp_t stamp;
     char line[log_line_max];
@@ -210,26 +286,49 @@ void duct_log(FILE *out, const char *fmt, ...)
     line[log_head_len + 2u] = '.';
     s_digits(line + log_head_len + 3u, (unsigned)(wall % log_second_ns / log_milli_ns), 3u);
     line[log_stamp_len - 1u] = ' ';
-    size_t room = sizeof line - log_stamp_len - 1u;
-    va_list args;
-    va_start(args, fmt);
-    int wanted = vsnprintf(line + log_stamp_len, room, fmt, args);
-    va_end(args);
+    size_t at = log_stamp_len;
+    if (tag) {
+        size_t wide = strlen(tag);
+        line[at++] = '[';
+        memcpy(line + at, tag, wide);
+        at += wide;
+        line[at++] = ']';
+        size_t field = wide + 3u < log_tag_field ? log_tag_field : wide + 3u;
+        size_t pad = field - (wide + 2u);
+        memset(line + at, ' ', pad);
+        at += pad;
+    }
+    auto word = log_lvl_name[lvl];
+    if (!s_color_stream(out)) {
+        memcpy(line + at, word.name, word.len);
+        memset(line + at + word.len, ' ', log_lvl_w - word.len + 1u);
+        at += log_lvl_w + 1u;
+    }
+    size_t room = sizeof line - at - 1u;
+    int wanted = vsnprintf(line + at, room, fmt, args);
     size_t len = wanted < 0 ? 0u : (size_t)wanted < room ? (size_t)wanted : room - 1u;
     if (wanted >= 0 && (size_t)wanted >= room)
-        memcpy(line + log_stamp_len + len - 3u, "...", 3u);
-    line[log_stamp_len + len] = '\n';
-    size_t total = log_stamp_len + len + 1u;
+        memcpy(line + at + len - 3u, "...", 3u);
+    line[at + len] = '\n';
+    size_t total = at + len + 1u;
     if (s_way == duct_log_way_cell) {
-        duct_log_cell_put(out, line, total);
+        duct_log_cell_put(out, lvl, line, total);
         return;
     }
     if (s_way == duct_log_way_handoff) {
         auto handoff = duct_atomic_load(&s_handoff, acquire);
-        if (handoff(out, line, total))
+        if (handoff(out, lvl, line, total))
             return;
     }
-    s_write_now(out, line, total);
+    s_write_now(out, lvl, line, total);
+}
+
+void duct_log(FILE *out, const char *tag, duct_log_lvl_t lvl, const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    s_line_v(out, tag, lvl, fmt, args);
+    va_end(args);
 }
 
 void duct_logger_init(const duct_logger_t *logger)

@@ -3346,7 +3346,7 @@ static void s_rx_start(duct_conn_t *conn)
         return;
     auto rx = duct_conn_rx_olb(conn);
     if ((st & fl_conn_rx_eof) || duct_atomic_load(&rx->suspended, relaxed)
-        || duct_olb_rx_stalled(rx)) {
+        || (duct_olb_rx_stalled(rx) && duct_olb_rx_room(rx) == 0u)) {
         /* The stall gate is the derived latch: the worker has not acked up
          * to the resume target the ring names. */
         duct_events_rx_stall(conn->fd, rx->h.ext_ptr);
@@ -3407,7 +3407,7 @@ static void s_rx_latch_repost(duct_conn_t *conn)
 {
     auto rx = duct_conn_rx_olb(conn);
     uint64_t head = duct_atomic_load(&rx->h.head, relaxed);
-    if (head < duct_olb_rx_posted_total(rx))
+    if (head < duct_olb_rx_posted_total(rx) && duct_olb_rx_room(rx) == 0u)
         return;
     auto ch = duct_conn_handle_get(conn);
     duct_io_post_rx_read(&ch);

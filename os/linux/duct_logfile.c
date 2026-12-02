@@ -12,7 +12,7 @@
  * the same absolute rule on $HOME, then /var/log for the system context. The product
  * directory is made one level deep, mode 0700, a standing directory the answer. The
  * Android branch answers false: the application's directory is the host's to name. */
-bool duct_logfile_default_dir(char *buf, size_t cap, const char *product)
+bool duct_set_state_dir(char *buf, size_t cap, const char *product)
 {
 #ifdef __ANDROID__
     return false;

@@ -54,21 +54,41 @@ static constexpr long long log_jitter_ms = 2;
 /** @brief Whether the host gave a temporary file; a note when it did not. */
 static bool g_skipped;
 
+/** RFC month names of the stamp, index = the number of the month minus one. */
+static constexpr char stamp_months[12][4] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+};
+
+/** @brief Columns of the RFC stamp and of the level word a plain sink writes after it. */
+enum : size_t {
+    stamp_rfc_len  = 19u, /**< @c "Dec 02 14:44:46.724", the blank of the caller after it. */
+    stamp_lvl_cols = 6u,  /**< The level word over five columns and its blank. */
+};
+
 /** @brief Parse the stamp at the head of @p line.
+ *  The RFC stamp carries no year; the run's own year stands in, the tests read the
+ *  stamps on the thread that wrote them. The message offset walks past the level
+ *  word every plain-sink line carries.
  *  @return the offset of the message, 0 when the line does not open with a stamp or names a time that does not exist.
  */
 static size_t stamp_of(const char *line, time_t *when)
 {
-    int year, month, day, hour, minute, second, milli, used = 0;
-    if (sscanf(line, "%4d-%2d-%2d %2d:%2d:%2d.%3d%n", &year, &month, &day, &hour, &minute, &second, &milli,
-               &used) != 7 || used != 23 || line[used] != ' ')
+    char month_name[4] = {};
+    int day, hour, minute, second, milli, used = 0;
+    if (sscanf(line, "%3[A-Za-z]%2d %2d:%2d:%2d.%3d%n", month_name, &day, &hour, &minute, &second, &milli,
+               &used) != 6 || used != 19 || line[used] != ' ')
         return 0u;
-    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 61)
+    int month = 0;
+    while (month < 12 && memcmp(stamp_months[month], month_name, 3u) != 0)
+        ++month;
+    if (month == 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 61)
         return 0u;
-    struct tm tm = { .tm_year = year - 1900, .tm_mon = month - 1, .tm_mday = day, .tm_hour = hour,
-                     .tm_min = minute, .tm_sec = second, .tm_isdst = -1 };
+    time_t now = time(nullptr);
+    struct tm tm = { .tm_year = localtime(&now)->tm_year, .tm_mon = month, .tm_mday = day,
+                     .tm_hour = hour, .tm_min = minute, .tm_sec = second, .tm_isdst = -1 };
     *when = mktime(&tm);
-    return (size_t)used + 1u;
+    return stamp_rfc_len + 1u + stamp_lvl_cols;
 }
 
 static const char *sc_line(void)
@@ -79,8 +99,8 @@ static const char *sc_line(void)
         return nullptr;
     }
     time_t before = time(nullptr);
-    duct_log(out, "port %u of %s", 4433u, "the server");
-    duct_log(out, "%s", "");
+    duct_log(out, nullptr, duct_log_lvl_info, "port %u of %s", 4433u, "the server");
+    duct_log(out, nullptr, duct_log_lvl_info, "%s", "");
     time_t after = time(nullptr);
     rewind(out);
     char first[log_cap],
@@ -110,7 +130,7 @@ static const char *sc_burst(void)
     }
     time_t before = time(nullptr);
     for (unsigned n = 0u; n < log_burst; ++n)
-        duct_log(out, "n%u", n);
+        duct_log(out, nullptr, duct_log_lvl_info, "n%u", n);
     time_t after = time(nullptr);
     rewind(out);
     char line[log_cap];
@@ -121,7 +141,7 @@ static const char *sc_burst(void)
         time_t when = 0;
         size_t at = stamp_of(line, &when);
         unsigned n = 0u;
-        long long ms = (long long)when * 1000 + (line[20] - '0') * 100 + (line[21] - '0') * 10 + (line[22] - '0');
+        long long ms = (long long)when * 1000 + (line[16] - '0') * 100 + (line[17] - '0') * 10 + (line[18] - '0');
         if (!at || sscanf(line + at, "n%u", &n) != 1 || n != total)
             err = "a line of a burst is not whole or out of order";
         else if (when < before - 1 || when > after + 1)
@@ -147,8 +167,8 @@ static const char *sc_truncate(void)
     char big[3000];
     memset(big, 'x', sizeof big - 1u);
     big[sizeof big - 1u] = '\0';
-    duct_log(out, "%s", big);
-    duct_log(out, "after %d", 7);
+    duct_log(out, nullptr, duct_log_lvl_info, "%s", big);
+    duct_log(out, nullptr, duct_log_lvl_info, "after %d", 7);
     rewind(out);
     char cut[4 * log_cap],
          next[log_cap];
@@ -170,7 +190,7 @@ static void *writer(void *arg)
     FILE *out = ((void **)arg)[0];
     unsigned id = (unsigned)(uintptr_t)((void **)arg)[1];
     for (unsigned n = 0u; n < log_lines; ++n)
-        duct_log(out, "t%u n%u", id, n);
+        duct_log(out, nullptr, duct_log_lvl_info, "t%u n%u", id, n);
     return nullptr;
 }
 
@@ -225,6 +245,49 @@ static const char *sc_localtime(void)
     expect(duct_localtime(1'700'000'000, &tm), "a plain time does not convert");
     expect(tm.tm_year == 123, "a time of November 2023 is not in the year 2023");
     expect(!duct_localtime(INT64_MAX, &tm), "a time past the platform's range converts");
+    return nullptr;
+}
+
+/** @brief Columns the RFC stamp, the tag field and the level word of a plain sink take. */
+enum : size_t {
+    tag_stamp_cols  = 20u, /**< The stamp and its blank. */
+    tag_field_cols  = 16u, /**< The bracketed tag, the pad after the closing bracket in. */
+    tag_lvl_cols    = 6u,  /**< The level word over five columns and its blank. */
+};
+
+static const char *sc_tag(void)
+{
+    FILE *out = tmpfile();
+    if (!out) {
+        g_skipped = true;
+        return nullptr;
+    }
+    duct_log(out, "ductun-client", duct_log_lvl_info, "netgen %u begins", 7u);
+    duct_log(out, "duct", duct_log_lvl_dbg, "tiny");
+    duct_log(out, nullptr, duct_log_lvl_info, "no tag at all");
+    rewind(out);
+    char wide[log_cap],
+         narrow[log_cap],
+         plain[log_cap];
+    bool read = fgets(wide, sizeof wide, out) && fgets(narrow, sizeof narrow, out)
+             && fgets(plain, sizeof plain, out);
+    fclose(out);
+    expect(read, "the tagged lines do not read back");
+    constexpr size_t body_at = tag_stamp_cols + tag_field_cols + tag_lvl_cols;
+    time_t when = 0;
+    expect(stamp_of(wide, &when) != 0u, "a tagged line does not open with the stamp");
+    expect(memcmp(wide + tag_stamp_cols, "[ductun-client] ", tag_field_cols) == 0,
+           "the tag is not bracketed and padded to its field");
+    expect(memcmp(wide + tag_stamp_cols + tag_field_cols, "INFO ", 5u) == 0 && wide[body_at - 1u] == ' ',
+           "the level word does not follow the tag field");
+    expect(strcmp(wide + body_at, "netgen 7 begins\n") == 0, "the tagged message is not the one formatted");
+    expect(memcmp(narrow + tag_stamp_cols, "[duct]          ", tag_field_cols) == 0
+           && strcmp(narrow + body_at, "tiny\n") == 0,
+           "a short tag does not hold its field");
+    time_t bare = 0;
+    size_t at = stamp_of(plain, &bare);
+    expect(at && strcmp(plain + at, "no tag at all\n") == 0,
+           "a line without a tag does not read as before");
     return nullptr;
 }
 
@@ -284,16 +347,16 @@ static const char *sc_logger(void)
                   later = { .write = taken_write, .ctx = &later_got },
                   mute = {};
     duct_logger_init(&mute);
-    duct_log(out, "no write function");
+    duct_log(out, nullptr, duct_log_lvl_info, "no write function");
     duct_logger_init(&logger);
-    duct_log(out, "to the logger %d", 1);
+    duct_log(out, nullptr, duct_log_lvl_info, "to the logger %d", 1);
     duct_log_err(out, 2, "and again");
     duct_logger_init(&later);
-    duct_log(out, "to the later logger");
+    duct_log(out, nullptr, duct_log_lvl_info, "to the later logger");
     duct_logger_fini(&logger);
-    duct_log(out, "still the later one");
+    duct_log(out, nullptr, duct_log_lvl_info, "still the later one");
     duct_logger_fini(&later);
-    duct_log(out, "to the stream");
+    duct_log(out, nullptr, duct_log_lvl_info, "to the stream");
     rewind(out);
     char first[log_cap],
          second[log_cap],
@@ -355,9 +418,9 @@ static void batch_write(void *ctx, FILE *, const char *lines, size_t len)
         size_t wide = stop ? (size_t)(stop - line) : len - at;
         at += wide + 1u;
         unsigned id, seq, kind;
-        if (wide > 24u && sscanf(line + 24u, "w%u n%u", &id, &seq) == 2)
+        if (wide > 26u && sscanf(line + 26u, "w%u n%u", &id, &seq) == 2)
             kind = batch_worker;
-        else if (wide > 24u && sscanf(line + 24u, "h%u n%u", &id, &seq) == 2)
+        else if (wide > 26u && sscanf(line + 26u, "h%u n%u", &id, &seq) == 2)
             kind = batch_hand;
         else
             continue;
@@ -391,7 +454,7 @@ static void work_writer(duct_engine_t *, unsigned, void *ctx)
     duct_atomic_fetch(add, &got.runs, 1ull, relaxed);
     unsigned at = (unsigned)(uintptr_t)ctx;
     for (unsigned n = 0u; n < log_lines; ++n)
-        duct_log(s_batch_out[at], "w%u n%u", at, n);
+        duct_log(s_batch_out[at], nullptr, duct_log_lvl_info, "w%u n%u", at, n);
 }
 
 static void *hand_writer(void *ctx)
@@ -399,7 +462,7 @@ static void *hand_writer(void *ctx)
     unsigned at = (unsigned)(uintptr_t)ctx;
     duct_log_way(duct_log_way_handoff);
     for (unsigned n = 0u; n < log_lines; ++n)
-        duct_log(s_batch_out[log_workers + at], "h%u n%u", at, n);
+        duct_log(s_batch_out[log_workers + at], nullptr, duct_log_lvl_info, "h%u n%u", at, n);
     duct_log_way(duct_log_way_now);
     return nullptr;
 }
@@ -486,10 +549,10 @@ static uint32_t bench_median(void)
 static uint32_t bench_time(atomic_uint *done)
 {
     for (unsigned n = 0u; n < bench_warm; ++n)
-        duct_log(s_bench_out, "bench warm %u", n);
+        duct_log(s_bench_out, nullptr, duct_log_lvl_info, "bench warm %u", n);
     for (unsigned n = 0u; n < bench_calls; ++n) {
         uint64_t at = duct_ticks_mono_ns();
-        duct_log(s_bench_out, "bench %u", n);
+        duct_log(s_bench_out, nullptr, duct_log_lvl_info, "bench %u", n);
         bench_samples[n] = (uint32_t)(duct_ticks_mono_ns() - at);
     }
     uint32_t med = bench_median();
@@ -578,6 +641,8 @@ int main(void)
     if (!err)
         err = sc_localtime();
     if (!err)
+        err = sc_tag();
+    if (!err)
         err = sc_error();
     if (!err)
         err = sc_logger();
@@ -589,6 +654,6 @@ int main(void)
         fprintf(stderr, "log: %s\n", err);
         return 1;
     }
-    printf("log: OK (stamp, cut, threads, local time, error text, logger, concurrent)%s\n", g_skipped ? "; stream checks skipped, no temporary file" : "");
+    printf("log: OK (stamp, cut, threads, local time, tag, error text, logger, concurrent)%s\n", g_skipped ? "; stream checks skipped, no temporary file" : "");
     return 0;
 }

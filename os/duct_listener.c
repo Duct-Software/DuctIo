@@ -116,8 +116,8 @@ s_bind_socket_open(const char *host, uint16_t *port, duct_bind_kind_t kind,
                     };
     int rc = getaddrinfo(host, port_buf, &hints, &res);
     if (rc != 0 || !res) {
-        duct_log(stderr, "%s: getaddrinfo(%s:%u) failed: %s",
-                 tag, host, (unsigned)*port, gai_strerror(rc));
+        duct_log(stderr, tag, duct_log_lvl_info, "getaddrinfo(%s:%u) failed: %s",
+                 host, (unsigned)*port, gai_strerror(rc));
         return duct_sock_bad;
     }
     duct_sock_t fd = duct_sock_bad;
@@ -457,13 +457,13 @@ duct_sock_t duct_local_listener_open(const duct_listener_cfg_t *cfg, duct_local_
     assert(duct_local_path_fits(path));
     size_t len = strlen(path);
     if ((cfg->local_mode || cfg->local_group) && !s_local_access_applies) {
-        duct_log(stderr, "%s: a mode or a group does not apply on this platform", s_local_tag);
+        duct_log(stderr, s_local_tag, duct_log_lvl_info, "a mode or a group does not apply on this platform");
         return duct_sock_bad;
     }
     /* The group is resolved before the path is touched: an unknown one leaves a stale socket in place. */
     uint32_t gid = UINT32_MAX;
     if (cfg->local_group && !s_local_group(cfg->local_group, &gid)) {
-        duct_log(stderr, "%s: the group %s is unknown", s_local_tag, cfg->local_group);
+        duct_log(stderr, s_local_tag, duct_log_lvl_info, "the group %s is unknown", cfg->local_group);
         return duct_sock_bad;
     }
     switch (s_local_kind(path)) {
@@ -471,7 +471,7 @@ duct_sock_t duct_local_listener_open(const duct_listener_cfg_t *cfg, duct_local_
         break;
     case local_socket:
         if (s_local_served(path)) {
-            duct_log(stderr, "%s: %s is served by another process", s_local_tag, path);
+            duct_log(stderr, s_local_tag, duct_log_lvl_info, "%s is served by another process", path);
             return duct_sock_bad;
         }
         if (!s_local_remove(path)) {
@@ -480,7 +480,7 @@ duct_sock_t duct_local_listener_open(const duct_listener_cfg_t *cfg, duct_local_
         }
         break;
     case local_other:
-        duct_log(stderr, "%s: %s exists and is no socket, or cannot be examined", s_local_tag, path);
+        duct_log(stderr, s_local_tag, duct_log_lvl_info, "%s exists and is no socket, or cannot be examined", path);
         return duct_sock_bad;
     }
     duct_sock_t fd = s_local_socket();

@@ -119,6 +119,11 @@ duct_result_t duct_file_setbuf(duct_file_t *f, size_t bytes)
     return setvbuf(f->file, nullptr, _IOFBF, bytes) == 0 ? rc_ok : rc_fatal;
 }
 
+bool duct_file_color_vt(FILE *out)
+{
+    return isatty(fileno(out)) != 0;
+}
+
 duct_result_t duct_file_seek(duct_file_t *f, uint64_t off)
 {
     if (f->mode == mapped) {
