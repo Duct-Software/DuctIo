@@ -46,6 +46,12 @@ static inline bool duct_str_blank(char c)
     return c == ' ' || c == '\t';
 }
 
+/** @brief Test whether @p c is a list blank: a blank, a carriage return or a line feed. */
+static inline bool duct_str_ws(char c)
+{
+    return duct_str_blank(c) || c == '\r' || c == '\n';
+}
+
 /** @brief Strip blanks from the start of @p s, and blanks and carriage returns from its end. */
 static inline duct_view_cc duct_str_trim(duct_view_cc s)
 {
