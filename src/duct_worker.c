@@ -970,9 +970,7 @@ static void s_rx_ack_check(duct_conn_t *conn, uint64_t prev_acked, uint64_t new_
     atomic_thread_fence(memory_order_seq_cst);
     auto rx = duct_conn_rx_olb(conn);
     uint64_t target = duct_atomic_load(&rx->resume_at, relaxed);
-    if (duct_olb_rx_resume_crossed(prev_acked, new_acked, target)
-        || (target != 0u && duct_olb_rx_room(rx) != 0u
-            && duct_atomic_load(&rx->h.head, relaxed) < duct_olb_rx_posted_total(rx))) {
+    if (duct_olb_rx_resume_crossed(prev_acked, new_acked, target)) {
         auto ch = duct_conn_handle_get(conn);
         duct_io_post_rx_read(&ch);
         duct_rtstat_obj_inc(s_this_worker, rtstats.rx_resume_post, 1);

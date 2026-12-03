@@ -320,14 +320,16 @@ duct_olb_rx_room(const duct_olb_rx_t *rx)
 
 /** @brief Ack total at which a read latched for want of @p min_avail bytes
  *  resumes.
- *  With @p restart the target is the later of two points: room for the read
- *  released, and the worker down to one read of backlog, so the worker stays
- *  fed through the resume and each resume brings room for more than one
- *  read. The full drain, every posted byte acked, is the target without
- *  @p restart, with a coalesced tail pending, a live span pin — a held
- *  frame's or a descriptor's alike — holding the wrap window (§2.3: the
- *  last pin's level check is the wake, no ack edge is left to cross), or
- *  unposted bytes in a single pass, and caps the target otherwise.
+ *  With @p restart a single pass waits for the later of two points: room for
+ *  the read released, and the worker down to one read of backlog, so the
+ *  worker stays fed through the resume and each resume brings room for more
+ *  than one read. A live second pass arms at the room point alone: the freed
+ *  older-pass prefix bounds the second pass's footprint. The full drain,
+ *  every posted byte acked, is the target without @p restart, with a
+ *  coalesced tail pending, a live span pin — a held frame's or a
+ *  descriptor's alike — holding the wrap window (§2.3: the last pin's level
+ *  check is the wake, no ack edge is left to cross), or unposted bytes in a
+ *  single pass, and caps the target otherwise.
  */
 duct_nonnull(1) static inline uint64_t
 duct_olb_rx_resume_total(const duct_olb_rx_t *rx, size_t min_avail, bool restart)
@@ -336,12 +338,13 @@ duct_olb_rx_resume_total(const duct_olb_rx_t *rx, size_t min_avail, bool restart
     if (!restart || rx->group_bytes || duct_atomic_load(&rx->pins, relaxed)
         || (!rx->pass_end && duct_atomic_load(&rx->h.stage, relaxed) != rx->posted_off))
         return posted;
-    uint64_t at = rx->pass_base + (rx->pass_end
-                ? duct_min((size_t)rx->pass_end,
-                           (size_t)duct_atomic_load(&rx->h.stage, relaxed) + min_avail)
-                : min_avail),
-             low = posted > min_avail ? posted - min_avail : 0u;
-    return duct_min(duct_max(at, low), posted);
+    uint64_t stage = duct_atomic_load(&rx->h.stage, relaxed);
+    if (rx->pass_end)
+        return duct_min(rx->pass_base
+                        + duct_min((size_t)rx->pass_end, (size_t)stage + min_avail),
+                        posted);
+    uint64_t low = posted > min_avail ? posted - min_avail : 0u;
+    return duct_min(duct_max(rx->pass_base + min_avail, low), posted);
 }
 
 /** @brief Add @p nbytes to the running total of consumed bytes.

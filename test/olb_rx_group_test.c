@@ -333,8 +333,8 @@ int main(void)
               "the second pass grows up to the first pass's release point");
         CHECK(duct_olb_rx_try_space(rx, 2u * p, true, &ptr, &avail) == olb_rx_full,
               "and no further");
-        CHECK(duct_olb_rx_resume_total(rx, 2u * p, true) == staged,
-              "the read resumes once the worker is down to one read of backlog");
+        CHECK(duct_olb_rx_resume_total(rx, 2u * p, true) == 4u * p,
+              "a live second pass arms at the room point, not the backlog drain");
         duct_olb_rx_ack(rx, p);
         CHECK(duct_olb_rx_try_space(rx, 2u * p, true, &ptr, &avail) == olb_rx_ok
                   && avail == 2u * p,

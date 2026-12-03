@@ -381,7 +381,10 @@ static void s_release_finish(duct_conn_t *conn, uint64_t gen)
              * records it still carries — a timeout's unsent bytes, a
              * lost conn's staged train — complete here, each payload
              * reference dropped before the block takes its next occupant
-             * or retires at generation saturation. */
+             * or retires at generation saturation. The proto drop rides
+             * here for x_udp_shared, whose wire a pin may outlive; a
+             * no-op wherever the io teardown already dropped it. */
+            duct_conn_proto_drop(conn);
             duct_do_if(duct_conn_tx_olb(conn),
                        duct_olb_tx_purge(duct_conn_tx_olb(conn)));
             duct_do_if(duct_conn_lane(conn),
@@ -569,13 +572,16 @@ void duct_conn_teardown_ctx(duct_conn_t *conn)
     default:
         break;
     }
-    duct_conn_proto_drop(conn);
+    /* A pinned x_udp_shared classification still reads the wire the proto
+     * backs: its drop waits for the last unit in s_release_finish. */
+    if (conn->xport_type != x_udp_shared)
+        duct_conn_proto_drop(conn);
 }
 
 void duct_conn_teardown_worker(duct_conn_t *conn)
 {
-    conn->wire_parser = nullptr;
-    conn->wire = nullptr;
+    /* ::wire and ::wire_parser stay: a pinned classification (§5) still
+     * reads them; duct_conn_acquire zeroes both when the slot recycles. */
     duct_conn_sealed_codec_detach(conn);
     /* One arm resolves, never both: the xport that shaped this block decides
      * which page-0 substructures were live. */

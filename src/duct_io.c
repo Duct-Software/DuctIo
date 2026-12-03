@@ -929,11 +929,12 @@ static bool s_dgram_rx_admits(const duct_conn_t *conn, size_t len)
 /** @brief Wire-parses one already-classified datagram on the io thread
  *  and pushes it onto its conn's inter_lane as one inter batch. Every
  *  path that already knows which x_udp_shared conn a datagram belongs
- *  to converges here to route it in.
+ *  to converges here to route it in. The §5 pin holds the slot — and
+ *  with it @c conn->wire and the parser state — across the parse.
  */
-static void s_dgram_shared_route(duct_conn_t *conn, const duct_peer_t *peer,
-                                 const duct_peer_t *local, uint64_t cand_seq,
-                                 const duct_view_u8 *data)
+static void s_dgram_shared_route_pinned(duct_conn_t *conn, const duct_peer_t *peer,
+                                        const duct_peer_t *local, uint64_t cand_seq,
+                                        const duct_view_u8 *data)
 {
     duct_do_if(!conn->wire || !conn->wire_parser, return);
     /* Bound before anything is spent on it: past this line a datagram takes a
@@ -1004,6 +1005,23 @@ static void s_dgram_shared_route(duct_conn_t *conn, const duct_peer_t *peer,
                            (const uint8_t *)stage);
 }
 
+static void s_dgram_shared_route(duct_conn_t *conn, const duct_peer_t *peer,
+                                 const duct_peer_t *local, uint64_t cand_seq,
+                                 const duct_view_u8 *data)
+{
+    auto h = duct_conn_handle_get(conn);
+    auto pr = duct_conn_pin(conn, h.gen);
+    duct_do_if(pr == rc_closed, return);
+    if (pr == rc_ok) {
+        s_dgram_shared_route_pinned(conn, peer, local, cand_seq, data);
+        duct_conn_unpin(conn);
+        return;
+    }
+    /* rc_defer: an unbound conn's first datagram rides unpinned — its io
+     * teardown runs on this same thread. */
+    s_dgram_shared_route_pinned(conn, peer, local, cand_seq, data);
+}
+
 /** @brief Route a whole coalesced read by reference: @p seg-sized datagrams
  *  packed back to back in one slot become one inter batch of @p seg-sized
  *  descriptors, its tail descriptor short whenever the last datagram is.
@@ -1024,15 +1042,10 @@ static void s_dgram_shared_route(duct_conn_t *conn, const duct_peer_t *peer,
  *          it entirely to the caller.
  */
 static bool
-s_dgram_shared_route_group(duct_listener_t *listener, const duct_peer_t *peer,
-                           const duct_peer_t *local, duct_view_u8 *data, uint32_t seg)
+s_dgram_shared_route_group_pinned(duct_conn_t *conn, const duct_peer_t *peer,
+                                  const duct_peer_t *local, duct_view_u8 *data, uint32_t seg,
+                                  uint64_t cand_seq)
 {
-    duct_conn_t *conn = nullptr;
-    bool is_cand = false;
-    uint64_t cand_seq = 0u;
-    bool known = s_dgram_peer_find(listener, peer, &conn, &is_cand, &cand_seq);
-    if (!known || !conn || conn->xport_type != x_udp_shared)
-        return false;
     if (!conn->wire || !conn->wire_parser)
         return false;
     bool records = duct_wire_records(conn->wire);
@@ -1072,10 +1085,29 @@ s_dgram_shared_route_group(duct_listener_t *listener, const duct_peer_t *peer,
         };
     }
     s_dgram_slot_lend(t, stage, slot);
-    s_dgram_shared_publish(conn, peer, local, is_cand ? cand_seq : 0u, stage, &ln, &pos,
+    s_dgram_shared_publish(conn, peer, local, cand_seq, stage, &ln, &pos,
                            frames, n_frames,
                            (const uint8_t *)duct_x_slot_data(t->held_pool, slot));
     return true;
+}
+
+static bool
+s_dgram_shared_route_group(duct_listener_t *listener, const duct_peer_t *peer,
+                           const duct_peer_t *local, duct_view_u8 *data, uint32_t seg)
+{
+    duct_conn_t *conn = nullptr;
+    uint64_t cand_seq = 0u;
+    bool known = s_dgram_peer_find(listener, peer, &conn, nullptr, &cand_seq);
+    if (!known || !conn || conn->xport_type != x_udp_shared)
+        return false;
+    auto h = duct_conn_handle_get(conn);
+    auto pr = duct_conn_pin(conn, h.gen);
+    duct_do_if(pr == rc_closed, return false);
+    if (pr != rc_ok) /* rc_defer: unbound — unpinned, same-thread teardown */
+        return s_dgram_shared_route_group_pinned(conn, peer, local, data, seg, cand_seq);
+    bool taken = s_dgram_shared_route_group_pinned(conn, peer, local, data, seg, cand_seq);
+    duct_conn_unpin(conn);
+    return taken;
 }
 
 /** @brief Light-attach done: route the first datagram and alias the peer in
@@ -1908,7 +1940,7 @@ static void s_preparse_retry_reply(const duct_listener_t *listener,
         || !cfg->preparse_reply(cfg->preparse_ctx, peer, &reply)
         || !reply.size)
         return;
-    if (duct_events_dgram_reply(listener, peer, reply))
+    if (duct_events_dgram_reply(listener, peer, reply) != rc_not_supported)
         return;
     struct sockaddr_storage ss;
     socklen_t slen = (socklen_t)duct_io_sockaddr_from_peer(peer, &ss);
@@ -1917,26 +1949,32 @@ static void s_preparse_retry_reply(const duct_listener_t *listener,
 }
 
 /** @brief Register @p peer as a roaming candidate on @p conn (an @c x_udp_shared
- *  leg) and dispatch @p data with its monotonic @c cand_seq. */
+ *  leg) and dispatch @p data with its monotonic @p cand_seq. The §5 pin spans
+ *  the registration: a quiesced conn never re-enters @c dgram_peers. */
 static void s_dgram_shared_roam_route(duct_listener_t *listener,
                                       const duct_peer_t *peer, const duct_peer_t *local,
                                       const duct_view_u8 *data, duct_conn_t *conn)
 {
+    auto h = duct_conn_handle_get(conn);
+    auto pr = duct_conn_pin(conn, h.gen);
+    duct_do_if(pr == rc_closed, return);
+    /* rc_defer: unbound — unpinned, same-thread teardown */
     duct_conn_t *dup = nullptr;
-    bool dup_cand = false;
     uint64_t seq = 0u;
-    if (s_dgram_peer_find(listener, peer, &dup, &dup_cand, &seq) && dup == conn) {
-        s_dgram_shared_route(conn, peer, local, dup_cand ? seq : 0u, data);
-        return;
-    }
-    s_dgram_peer_candidate_clear(conn);
-    s_dgram_shared_reconcile(listener, conn, true);
-    seq = ++duct_conn_dgram_ctx(conn)->cand_seq;
-    if (!seq)
+    if (s_dgram_peer_find(listener, peer, &dup, nullptr, &seq) && dup == conn)
+        s_dgram_shared_route_pinned(conn, peer, local, seq, data);
+    else {
+        s_dgram_peer_candidate_clear(conn);
+        s_dgram_shared_reconcile(listener, conn, true);
         seq = ++duct_conn_dgram_ctx(conn)->cand_seq;
-    s_dgram_peer_add_at(listener, peer, conn, true, seq);
-    duct_conn_state_set(conn, fl_conn_roaming);
-    s_dgram_shared_route(conn, peer, local, seq, data);
+        if (!seq)
+            seq = ++duct_conn_dgram_ctx(conn)->cand_seq;
+        s_dgram_peer_add_at(listener, peer, conn, true, seq);
+        duct_conn_state_set(conn, fl_conn_roaming);
+        s_dgram_shared_route_pinned(conn, peer, local, seq, data);
+    }
+    if (pr == rc_ok)
+        duct_conn_unpin(conn);
 }
 
 /** @brief Classification and dispatch for one already-received datagram
@@ -1958,7 +1996,7 @@ static void s_classify_dgram(const duct_wfq_route_t *route, duct_listener_t *lis
         /* Dispatches datagrams from known peer addresses without re-evaluating
          * new connection classification. */
         if (existing && existing->xport_type == x_udp_shared) {
-            s_dgram_shared_route(existing, peer, local, is_candidate ? cand_seq : 0u, data);
+            s_dgram_shared_route(existing, peer, local, cand_seq, data);
             return;
         }
         /* A datagram from an address this leg is already reachable at retires
@@ -2526,7 +2564,8 @@ s_dgram_peer_find_at(duct_listener_t *listener, unsigned idx, const duct_peer_t 
         if (!node->conn.word)
             return true;
         auto conn = duct_conn_by_handle(node->conn);
-        if (!conn) {
+        if (!conn || duct_conn_phase(conn) >= conn_quiesced) {
+            /* Quiesced: the node goes, the peer classifies afresh. */
             duct_hash_remove(&node->hh);
             duct_del(node);
             return true;
@@ -2535,7 +2574,9 @@ s_dgram_peer_find_at(duct_listener_t *listener, unsigned idx, const duct_peer_t 
         if (out_candidate)
             *out_candidate = node->candidate;
         if (out_cand_seq)
-            *out_cand_seq = node->cand_seq;
+            /* Routing seq: a settled node keeps its watermark in cand_seq,
+             * but only a candidate's datagram carries one. */
+            *out_cand_seq = node->candidate ? node->cand_seq : 0u;
         return true;
     }
     return false;
@@ -3045,7 +3086,7 @@ static duct_exec_rc_t s_pre_conn_timeout_fire(void *arg)
     pre_conn->timeout = timer_handle_null; /* just fired — not armed anymore */
     auto cancel = duct_events_cancel_io_of(s_io_this->trunk.events);
     if (cancel)
-        cancel(pre_conn->fd);
+        cancel(s_io_this->trunk.events, pre_conn->fd);
     if (pre_conn->kind != pre_conn_probe) {
         pre_conn->timed_out = true;
         s_close_fd(pre_conn->fd, false);
@@ -3346,7 +3387,8 @@ static void s_rx_start(duct_conn_t *conn)
         return;
     auto rx = duct_conn_rx_olb(conn);
     if ((st & fl_conn_rx_eof) || duct_atomic_load(&rx->suspended, relaxed)
-        || (duct_olb_rx_stalled(rx) && duct_olb_rx_room(rx) == 0u)) {
+        || (duct_olb_rx_stalled(rx)
+            && (!rx->pass_end || duct_olb_rx_room(rx) == 0u))) {
         /* The stall gate is the derived latch: the worker has not acked up
          * to the resume target the ring names. */
         duct_events_rx_stall(conn->fd, rx->h.ext_ptr);
@@ -3407,7 +3449,8 @@ static void s_rx_latch_repost(duct_conn_t *conn)
 {
     auto rx = duct_conn_rx_olb(conn);
     uint64_t head = duct_atomic_load(&rx->h.head, relaxed);
-    if (head < duct_olb_rx_posted_total(rx) && duct_olb_rx_room(rx) == 0u)
+    if (head < duct_olb_rx_posted_total(rx)
+        && (!rx->pass_end || duct_olb_rx_room(rx) == 0u))
         return;
     auto ch = duct_conn_handle_get(conn);
     duct_io_post_rx_read(&ch);
@@ -3434,8 +3477,10 @@ static bool s_rx_reserve_space([[maybe_unused]] duct_io_t *t, duct_conn_t *conn,
     bool restart = duct_conn_record_framed(conn);
     auto rx = duct_conn_rx_olb(conn);
     auto space = duct_olb_rx_try_space(rx, min_avail, restart, out_ptr, out_avail);
-    if (space != olb_rx_full)
+    if (space != olb_rx_full) {
+        duct_atomic_store(&rx->resume_at, 0u, relaxed);
         return true;
+    }
     /* A stalled reactive backend will not re-fire for backlog already
      * signaled, so a worker ack reposts against the latch. */
     s_rx_latch(t, conn, min_avail, restart);
@@ -3491,6 +3536,11 @@ bool duct_io_rx_reserve(void *tag, duct_io_xfer_t *out)
         || duct_atomic_load(&rx->suspended, relaxed)) {
         return s_rx_reserve_stall(conn, out);
     }
+    /* An in-flight proactive read owns the cursor its reservation handed it:
+     * reserving under it could compact the region its completion stages
+     * into. Reactive backends never raise fl_olb_io_busy. */
+    if (duct_has(duct_atomic_load(&rx->h.lifecycle, relaxed), fl_olb_io_busy))
+        return s_rx_reserve_stall(conn, out);
     auto t = s_io_this;
     uint8_t *ptr = nullptr;
     size_t avail = 0u;
@@ -4460,11 +4510,12 @@ static duct_exec_rc_t s_msg_exec_dgram_hop(void *self)
      * completion: its resume post reads the fd fresh once it restarts. */
     if (!duct_events_watch(t->trunk.events, new_fd, io_tag_conn,
                            (void *)(uintptr_t)s_conn_tag_word(conn), x_udp_peer)) {
+        duct_sock_close(new_fd);
         duct_conn_state_clear(conn, fl_conn_hopping);
         duct_rtstat_obj_inc(s_io_this, rtstats.dgram_hop_swap_fail, 1);
         return duct_msg_done(m);
     }
-    duct_events_cancel_io_of(t->trunk.events)(old_fd);
+    duct_events_cancel_io_of(t->trunk.events)(t->trunk.events, old_fd);
     conn->fd = new_fd;
     if (rx)
         rx->peer = m->peer;
@@ -5085,10 +5136,10 @@ void duct_io_dgram_send_drain(duct_listener_t *listener, duct_dgram_send_fn send
  * disarms the instant it clears: a level-triggered backend left armed spins
  * on an always-writable UDP socket whatever is queued. A proactive backend
  * owns dgram TX through its own kick path and returns early below, which is
- * why that early return answers true with nothing measured. */
+ * why that early return answers rc_ok with nothing measured. */
 bool duct_io_on_dgram_tx_writable(duct_listener_t *listener)
 {
-    if (duct_events_dgram_tx_kick(s_io_this->trunk.events, listener))
+    if (duct_events_dgram_tx_kick(s_io_this->trunk.events, listener) == rc_ok)
         return true;
     size_t peeked = 0u;
     bool want_armed = !s_dgram_tx_outbox_drain(listener, &peeked);
