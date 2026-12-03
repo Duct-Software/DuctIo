@@ -39,6 +39,7 @@ enum : size_t {
     log_stamp_len  = log_head_len + 7u,         /**< Whole stamp: the head, two digits of seconds, a point, three of milliseconds and a blank. */
     log_lvl_w      = 5u,                        /**< Columns of the level word of a plain sink. */
     log_tag_field  = 16u,                       /**< Columns of the bracketed tag field, the pad after the closing bracket in. */
+    log_tag_wide_max = 64u,                     /**< Widest tag text a line carries; a longer tag clips to this width, keeping the body its room. */
 };
 
 /** @brief Time constants of the stamp. */
@@ -206,9 +207,18 @@ static void s_cell_write(log_cell_t *cell)
         if (logger) {
             logger->write(logger->ctx, head.out, cell->data + flat, to - flat);
         } else if (esc.len && s_color_stream(head.out)) {
-            fwrite(esc.sgr, 1u, esc.len, head.out);
-            fwrite(cell->data + flat, 1u, to - flat, head.out);
-            fwrite("\x1b[0m", 1u, 4u, head.out);
+            size_t span = to - flat;
+            if (span <= log_line_max) {
+                char buf[log_line_max + 16u];
+                memcpy(buf, esc.sgr, esc.len);
+                memcpy(buf + esc.len, cell->data + flat, span);
+                memcpy(buf + esc.len + span, "\x1b[0m", 4u);
+                duct_discard fwrite(buf, 1u, esc.len + span + 4u, head.out);
+            } else {
+                fwrite(esc.sgr, 1u, esc.len, head.out);
+                fwrite(cell->data + flat, 1u, span, head.out);
+                fwrite("\x1b[0m", 1u, 4u, head.out);
+            }
         } else {
             duct_discard fwrite(cell->data + flat, 1u, to - flat, head.out);
         }
@@ -264,7 +274,8 @@ void duct_log_engine_set(duct_log_handoff_fn handoff)
 
 void duct_log_color_init(void)
 {
-    duct_do_if(getenv("NO_COLOR"), return);
+    auto no_color = getenv("NO_COLOR");
+    duct_do_if(no_color && no_color[0], return);
     s_color_err = duct_file_color_vt(stderr);
     s_color_out = duct_file_color_vt(stdout);
 }
@@ -288,7 +299,7 @@ static void s_line_v(FILE *out, const char *tag, duct_log_lvl_t lvl, const char 
     line[log_stamp_len - 1u] = ' ';
     size_t at = log_stamp_len;
     if (tag) {
-        size_t wide = strlen(tag);
+        size_t wide = duct_min(strlen(tag), log_tag_wide_max);
         line[at++] = '[';
         memcpy(line + at, tag, wide);
         at += wide;
@@ -299,7 +310,8 @@ static void s_line_v(FILE *out, const char *tag, duct_log_lvl_t lvl, const char 
         at += pad;
     }
     auto word = log_lvl_name[lvl];
-    if (!s_color_stream(out)) {
+    if (!s_color_stream(out) || duct_atomic_load(&s_logger, acquire)
+        || s_way == duct_log_way_handoff) {
         memcpy(line + at, word.name, word.len);
         memset(line + at + word.len, ' ', log_lvl_w - word.len + 1u);
         at += log_lvl_w + 1u;
