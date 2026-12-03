@@ -26,7 +26,7 @@
 
 int main(void)
 {
-    CHECK(duct_events_rio_available(), "duct_events_rio_available");
+    CHECK(duct_events_rio_available() == rc_ok, "duct_events_rio_available");
 
     auto env = duct_events_init();
     CHECK(env != nullptr, "duct_events_init");

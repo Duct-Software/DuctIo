@@ -633,6 +633,59 @@ static bool sc_accept_close(void)
     return ok;
 }
 
+/* ── Scenario 10: an engine destroyed while a dial is still in flight ── */
+
+static duct_result_t
+dd_on_error([[maybe_unused]] duct_session_t *s, duct_result_t error,
+            [[maybe_unused]] duct_response_t *out, void *proto_state)
+{
+    if (!s) {
+        fprintf(stderr, "connect: destroy_during_dial on_error rc=%d\n", (int)error);
+        duct_atomic_fetch(add, (atomic_int *)proto_state, 1, acq_rel);
+    }
+    return rc_ok;
+}
+
+/** @brief The teardown cancels a live overlapped connect (a proactive
+ *  backend) or abandons the dial outright (a reactive one); either way the
+ *  dial owes its caller one pre-session report, and a cancelled op's
+ *  completion is drained inside the destroy — the op is freed with the
+ *  port, not leaked past it, which the sanitizer matrices hold. */
+static bool sc_destroy_during_dial(void)
+{
+    auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
+    auto wire = duct_wire_create_length_prefix(0u);
+    auto proto = io && wire ? duct_proto_create(&(duct_proto_cfg_t){
+        .name = "connect-destroy-dial", .wire = wire,
+        .on_frame = cli_on_frame, .on_error = dd_on_error,
+    }) : nullptr;
+    if (proto) proto->owned_wire = wire; else duct_wire_destroy(wire);
+
+    atomic_int abandoned = 0;
+    bool ok = io && proto;
+    if (ok) {
+        /* An address nobody answers on any network the test host sits in:
+         * no RST, no SYN-ACK — the connect stays in flight until the
+         * destroy cancels or abandons it. A pre-session report carries
+         * the user_ctx this counter rides in. */
+        duct_result_t crc = s_connect_retry(io, "10.255.255.1:9", proto, &abandoned, 3000u);
+        if (crc != rc_ok) {
+            fprintf(stderr, "connect: destroy_during_dial connect rc=%d\n", (int)crc);
+            ok = false;
+        }
+        duct_engine_destroy(io);
+        if (!th_wait_at_least(&abandoned, 1, 15000u)) {
+            fprintf(stderr, "connect: destroy_during_dial abandoned=%d\n",
+                    duct_atomic_load(&abandoned, acquire));
+            ok = false;
+        }
+    } else if (!io) {
+        fprintf(stderr, "connect: destroy_during_dial launch failed\n");
+    }
+    duct_proto_destroy(proto);
+    return ok;
+}
+
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -647,10 +700,12 @@ int main(void)
     if (!sc_localhost_smoke())         { fprintf(stderr, "connect: localhost_smoke failed\n");          pass = 0; }
     if (!sc_shutdown_during_resolve()) { fprintf(stderr, "connect: shutdown_during_resolve failed\n");  pass = 0; }
     if (!sc_accept_close())            { fprintf(stderr, "connect: accept_close failed\n");             pass = 0; }
+    if (!sc_destroy_during_dial())     { fprintf(stderr, "connect: destroy_during_dial failed\n");      pass = 0; }
 
     if (pass) {
         printf("connect: OK (parse table, connect success, refused, dns-fail, timeout, "
-               "nxdomain, localhost smoke, shutdown-during-resolve, accept-close)\n");
+               "nxdomain, localhost smoke, shutdown-during-resolve, accept-close, "
+               "destroy-during-dial)\n");
         return 0;
     }
     return 1;

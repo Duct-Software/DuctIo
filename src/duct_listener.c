@@ -439,7 +439,7 @@ s_listener_make_node(duct_listener_route_t *route, const duct_listener_cfg_t *cf
             duct_listener_destroy(l);
             return rc_no_memory;
         }
-        if (!duct_events_dgram_tx_pool_alloc(l)) {
+        if (duct_events_dgram_tx_pool_alloc(l) != rc_ok) {
             duct_listener_destroy(l);
             return rc_no_memory;
         }

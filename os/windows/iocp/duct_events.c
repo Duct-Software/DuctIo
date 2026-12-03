@@ -269,7 +269,7 @@ typedef struct iocp_device {
 /** @brief A completion port, this thread's listener list, and its RIO
  *  completion queue. */
 typedef struct duct_events_env {
-    void (*cancel_io)(duct_sock_t fd);
+    void (*cancel_io)(duct_events_env_t *env, duct_sock_t fd);
     HANDLE          iocp;
     listener_ctx_t *listeners; /**< List head, threaded via ->next. */
     iocp_device_t  *devices;
@@ -287,6 +287,7 @@ typedef struct duct_events_env {
      *  iocp_op_rio. One fixed anchor for the whole env's life, re-armed
      *  via RIONotify after every drain. */
     iocp_op_t       rio_notify_op;
+    uint32_t        _Atomic owes;
 } duct_events_env_t;
 
 static LPFN_CONNECTEX               pfnConnectEx;
@@ -388,20 +389,21 @@ static void s_on_device_completion(iocp_device_t *d)
         s_device_free(d);
 }
 
-bool duct_events_rio_available(void)
+duct_result_t duct_events_rio_available(void)
 {
-    return s_rio != nullptr;
+    return s_rio != nullptr ? rc_ok : rc_not_supported;
 }
 
-bool duct_events_dgram_shared_rio_capable(void)
+duct_result_t duct_events_dgram_shared_rio_capable(void)
 {
-    return s_rio != nullptr;
+    return s_rio != nullptr ? rc_ok : rc_not_supported;
 }
 
-static void s_cancel_io(duct_sock_t fd)
+static void s_cancel_io([[maybe_unused]] duct_events_env_t *env, duct_sock_t fd)
 {
-    if (fd != duct_sock_bad)
-        CancelIoEx((HANDLE)fd, nullptr); /* cancel all inflight ops on fd */
+    if (fd == duct_sock_bad)
+        return;
+    duct_discard CancelIoEx((HANDLE)fd, nullptr);
 }
 
 duct_events_env_t *duct_events_init(void)
@@ -424,7 +426,7 @@ duct_events_env_t *duct_events_init(void)
     return duct_move(env);
 }
 
-void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_sock_t fd)
+void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_events_env_t *env, duct_sock_t fd)
 {
     return env->cancel_io;
 }
@@ -434,16 +436,12 @@ bool duct_events_rio_cq_ready(duct_events_env_t *env)
     return env->rio_cq != nullptr;
 }
 
-/** @brief Drain completions already queued for operations the caller cancelled.
- *  Runs before the port close discards the pinned @c WSABUF pages.
- *  When @p armed is true, the first wait is 500 ms. Later passes do not wait.
- */
 static void s_drain_completions(duct_events_env_t *env, bool armed)
 {
     OVERLAPPED_ENTRY entries[events_max_batch];
+    bool wait = armed;
     for (ULONG n = 0u; GetQueuedCompletionStatusEx(env->iocp, entries, events_max_batch, &n,
-                                                   armed ? 500u : 0u, FALSE); ) {
-        armed = false;
+                                                   wait ? 500u : 0u, FALSE); ) {
         for (ULONG i = 0u; i < n; ++i)
             if (entries[i].lpOverlapped) {
                 auto op = (iocp_op_t *)entries[i].lpOverlapped;
@@ -464,6 +462,7 @@ static void s_drain_completions(duct_events_env_t *env, bool armed)
                 case iocp_op_probe:
                 case iocp_op_dial_done:
                     duct_del(op);
+                    duct_atomic_fetch(sub, &env->owes, 1u, acq_rel);
                     break;
                 case iocp_op_accept:
                 case iocp_op_dgram:
@@ -488,12 +487,13 @@ static void s_drain_completions(duct_events_env_t *env, bool armed)
                     break;
                 }
             }
+        wait = duct_atomic_load(&env->owes, acquire) != 0u;
     }
 }
 
 void duct_events_fini(duct_events_env_t *env)
 {
-    bool armed = false;
+    bool armed = duct_atomic_load(&env->owes, acquire) != 0u;
     for (auto ctx = env->listeners; ctx; ) {
         auto next = ctx->next;
         auto listener = ctx->listener;
@@ -511,7 +511,7 @@ void duct_events_fini(duct_events_env_t *env)
             listener->listen_fd = duct_sock_bad; /* duct_listener_destroy closes a listen_fd still set */
             duct_discard duct_rio_rx_close(s_rio,ctx->rio_rx);
         } else
-            s_cancel_io(lfd);
+            s_cancel_io(env, lfd);
         ctx = next;
     }
     env->listeners = nullptr;
@@ -897,8 +897,10 @@ static bool s_post_dial_done(duct_events_env_t *env, void *tag, DWORD error)
     auto op = duct_new(iocp_op_t);
     duct_do_if(!op, return false);
     op->packed = s_tag_pack(iocp_op_dial_done, tag);
+    duct_atomic_fetch(add, &env->owes, 1u, acq_rel);
     BOOL posted = PostQueuedCompletionStatus(env->iocp, error, 0u, &op->ov);
-    duct_do_if(!posted, duct_del(op); return false);
+    duct_do_if(!posted, { duct_atomic_fetch(sub, &env->owes, 1u, acq_rel);
+                          duct_del(op); return false; });
     return true;
 }
 
@@ -925,13 +927,14 @@ static bool s_post_connect(duct_events_env_t *env, duct_sock_t fd, void *tag,
             return s_post_dial_done(env, tag, (DWORD)rc);
         }
     }
+    duct_atomic_fetch(add, &env->owes, 1u, acq_rel);
     return true;
 }
 
 /** @brief Post a @c WSARecv for a probe-wait @p pre_conn into the free tail of its buffer.
  *  @return false when the op cannot be allocated or the post fails.
  */
-static bool s_post_probe(duct_pre_conn_t *pre_conn)
+static bool s_post_probe(duct_events_env_t *env, duct_pre_conn_t *pre_conn)
 {
     auto op = duct_new(iocp_op_t);
     duct_do_if(!op, return false);
@@ -948,6 +951,7 @@ static bool s_post_probe(duct_pre_conn_t *pre_conn)
             duct_del(op);
             return false;
         }
+    duct_atomic_fetch(add, &env->owes, 1u, acq_rel);
     return true;
 }
 
@@ -978,7 +982,7 @@ bool duct_events_watch(duct_events_env_t *env, duct_sock_t fd,
         auto pre_conn = (duct_pre_conn_t *)tag_ptr;
         switch (pre_conn->kind) {
         case pre_conn_probe:
-            return s_post_probe(pre_conn);
+            return s_post_probe(env, pre_conn);
         case pre_conn_dial:
             if (xport_type == x_udp_peer)
                 /* ConnectEx doesn't support SOCK_DGRAM — nothing to post.
@@ -1085,7 +1089,7 @@ void duct_events_unwatch(duct_events_env_t *env, duct_sock_t fd,
             duct_del(ctx);
             return;
         }
-        s_cancel_io(fd);
+        s_cancel_io(env, fd);
         if (ctx->rio_rx)
             duct_discard duct_rio_rx_close(s_rio,ctx->rio_rx);
         return;
@@ -1097,7 +1101,7 @@ void duct_events_unwatch(duct_events_env_t *env, duct_sock_t fd,
      * nothing else forces it -- so cancel it here, same as the listener
      * case above; each resulting completion still drains its own unit of
      * the conn's release count through duct_olb_io_done. */
-    s_cancel_io(fd);
+    s_cancel_io(env, fd);
 }
 
 void duct_events_kick(duct_events_env_t *env)
@@ -1152,14 +1156,14 @@ static bool s_iocp_dgram_tx_alloc(duct_listener_t *listener)
     return true;
 }
 
-bool duct_events_dgram_tx_pool_alloc(duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_pool_alloc(duct_listener_t *listener)
 {
     if (!listener->dgram_tx_outbox)
-        return true;
+        return rc_ok;
     listener->flags = duct_or(listener->flags, fl_listener_async_outbox);
     if (s_rio && duct_rio_listener_ok(listener))
-        return true;
-    return s_iocp_dgram_tx_alloc(listener);
+        return rc_ok;
+    return s_iocp_dgram_tx_alloc(listener) ? rc_ok : rc_no_memory;
 }
 
 void duct_events_dgram_tx_pool_free(duct_listener_t *listener)
@@ -1253,17 +1257,17 @@ static iocp_dgram_tx_t *s_dgram_tx_settle(iocp_dgram_tx_ctl_t *ctl)
     return live;
 }
 
-bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env, duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env, duct_listener_t *listener)
 {
-    duct_do_if(!listener->dgram_tx_outbox, return true);
+    duct_do_if(!listener->dgram_tx_outbox, return rc_ok);
     if (listener->dgram_tx_reg) {
         duct_rio_tx_drain(s_rio,listener);
-        return true;
+        return rc_ok;
     }
     auto st = (iocp_dgram_tx_t *)listener->dgram_tx_pool;
     if (st)
         s_dgram_tx_drain(st);
-    return true;
+    return rc_ok;
 }
 
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
@@ -1271,17 +1275,17 @@ duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
     return s_rio ? duct_rio_slot_hooks(s_rio) : (duct_x_slot_hooks_t){};
 }
 
-bool duct_events_dgram_sock_registered(const struct duct_proto *const *protos, unsigned n)
+duct_result_t duct_events_dgram_sock_registered(const struct duct_proto *const *protos, unsigned n)
 {
-    return s_rio && duct_rio_protos_ok(protos, n);
+    return s_rio && duct_rio_protos_ok(protos, n) ? rc_ok : rc_not_supported;
 }
 
-bool duct_events_dgram_reply(const duct_listener_t *listener,
-                             const duct_peer_t *peer, duct_view_u8 payload)
+duct_result_t duct_events_dgram_reply(const duct_listener_t *listener,
+                                      const duct_peer_t *peer, duct_view_u8 payload)
 {
     if (!listener->dgram_tx_reg)
-        return false;
-    return duct_rio_tx_send(listener, peer, payload);
+        return rc_not_supported;
+    return duct_rio_tx_send(listener, peer, payload) ? rc_ok : rc_again;
 }
 
 /** @brief Classify a conn read completion with a zero byte count.
@@ -1463,6 +1467,7 @@ static inline void s_on_completion(duct_events_env_t *env, OVERLAPPED_ENTRY *ent
         break;
     case iocp_op_connect:
         duct_del(op);
+        duct_atomic_fetch(sub, &env->owes, 1u, acq_rel);
         auto pre_conn = (duct_pre_conn_t *)tag;
         ULONG_PTR status = entries[i].Internal;
         duct_result_t rc = status == 0u ? rc_ok
@@ -1477,17 +1482,19 @@ static inline void s_on_completion(duct_events_env_t *env, OVERLAPPED_ENTRY *ent
         /* No bytes with success is the peer's FIN; with events_status_cancelled it is
          * the deadline's cancel, handed up as rc_ok to resolve with the bytes held. */
         duct_del(op);
+        duct_atomic_fetch(sub, &env->owes, 1u, acq_rel);
         pre_conn = (duct_pre_conn_t *)tag;
         DWORD bytes = entries[i].dwNumberOfBytesTransferred;
         status = entries[i].Internal;
         rc = bytes ? rc_ok : s_empty_read_rc(status, rc_ok);
-        if (duct_io_on_pre_conn_probed(pre_conn, rc, bytes) && !s_post_probe(pre_conn))
+        if (duct_io_on_pre_conn_probed(pre_conn, rc, bytes) && !s_post_probe(env, pre_conn))
             duct_io_on_pre_conn_probed(pre_conn, rc_fatal, 0u);
         break;
     case iocp_op_dial_done:
         /* No kernel op behind it: the byte count is the dial's Winsock error, 0 for
          * a datagram dial whose plain connect() completed in duct_xconnect. */
         duct_del(op);
+        duct_atomic_fetch(sub, &env->owes, 1u, acq_rel);
         duct_io_on_pre_conn_dialed((duct_pre_conn_t *)tag,
                                    duct_x_connect_rc((int)entries[i].dwNumberOfBytesTransferred));
         break;
@@ -1507,12 +1514,11 @@ static inline void s_on_completion(duct_events_env_t *env, OVERLAPPED_ENTRY *ent
                 : s_on_accept_completion(ctx, entries[i].Internal);
         }
         break;
-    case iocp_op_dgram_tx: {
+    case iocp_op_dgram_tx:
         auto live = s_dgram_tx_settle((iocp_dgram_tx_ctl_t *)op);
         if (live)
             s_dgram_tx_drain(live);
         break;
-    }
     case iocp_op_rio:
         duct_rio_cq_drain(s_rio,env->rio_cq);
         break;

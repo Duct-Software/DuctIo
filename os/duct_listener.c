@@ -125,7 +125,7 @@ s_bind_socket_open(const char *host, uint16_t *port, duct_bind_kind_t kind,
 #ifdef _WIN32
         DWORD wsa_flags = WSA_FLAG_OVERLAPPED
                         | (kind == bind_udp_shared
-                           && duct_events_dgram_sock_registered(protos, n_protos)
+                           && duct_events_dgram_sock_registered(protos, n_protos) == rc_ok
                            ? WSA_FLAG_REGISTERED_IO : 0u);
         fd = WSASocketW(it->ai_family, it->ai_socktype, it->ai_protocol, nullptr, 0, wsa_flags);
 #else

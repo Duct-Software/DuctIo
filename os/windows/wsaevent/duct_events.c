@@ -87,7 +87,7 @@ typedef struct probe_park {
  *  Removal swap-compacts with the last live entry.
  */
 typedef struct duct_events_env {
-    void (*cancel_io)(duct_sock_t fd);
+    void (*cancel_io)(duct_events_env_t *env, duct_sock_t fd);
     HANDLE handles[events_max_handles];
     duct_events_slot slots[events_max_handles];
     unsigned n_entries;
@@ -116,14 +116,14 @@ static void s_events_ctor(void)
     s_rio = duct_rio_resolve();
 }
 
-bool duct_events_rio_available(void)
+duct_result_t duct_events_rio_available(void)
 {
-    return s_rio != nullptr;
+    return s_rio != nullptr ? rc_ok : rc_not_supported;
 }
 
-bool duct_events_dgram_shared_rio_capable(void)
+duct_result_t duct_events_dgram_shared_rio_capable(void)
 {
-    return s_rio != nullptr;
+    return s_rio != nullptr ? rc_ok : rc_not_supported;
 }
 
 duct_events_env_t *duct_events_init(void)
@@ -165,7 +165,7 @@ duct_events_env_t *duct_events_init(void)
     return duct_move(env);
 }
 
-void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_sock_t fd)
+void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_events_env_t *env, duct_sock_t fd)
 {
     return env->cancel_io;
 }
@@ -674,11 +674,11 @@ void duct_events_listener_rx_interest(duct_events_env_t *env, duct_listener_t *l
         duct_discard SetEvent(env->slots[i].handle);
 }
 
-bool duct_events_dgram_tx_pool_alloc(duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_pool_alloc(duct_listener_t *listener)
 {
     if (listener->dgram_tx_outbox && s_rio && duct_rio_listener_ok(listener))
         listener->flags = duct_or(listener->flags, fl_listener_async_outbox);
-    return true;
+    return rc_ok;
 }
 
 void duct_events_dgram_tx_pool_free(duct_listener_t *listener)
@@ -688,13 +688,13 @@ void duct_events_dgram_tx_pool_free(duct_listener_t *listener)
         duct_rio_tx_free(listener);
 }
 
-bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
-                               duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
+                                        duct_listener_t *listener)
 {
     if (!listener->dgram_tx_reg)
-        return false;
+        return rc_not_supported;
     duct_rio_tx_drain(s_rio,listener);
-    return true;
+    return rc_ok;
 }
 
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
@@ -702,17 +702,17 @@ duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
     return s_rio ? duct_rio_slot_hooks(s_rio) : (duct_x_slot_hooks_t){};
 }
 
-bool duct_events_dgram_sock_registered(const struct duct_proto *const *protos, unsigned n)
+duct_result_t duct_events_dgram_sock_registered(const struct duct_proto *const *protos, unsigned n)
 {
-    return s_rio && duct_rio_protos_ok(protos, n);
+    return s_rio && duct_rio_protos_ok(protos, n) ? rc_ok : rc_not_supported;
 }
 
-bool duct_events_dgram_reply(const duct_listener_t *listener,
-                             const duct_peer_t *peer, duct_view_u8 payload)
+duct_result_t duct_events_dgram_reply(const duct_listener_t *listener,
+                                      const duct_peer_t *peer, duct_view_u8 payload)
 {
     if (!listener->dgram_tx_reg)
-        return false;
-    return duct_rio_tx_send(listener, peer, payload);
+        return rc_not_supported;
+    return duct_rio_tx_send(listener, peer, payload) ? rc_ok : rc_again;
 }
 
 /** @brief Accept from @p listener while it is not held, @p env is under

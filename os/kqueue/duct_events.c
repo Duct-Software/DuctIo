@@ -89,7 +89,7 @@ static inline void *s_tag_unpack(uintptr_t word, duct_io_tag_t *kind)
  *  @c kevent and does not touch the list.
  */
 typedef struct duct_events_env {
-    void (*cancel_io)(duct_sock_t fd);
+    void (*cancel_io)(duct_events_env_t *env, duct_sock_t fd);
     int           kq;
     unsigned      n_changes;
     struct kevent changes[kq_max_changes];
@@ -244,7 +244,7 @@ duct_events_env_t *duct_events_init(void)
     return duct_move(env);
 }
 
-void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_sock_t fd)
+void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_events_env_t *env, duct_sock_t fd)
 {
     return env->cancel_io;
 }
@@ -432,19 +432,19 @@ void duct_events_listener_rx_interest(duct_events_env_t *env,
                        EV_DELETE, 0, kq_tag_none);
 }
 
-bool duct_events_dgram_tx_pool_alloc([[maybe_unused]] duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_pool_alloc([[maybe_unused]] duct_listener_t *listener)
 {
-    return true;
+    return rc_ok;
 }
 
 void duct_events_dgram_tx_pool_free([[maybe_unused]] duct_listener_t *listener)
 {
 }
 
-bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
-                               [[maybe_unused]] duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
+                                        [[maybe_unused]] duct_listener_t *listener)
 {
-    return false;
+    return rc_not_supported;
 }
 
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
@@ -452,17 +452,17 @@ duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
     return (duct_x_slot_hooks_t){};
 }
 
-bool duct_events_dgram_sock_registered([[maybe_unused]] const struct duct_proto *const *protos,
-                                       [[maybe_unused]] unsigned n)
+duct_result_t duct_events_dgram_sock_registered([[maybe_unused]] const struct duct_proto *const *protos,
+                                                 [[maybe_unused]] unsigned n)
 {
-    return false;
+    return rc_not_supported;
 }
 
-bool duct_events_dgram_reply([[maybe_unused]] const duct_listener_t *listener,
-                             [[maybe_unused]] const duct_peer_t *peer,
-                             [[maybe_unused]] duct_view_u8 payload)
+duct_result_t duct_events_dgram_reply([[maybe_unused]] const duct_listener_t *listener,
+                                      [[maybe_unused]] const duct_peer_t *peer,
+                                      [[maybe_unused]] duct_view_u8 payload)
 {
-    return false;
+    return rc_not_supported;
 }
 
 /** @brief Accept from @p listener while it is not held and @c duct_io_accept returns @c rc_ok.

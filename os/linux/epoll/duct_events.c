@@ -26,7 +26,7 @@ static constexpr unsigned events_max_batch = 64u;
 
 /** @brief epoll descriptor, wake @c eventfd and cancel hook of one I/O thread. */
 typedef struct duct_events_env {
-    void (*cancel_io)(duct_sock_t fd);
+    void (*cancel_io)(duct_events_env_t *env, duct_sock_t fd);
     int epoll_fd,
         wake_fd;
 } duct_events_env_t;
@@ -154,7 +154,7 @@ fail:
     return nullptr;
 }
 
-void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_sock_t fd)
+void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_events_env_t *env, duct_sock_t fd)
 {
     return env->cancel_io;
 }
@@ -334,19 +334,19 @@ void duct_events_listener_rx_interest(duct_events_env_t *env, duct_listener_t *l
                         duct_has(listener->flags, fl_listener_tx_write_armed));
 }
 
-bool duct_events_dgram_tx_pool_alloc([[maybe_unused]] duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_pool_alloc([[maybe_unused]] duct_listener_t *listener)
 {
-    return true;
+    return rc_ok;
 }
 
 void duct_events_dgram_tx_pool_free([[maybe_unused]] duct_listener_t *listener)
 {
 }
 
-bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
-                               [[maybe_unused]] duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
+                                        [[maybe_unused]] duct_listener_t *listener)
 {
-    return false;
+    return rc_not_supported;
 }
 
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
@@ -354,17 +354,17 @@ duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
     return (duct_x_slot_hooks_t){};
 }
 
-bool duct_events_dgram_sock_registered([[maybe_unused]] const struct duct_proto *const *protos,
-                                       [[maybe_unused]] unsigned n)
+duct_result_t duct_events_dgram_sock_registered([[maybe_unused]] const struct duct_proto *const *protos,
+                                                 [[maybe_unused]] unsigned n)
 {
-    return false;
+    return rc_not_supported;
 }
 
-bool duct_events_dgram_reply([[maybe_unused]] const duct_listener_t *listener,
-                             [[maybe_unused]] const duct_peer_t *peer,
-                             [[maybe_unused]] duct_view_u8 payload)
+duct_result_t duct_events_dgram_reply([[maybe_unused]] const duct_listener_t *listener,
+                                      [[maybe_unused]] const duct_peer_t *peer,
+                                      [[maybe_unused]] duct_view_u8 payload)
 {
-    return false;
+    return rc_not_supported;
 }
 
 

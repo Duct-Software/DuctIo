@@ -484,16 +484,22 @@ duct_rio_cq_ensure(const RIO_EXTENSION_FUNCTION_TABLE *rio, RIO_CQ cq,
  *  Resolved once at process start; the same answer for the whole
  *  process's life. Defined by whichever Windows event backend is linked,
  *  and absent from the portable events contract, since the readiness
- *  backends have no use for it. */
-bool duct_events_rio_available(void);
+ *  backends have no use for it.
+ *
+ *  @return @c rc_ok when RIO stands resolved for this backend;
+ *  @c rc_not_supported otherwise. */
+duct_result_t duct_events_rio_available(void);
 
 /** @brief Whether the linked backend actually posts @c x_udp_shared RX/TX
  *  through RIO. Distinct from @ref duct_events_rio_available's plain
  *  resolve-succeeded answer — @c iocp and @c wsaevent both define this as
- *  the same value; @c poll returns false unconditionally, since it never
- *  wires RIO into this xport's dgram socket even when RIO itself
- *  resolves. */
-bool duct_events_dgram_shared_rio_capable(void);
+ *  the same value; @c poll answers @c rc_not_supported unconditionally, since
+ *  it never wires RIO into this xport's dgram socket even when RIO itself
+ *  resolves.
+ *
+ *  @return @c rc_ok when this backend posts the shared dgram socket through
+ *  RIO; @c rc_not_supported otherwise. */
+duct_result_t duct_events_dgram_shared_rio_capable(void);
 
 /** @brief Whether this specific env's completion queue was created.
  *  Per-@p env state — each @ref duct_events_init call configures a separate queue,
