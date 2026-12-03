@@ -93,15 +93,20 @@ static void s_engine_halt_threads(void)
 }
 
 /** @brief Set the stop request and wake every waiter.
- *  An atomic store and a futex wake, which a signal handler may run.
+ *  An atomic store and a futex wake, which a signal handler may run: the
+ *  store must stay out of the sanitizer runtime, whose interceptors are not
+ *  reentrant from a handler, so under ThreadSanitizer this compiles plain.
  */
-static void s_request_stop(void)
+duct_no_tsan static void s_request_stop(void)
 {
     duct_atomic_store(&s_stop_requested, 1u, release);
     duct_futex_wake(&s_stop_requested, duct_futex_wake_all);
 }
 
-void duct_on_stop_signal(void)
+/** @brief Entry the OS stop handlers call; runs in signal context.
+ *  @see s_request_stop for why this path carries no sanitizer instrumentation.
+ */
+duct_no_tsan void duct_on_stop_signal(void)
 {
     s_request_stop();
 }

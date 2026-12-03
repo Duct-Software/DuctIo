@@ -334,6 +334,21 @@ duct_nonnull(1) void duct_logger_fini(const duct_logger_t *logger);
     #define duct_has_feature(feature) 0
 #endif
 
+#if (defined(__GNUC__) || defined(__clang__)) \
+    && (defined(__SANITIZE_THREAD__) || duct_has_feature(thread_sanitizer))
+/** @brief Attribute that compiles the marked function without ThreadSanitizer
+ *  instrumentation.
+ *
+ *  For the path a signal handler runs: the runtime's atomic interceptors are
+ *  not reentrant from a handler, and a stop signal landing while the same
+ *  thread is inside an instrumented atomic deadlocks the handler's own
+ *  instrumented store on the runtime's slot locks.
+ */
+#define duct_no_tsan __attribute__((no_sanitize("thread")))
+#else
+#define duct_no_tsan
+#endif
+
 /** @} */
 
 #if duct_has_include(<stdckdint.h>)

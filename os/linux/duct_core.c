@@ -317,8 +317,10 @@ void duct_thread_block_stop_signals(void)
 
 /** @brief Handler for the stop signals.
  *  Saves @c errno, calls @c duct_on_stop_signal, then restores @c errno.
+ *  Uninstrumented under ThreadSanitizer: the runtime is not reentrant from
+ *  a signal handler.
  */
-static void s_on_stop_signal([[maybe_unused]] int signo)
+duct_no_tsan static void s_on_stop_signal([[maybe_unused]] int signo)
 {
     int saved = errno;
     duct_on_stop_signal();

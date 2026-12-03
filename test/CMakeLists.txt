@@ -1708,6 +1708,13 @@ if(NOT WIN32)
     duct_platform_configure(ductio_socket_prepare_test)
     target_compile_options(ductio_socket_prepare_test PRIVATE -UNDEBUG)
     add_test(NAME socket_prepare COMMAND ductio_socket_prepare_test)
+
+    add_executable(ductio_stop_signal_test stop_signal_test.c)
+    target_link_libraries(ductio_stop_signal_test PRIVATE DuctIo::ductio)
+    duct_platform_configure(ductio_stop_signal_test)
+    target_compile_features(ductio_stop_signal_test PRIVATE c_std_23)
+    add_test(NAME stop_signal COMMAND ductio_stop_signal_test)
+    set_tests_properties(stop_signal PROPERTIES TIMEOUT 300)
 endif()
 
 # The include-layer DAG law on the live tree: walks include/, src/, os/,
