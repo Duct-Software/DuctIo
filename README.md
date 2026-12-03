@@ -75,7 +75,7 @@ int main(void)
   * **Linux:** `epoll` (default) or `poll`.
   * **macOS / iOS:** `kqueue` (default) or `poll`.
   * **Windows:** `WSAPoll` (default), `IOCP`, or `WSAEventSelect` (via MSYS2 MinGW-w64 or Clang64).
-* **Rust Bindings:** Official FFI (`ductio-sys`) and idiomatic Rust interface (`ductio`) available in [`bindings/rust`](bindings/rust/README.md).
+* **Rust Bindings:** Official FFI (`duct_ffi`) and idiomatic Rust interface (`ductio`) available in [`bindings/rust`](bindings/rust/README.md).
 
 ## Prerequisites
 
@@ -165,7 +165,7 @@ src/              Core runtime implementation
 src/include/      Internal engine headers (WFQ, OLB, session table, codecs)
 os/               Platform reactor implementations (Linux, macOS, Windows)
 arch/             ISA-specific context switching routines
-bindings/rust/    Rust crate (ductio) and raw FFI bindings (ductio-sys)
+bindings/rust/    Rust crate (ductio) and raw FFI bindings (duct_ffi)
 examples/         Runnable example services
 test/             Unit and integration tests
 ```
