@@ -827,6 +827,13 @@ static void s_retry(duct_seal_engine_t *eng, duct_unseal_ctx_t *ctx)
         && (s_hs_is_init(e) == ((n_msgs & 1u) != 0u));
     if (e->hc->state != hc_exchange && !can_confirm_retry)
         return;
+    /* Re-emit the opening flight ahead of message 1 retries so a datagram relay
+     * hop whose probe leg expired treats the retry as a relay dial, never as a
+     * direct session on an embedded exit. */
+    if (e->keys == key_handshaking && e->hc->state == hc_exchange
+        && e->hc->tries < s_hs_tries && e->hc->last
+        && !duct_has(e->flags, fl_eng_hs_tx_busy))
+        s_emit_opening(e, ctx);
     duct_discard s_resend(e, ctx);
     s_hc_arm(e, ctx);
 }

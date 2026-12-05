@@ -2557,18 +2557,27 @@ s_dgram_peer_find_at(duct_listener_t *listener, unsigned idx, const duct_peer_t 
     auto buckets = (duct_hash_handle_t **)listener->dgram_peers;
     if (!buckets)
         return false;
-    for (auto h = buckets[idx]; h; h = h->next) {
+    for (auto h = buckets[idx]; h;) {
+        auto next = h->next;
         auto node = duct_hash_entry(h, dgram_peer_node_t, hh);
-        if (!duct_x_same_peer(&node->peer, peer))
+        if (!duct_x_same_peer(&node->peer, peer)) {
+            h = next;
             continue;
+        }
         if (!node->conn.word)
             return true;
         auto conn = duct_conn_by_handle(node->conn);
         if (!conn || duct_conn_phase(conn) >= conn_quiesced) {
-            /* Quiesced: the node goes, the peer classifies afresh. */
+            bool shared = conn ? conn->xport_type == x_udp_shared
+                               : listener->dgram_tx_outbox != nullptr;
+            /* Quiesced: the node goes; a shared listener classifies the next
+             * opening datagram afresh, while x_udp_peer keeps its one-shot guard. */
             duct_hash_remove(&node->hh);
             duct_del(node);
-            return true;
+            if (!shared)
+                return true;
+            h = next;
+            continue;
         }
         *out_conn = conn;
         if (out_candidate)
@@ -6027,7 +6036,9 @@ void duct_io_on_event(duct_io_event_t *ev)
     duct_do_if(!conn, return);
     if (duct_has(ev->flags, duct_or(io_ev_error, io_ev_hup))) {
         /* Consume queued EMSGSIZE / transient send errors on datagram sockets
-         * without closing, and continue draining edge-triggered queues. */
+         * without closing, and continue draining edge-triggered queues;
+         * x_raw_packet (e.g. AF_NETLINK) carries RX overrun as ENOBUFS here
+         * and must tear down on any non-zero socket error. */
         int err = 0;
         socklen_t err_len = sizeof err;
         bool stands =
@@ -6035,7 +6046,9 @@ void duct_io_on_event(duct_io_event_t *ev)
             && duct_has(ev->flags, io_ev_error)
             && getsockopt(conn->fd, SOL_SOCKET, SO_ERROR,
                           (char *)&err, &err_len) == 0
-            && (err == 0 || err == EMSGSIZE || duct_x_send_retryable(err));
+            && (err == 0
+                || (conn->xport_type != x_raw_packet
+                    && (err == EMSGSIZE || duct_x_send_retryable(err))));
         if (!stands) {
             if (err)
                 duct_log_err(stderr, err, "duct: datagram conn ends on its socket error");
