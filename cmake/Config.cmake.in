@@ -9,8 +9,8 @@ set(DuctIo_WITH_OPENSSL @DuctIo_WITH_OPENSSL@)
 set(DuctIo_WITH_NOISE @DuctIo_WITH_NOISE@)
 set(DuctIo_EVENTS_MODEL "@DuctIo_EVENTS_MODEL@")
 
-# The static target links OpenSSL with either crypto adapter; resolve it before loading the targets.
-if(DuctIo_WITH_OPENSSL OR DuctIo_WITH_NOISE)
+# The static target links OpenSSL only when built with the OpenSSL providers.
+if(DuctIo_WITH_OPENSSL)
     find_dependency(OpenSSL)
 endif()
 

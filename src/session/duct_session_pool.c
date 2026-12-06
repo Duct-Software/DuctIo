@@ -13,11 +13,12 @@
 
 #include "duct_core.h"
 #include "duct_join.h"
+#include "duct_proto.h"
 #include "duct_relay.h"
 #include "duct_session.h"
 #include "duct_session_block.h"
 #include "duct_types.h"
-#include "../pool/duct_block_pool.h"
+#include "duct_block_pool.h"
 
 #include <assert.h>
 #include <string.h>
@@ -148,6 +149,7 @@ duct_session_t *duct_session_acquire(uint32_t worker_id)
     s->switch_stage = switch_none;
     s->switch_ctx = nullptr;
     s->switch_pending = 0u;
+    duct_atomic_store(&s->dgram_tx_inflight, (uint8_t)dgram_tx_idle, relaxed);
     s->idle_at = session_idle_unarmed;
     s->stream_free_head = nullptr;
     s->stream_count = 0u;
@@ -272,7 +274,9 @@ static bool s_session_maybe_fire_close(duct_session_t *s)
     }
     s->proto_state = nullptr;
     s_session_cold_free(s);
+    auto proto = s->proto;
     s->proto = nullptr;
+    duct_proto_release(proto);
     s->grace_left = session_grace_ticks;
     duct_atomic_store(&s->state, sess_dead, release);
     duct_worker_reclaim_add(s);
@@ -302,10 +306,19 @@ duct_session_t *duct_session_open(const duct_proto_t *proto,
                                   uint32_t worker_id,
                                   duct_response_t *out)
 {
+    bool held = duct_proto_hold_root(proto);
+    duct_do_if(!held, return nullptr);
     auto s = duct_session_acquire(worker_id);
-    duct_do_if(!s, return nullptr);
+    if (!s) {
+        duct_proto_release(proto);
+        return nullptr;
+    }
     auto rc = duct_session_attach_conn(s, conn_id, handle);
-    duct_do_if(rc != rc_ok, duct_session_release(s); return nullptr);
+    if (rc != rc_ok) {
+        duct_session_release(s);
+        duct_proto_release(proto);
+        return nullptr;
+    }
     s->proto = proto;
     s->user_ctx = user_ctx;
     auto cfg = duct_proto_cfg_of(proto);
@@ -404,4 +417,29 @@ void duct_sessions_reclaim_shutdown(void)
         }
     }
     duct_worker_reclaim_reset_all();
+}
+
+void duct_sessions_for_each_worker_proto(unsigned worker_id, const duct_proto_t *proto,
+                                         duct_session_state_t max_state, duct_session_walk_fn fn,
+                                         void *ctx)
+{
+    duct_do_if(!s_pool || !proto || !fn || max_state < sess_attached || max_state >= session_state_count, return);
+    auto blocks = &s_pool->blocks;
+    uint32_t words = duct_blk_words(blocks->n_blocks);
+    for (uint32_t w = 0u; w < words; ++w) {
+        uint64_t live = ~duct_atomic_load(&duct_at(blocks->free_bits)[w], acquire)
+                        & duct_blk_word_mask(blocks, w);
+        for (; live; live &= live - 1u) {
+            uint32_t idx = (w << 6) + duct_ctz_ull(live);
+            if (duct_atomic_load(&duct_at(blocks->meta)[idx].state, acquire) != blk_active)
+                continue;
+            auto s = duct_session_block_at(idx);
+            if (s->worker_id != worker_id || s->proto != proto)
+                continue;
+            auto st = duct_atomic_load(&s->state, acquire);
+            if (st < sess_attached || st > max_state)
+                continue;
+            fn(s, ctx);
+        }
+    }
 }

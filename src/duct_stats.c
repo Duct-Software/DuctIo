@@ -89,9 +89,11 @@ duct_stats_t *duct_stats_list_add(duct_stats_t *_Atomic *list, unsigned n_shards
     if (!text)
         return nullptr;
     size_t fields_size = (size_t)cfg->n_fields * sizeof(duct_stat_field_t),
-           stride = duct_align_up(cfg->shard_size, duct_cacheline_size);
-    duct_auto_del auto st = (duct_stats_t *)duct_at(duct_new(uint8_t, sizeof(duct_stats_t) + fields_size + text,
-                                                             alignof(duct_stats_t)));
+           stride = duct_align_up(cfg->shard_size, duct_cacheline_size),
+           tail;
+    bool ovf = duct_ckd_add(&tail, fields_size, text);
+    duct_do_if(ovf, return nullptr);
+    duct_auto_del auto st = duct_at(duct_new(duct_stats_t, 1u, 0u, tail));
     duct_do_if(!st, return nullptr);
     duct_auto_del auto shards = duct_at(duct_new(uint8_t, (size_t)n_shards * stride, duct_cacheline_size));
     duct_do_if(!shards, return nullptr);

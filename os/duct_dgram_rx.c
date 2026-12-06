@@ -2,8 +2,11 @@
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
 /** @file duct_dgram_rx.c
- *  @brief The datagram read loops every readiness-driven backend runs: a
- *  listener's drain and a peer conn's batched read.
+ *  @brief Datagram reads for the readiness backends.
+ *
+ *  A listener drains its classification socket in passes of at most
+ *  @c duct_dgram_rx_max_passes. A peer connection reads one batch of units
+ *  spaced by the record header.
  */
 
 #include "duct_events.h"

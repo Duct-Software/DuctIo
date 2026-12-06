@@ -48,10 +48,13 @@ typedef struct duct_span          duct_span_t;
 /** @brief Kinds the io sweep gives back, each also the kind @c msg_kind_NAME. */
 #define duct_msg_sweep_io(X)                                              \
     X(attach_device) X(attach_fd) X(open_packet_fd) X(io_connect)         \
-    X(dgram_hop) X(pre_parse) X(listener_register) X(listener_close)
+    X(dgram_hop) X(pre_parse) X(listener_register) X(listener_close)      \
+    X(listener_protos) X(listener_pre_conn_ref)
 
 /** @brief Kinds the worker sweep gives back, each also the kind @c msg_kind_NAME. */
-#define duct_msg_sweep_ctrl(X) X(session_open) X(session_invoke) X(proto_post)
+#define duct_msg_sweep_ctrl(X)                                            \
+    X(session_open) X(session_invoke) X(proto_post)                       \
+    X(proto_disable) X(timer_start) X(connect_error) X(log_line)
 
 /** @brief Types an io trunk accepts: its sweep kinds, the plain @c attach_inter and the embedded
  *  @c dgram_tx_kick and @c rx_resume.
@@ -62,8 +65,8 @@ typedef struct duct_span          duct_span_t;
  *  to the trunk, and the plain @c conn_join, @c connect_error, @c leg_error and @c timer_start.
  */
 #define duct_msg_post_ctrl(X)                                             \
-    duct_msg_sweep_ctrl(X) X(pre_parse) X(conn_join) X(connect_error)     \
-    X(leg_error) X(timer_start) X(worker_post)
+    duct_msg_sweep_ctrl(X) X(pre_parse) X(conn_join)                      \
+    X(leg_error) X(worker_post)
 /** @} */
 
 /** @brief Kind of a message on an io trunk or worker ctrl stack, stored in @c duct_msg_t::arg.
@@ -646,7 +649,7 @@ duct_nonnull(1) void duct_io_post_rx_read(const duct_conn_handle_t *conn);
 
 /** @brief Post listener registration to @p listener->io_id.
  *  On successful post, lifecycle of @p listener passes to the target I/O thread.
- *  @c sync->ok is the result, signaled via @c sync->done.
+ *  the sync's outcome tag is the result, signaled via @c sync->done.
  *  A successful post increments the reference count on @p sync with @c duct_share.
  *
  *  @return false on error — caller retains @p listener and sole hold on @p sync.
@@ -655,14 +658,15 @@ duct_nonnull(1, 2) bool
 duct_io_post_listener_register(duct_listener_t *listener, duct_listener_sync_t *sync);
 
 /** @brief Post a listener revocation by socket to @p io_id.
- *  @c sync->ok reports whether a matching node was found, signaled via
+ *  the sync's outcome tag reports whether a matching node was found, signaled via
  *  @c sync->done. A successful post increments the reference count on @p sync
  *  with @c duct_share.
  *
  *  @return false on error — caller retains sole hold on @p sync.
  */
-duct_nonnull(3) bool
-duct_io_post_listener_close(unsigned io_id, duct_sock_t fd, duct_listener_sync_t *sync);
+duct_nonnull(4) bool
+duct_io_post_listener_close(unsigned io_id, duct_sock_t fd, uint64_t gen,
+                            duct_listener_sync_t *sync);
 
 /** @brief Send @p n already wire-packed @c x_udp_shared datagrams to
  *  @p listener's socket in as few syscalls as the platform allows.
@@ -768,22 +772,8 @@ duct_io_dgram_shared_rx_slots(duct_listener_t *listener);
 duct_nonnull(1) bool
 duct_io_dgram_shared_needs_lane_tx(duct_listener_t *listener);
 
-/** @brief Resolve @p listener's TX slot pools, the pair a worker stages its sends into.
- *  Index 0 is the small class and index 1 the large one, @c duct_x_slot_take choosing by size. Keeps
- *  the listener's layout private to the io module.
- *  @return The pair, @c nullptr for a listener without TX slot pools.
- */
-duct_nonnull(1) duct_x_slot_pool_t *
-duct_io_dgram_shared_tx_slots(duct_listener_t *listener);
-
-/** @brief Test whether @p listener's socket is registered for RIO sends.
- *  True once its io backend armed the RIO send state: the socket then serves RIO
- *  calls alone, a worker's direct grouped send on it would report the bytes taken
- *  and lose them, and every entry stages into the lane for the io thread's
- *  registered-slot send instead.
- */
-duct_nonnull(1) bool
-duct_io_dgram_shared_rio_tx(duct_listener_t *listener);
+/* Settle a completed/dropped shared-dgram outbox entry: clear session stage gate and bump done frontier. */
+void duct_io_dgram_tx_settle(uint64_t h_word, uint32_t done_d);
 
 /** @} */
 
@@ -809,6 +799,7 @@ typedef struct {
     duct_conn_intent_kind_t kind;
     const duct_proto_t     *proto;    /**< Wire bound on success; error-routing
                                         *  proto for a session dial. */
+    const duct_wire_t      *leg_wire; /* Optional per-leg wire override; nullptr inherits proto wire. */
     duct_xport_t             xport;   /**< Dial target kind: x_tcp, x_udp_peer
                                         *  or x_local. */
     uint32_t                 egress_if; /**< Index of the interface the dial's

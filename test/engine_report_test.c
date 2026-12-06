@@ -19,8 +19,10 @@
 #include <string.h>
 
 static constexpr char report_path[] = "engine_report_test.out";
-/** @brief Bytes of the stamp duct_log puts ahead of a line, its blank included. */
-static constexpr size_t stamp_len = 24u;
+/** @brief Columns ahead of the message of a line: the RFC stamp, the tag field and the level word. */
+static constexpr size_t stamp_len = 42u;
+/** @brief Column the bracketed tag field opens at, right after the stamp. */
+static constexpr size_t tag_at = 20u;
 
 /** @brief Print a stopped engine's counters to a file and read the lines back.
  *  @return the text of the first failed check, nullptr when all hold. */
@@ -57,20 +59,20 @@ static const char *sc_print(void)
 
     unsigned lines = 0u;
     for (char *line = text; *line;) {
-        if (strlen(line) < stamp_len + 5u || line[stamp_len - 1u] != ' ' || strncmp(line + stamp_len, "tag: ", 5u) != 0)
-            return "a line does not lead with the stamp and the tag";
+        if (strlen(line) < stamp_len + 5u || line[stamp_len - 1u] != ' ' || strncmp(line + tag_at, "[tag]", 5u) != 0)
+            return "a line does not lead with the stamp, the tag field and the level word";
         ++lines;
         char *end = strchr(line, '\n');
         line = end ? end + 1 : line + strlen(line);
     }
-    if (!strstr(text, "tag: conn pool refused="))
+    if (!strstr(text, "conn pool refused="))
         return "the pool line is missing";
     if (!counted)
-        return lines == 2u && strstr(text, "tag: engine stats compiled out\n")
+        return lines == 2u && strstr(text, "engine stats compiled out\n")
              ? nullptr : "a build without counters did not say so in one line";
     static const char *const leaders[] = {
-        "tag: fastpath ", "tag: offload ", "tag: train flush ",
-        "tag: tcp ", "tag: drops ", "tag: backpressure ",
+        "fastpath ", "offload ", "train flush ",
+        "tcp ", "drops ", "backpressure ",
     };
     for (unsigned i = 0u; i < sizeof leaders / sizeof leaders[0]; ++i)
         if (!strstr(text, leaders[i]))

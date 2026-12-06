@@ -52,6 +52,9 @@ static_assert(sizeof(duct_send_flags_t) == sizeof(uint8_t),
 static constexpr duct_conn_id_t   duct_conn_id_same   = UINT32_MAX;
 static constexpr duct_stream_id_t duct_stream_id_same = UINT32_MAX;
 
+/** Maximum simultaneous live keyed timers per session (`control.timer.key`). */
+static constexpr unsigned duct_session_max_timer_keys = 8u;
+
 /** @brief Close target: nothing, the whole session, or one leg. */
 typedef enum duct_close_target : uint8_t {
     close_target_none    = 0,
@@ -185,6 +188,9 @@ typedef struct duct_response {
      * author's. */
     struct {
         duct_stream_op_t    stream_op;          /**< Stream op: none, fin, or reset control frame. */
+        duct_rx_op_t        rx;                 /**< rx_op_none / pause / resume. */
+        duct_close_target_t close_target;       /**< none / session / conn. */
+        duct_close_reason_t close_reason;
         duct_stream_id_t    stream_op_stream_id; /**< target stream for stream_op. */
         duct_conn_id_t      stream_op_conn_id;   /**< Multi-conn: leg for stream_op's FIN/RST frame.
                                                    *   duct_conn_id_same (the default, see
@@ -201,47 +207,49 @@ typedef struct duct_response {
                                          *   room included. Its pointers name
                                          *   storage that outlives the callback, a
                                          *   callback-local not qualifying. */
-            duct_leg_kind_t  kind;         /**< none / accept (no-op) / inter / connect. */
-            duct_conn_id_t   conn_id;      /**< target slot for leg_kind_inter / leg_kind_connect. */
-            const char      *connect_addr; /**< "host:port" / "[ipv6]:port" a
-                                             *   connect kind dials. */
-            duct_view_u8    tx_prefix;    /**< Cleartext bytes the leg leads
-                                             *   with on a sealed wire. A
-                                             *   datagram leg leads every PDU
-                                             *   with them at its wire's
-                                             *   tx_prefix_len, until
-                                             *   @c duct_conn_set_tx_prefix
-                                             *   replaces them; a stream leg
-                                             *   writes them once, ahead of its
-                                             *   first PDU. Both precede message
-                                             *   1, which the engine's start()
-                                             *   emits before any callback.
-                                             *   Copied during apply, more than
-                                             *   @c duct_seal_prefix_max bytes
-                                             *   starting no dial, and carried
-                                             *   with this dial alone to the
-                                             *   codec of the conn it opens; a
-                                             *   leg whose codec cannot take
-                                             *   them is refused at its join.
-                                             *   Empty for none. */
-            const char      *tcp_congestion; /**< Congestion control a
-                                               *   leg_kind_connect dial's
-                                               *   socket asks for by name,
-                                               *   under the rules of the
-                                               *   protocol's @c tcp_congestion,
-                                               *   which @c nullptr or empty
-                                               *   takes. Copied during apply, a
-                                               *   name of
-                                               *   @c duct_tcp_cc_name_max bytes
-                                               *   or more starting no dial. */
-            uint32_t         egress_if; /**< Index of the interface a
-                                          *   connect kind's socket is bound
-                                          *   to before it connects. 0 binds
-                                          *   none and leaves the choice to
-                                          *   routing; an index no interface
-                                          *   holds fails the dial through
-                                          *   @c on_error with @c rc_fatal.
-                                          *   Read during apply. */
+            duct_leg_kind_t    kind;         /**< none / accept (no-op) / inter / connect. */
+            duct_conn_id_t     conn_id;      /**< target slot for leg_kind_inter / leg_kind_connect. */
+            const char        *connect_addr; /**< "host:port" / "[ipv6]:port" a
+                                               *   connect kind dials. */
+            duct_view_u8       tx_prefix;    /**< Cleartext bytes the leg leads
+                                               *   with on a sealed wire. A
+                                               *   datagram leg leads every PDU
+                                               *   with them at its wire's
+                                               *   tx_prefix_len, until
+                                               *   @c duct_conn_set_tx_prefix
+                                               *   replaces them; a stream leg
+                                               *   writes them once, ahead of its
+                                               *   first PDU. Both precede message
+                                               *   1, which the engine's start()
+                                               *   emits before any callback.
+                                               *   Copied during apply, more than
+                                               *   @c duct_seal_prefix_max bytes
+                                               *   starting no dial, and carried
+                                               *   with this dial alone to the
+                                               *   codec of the conn it opens; a
+                                               *   leg whose codec cannot take
+                                               *   them is refused at its join.
+                                               *   Empty for none. */
+            const char        *tcp_congestion; /**< Congestion control a
+                                                 *   leg_kind_connect dial's
+                                                 *   socket asks for by name,
+                                                 *   under the rules of the
+                                                 *   protocol's @c tcp_congestion,
+                                                 *   which @c nullptr or empty
+                                                 *   takes. Copied during apply, a
+                                                 *   name of
+                                                 *   @c duct_tcp_cc_name_max bytes
+                                                 *   or more starting no dial. */
+            uint32_t           egress_if;    /**< Index of the interface a
+                                               *   connect kind's socket is bound
+                                               *   to before it connects. 0 binds
+                                               *   none and leaves the choice to
+                                               *   routing; an index no interface
+                                               *   holds fails the dial through
+                                               *   @c on_error with @c rc_fatal.
+                                               *   Read during apply. */
+            const duct_wire_t *leg_wire; /* Borrowed for engine life; nullptr
+                                          * inherits session proto wire. */
         } open_leg;
         struct {                       /**< Timer start and cancel.
                                          *   A nonzero @c delay_ms starts a timer. A
@@ -260,22 +268,19 @@ typedef struct duct_response {
                                               *   A start under a key replaces the session's
                                               *   live timer of the same key, which never
                                               *   fires; a zero @c delay_ms cancels it and
-                                              *   starts nothing. Eight keys are live in a
-                                              *   session at most: a start with every slot
+                                              *   starts nothing. At most @ref duct_session_max_timer_keys
+                                              *   keys are live per session: a start with every slot
                                               *   taken is refused with a log line. A
                                               *   one-shot frees its key as it fires, a
                                               *   repeating timer when it is cancelled or
                                               *   replaced. */
         } timer;
-        duct_rx_op_t        rx;             /**< rx_op_none / pause / resume. */
-        duct_close_target_t close_target;   /**< none / session / conn. */
         duct_conn_id_t      close_conn_id;  /**< Leg to close under
                                               *   @c close_target_conn. A
                                               *   concrete slot: the field
                                               *   passes through as given, so
                                               *   @c duct_conn_id_same closes
                                               *   nothing. */
-        duct_close_reason_t close_reason;
     } control;
 } duct_response_t;
 
@@ -532,14 +537,19 @@ static_assert(sizeof(duct_resolve_mode_t) == sizeof(uint8_t),
  *         the fd on @c resolve_reject, and on @c resolve_retry answers the peer
  *         through @c duct_proto_cfg_t::preparse_reply first.
  */
-typedef duct_resolve_disposition_t (*duct_preparse_fn)(
+typedef struct duct_preparse_answer {
+    duct_resolve_disposition_t disp;
+    uint16_t                   lead;
+    duct_conn_id_t             conn_id;
+    uint64_t                   route_key;
+    duct_handle_t              tok;
+    void                      *user_ctx;
+} duct_preparse_answer_t;
+
+typedef duct_preparse_answer_t (*duct_preparse_fn)(
     void *ctx,
     const duct_peer_t *peer,
-    duct_view_u8 peek,
-    duct_handle_t *out_tok,
-    duct_conn_id_t *out_conn_id,
-    void **out_user_ctx,
-    size_t *out_lead);
+    duct_view_u8 peek);
 
 /** @brief Bytes to answer @p peer with before the engine acts on a resolve.
  *
@@ -853,6 +863,8 @@ duct_nonnull(1) duct_result_t duct_conn_set_tx_prefix(duct_session_t *s,
  *  @retval rc_invalid_arg    @p conn_id past the session's leg count.
  *  @retval rc_invalid_order  No leg there, a leg already closing, or a socket
  *                            the kernel names no path for.
+ *  @retval rc_again          A @ref duct_conn_hop_dgram swap is in flight on
+ *                            the leg: its socket is changing under the call.
  *  @retval rc_not_supported  A leg with no connected socket: a shared datagram
  *                            leg, a packet fd, a device.
  */
@@ -872,6 +884,8 @@ duct_nonnull(1, 3) duct_result_t duct_conn_path_mtu(duct_session_t *s,
  *  @retval rc_invalid_arg    @p conn_id past the session's leg count.
  *  @retval rc_invalid_order  No leg there, a leg already closing, or a socket
  *                            the kernel names no address for.
+ *  @retval rc_again          A @ref duct_conn_hop_dgram swap is in flight on
+ *                            the leg: its socket is changing under the call.
  *  @retval rc_not_supported  Any other leg: an attached fd, a packet fd, a
  *                            device.
  */
@@ -899,7 +913,7 @@ duct_nonnull(1) duct_result_t duct_conn_addrs(duct_session_t *s, duct_conn_id_t 
  *  @retval rc_invalid_arg    Bad arguments or unparsable @p addr literal.
  *  @retval rc_invalid_order  No live leg there, wrong thread, or leg closing.
  *  @retval rc_again          Another hop is already in flight on this leg.
- *  @retval rc_not_supported  Leg is not @c x_udp_peer, or IOCP backend.
+ *  @retval rc_not_supported  Leg is not @c x_udp_peer.
  *  @retval rc_fatal / rc_no_memory  Socket open/connect or message allocation failed.
  */
 duct_nonnull(1) duct_result_t duct_conn_hop_dgram(duct_session_t *s,
@@ -1308,6 +1322,11 @@ typedef duct_result_t (*duct_send_done_fn)(duct_session_t *s,
                                            duct_response_t *out,
                                            void *proto_state);
 
+/* Graceful protocol-disable callback fired once per live session before closing. */
+typedef void (*duct_proto_shutdown_fn)(duct_session_t *s,
+                                       duct_response_t *out,
+                                       void *proto_state);
+
 /* Protocol config */
 
 /** @brief Protocol capability flags. */
@@ -1410,9 +1429,10 @@ typedef struct duct_proto_cfg {
     void (*destroy_state)(duct_session_t *s, void *ctx, void *state);        /**< Release @c proto_state on session teardown. */
 
     /* Session lifecycle. */
-    duct_session_open_fn  on_session_open;  /**< Session established; conn 0 is live. */
-    duct_session_close_fn on_session_close; /**< Terminal session close. */
-    duct_error_fn         on_error;         /**< Transport or runtime error. */
+    duct_session_open_fn   on_session_open;  /**< Session established; conn 0 is live. */
+    duct_session_close_fn  on_session_close; /**< Terminal session close. */
+    duct_proto_shutdown_fn on_shutdown;
+    duct_error_fn          on_error;         /**< Transport or runtime error. */
     duct_send_done_fn     on_send_done;     /**< Pack/enqueue completion for @c fl_send_done responses. */
     duct_timer_fn         on_timer;         /**< Timer fire (keepalive / idle / re-arm); null = no timers. */
     duct_proto_work_fn    on_work;          /**< Worker tour outside a session; null = none. */
@@ -1423,6 +1443,7 @@ typedef struct duct_proto_cfg {
     duct_resolve_mode_t   preparse_mode;    /**< sync / async; ignored when @c preparse is null. */
     void                 *preparse_ctx;     /**< Borrowed; passed to @c preparse (e.g. peer→token map). */
     duct_preparse_reply_fn preparse_reply; /**< Answers a @c resolve_retry, a stream's @c resolve_new ahead of the session's first byte, and a @c resolve_hold the engine waits on; null sends nothing. */
+    uint64_t              route_key;
     duct_conn_join_fn     on_conn_join;     /**< New leg attached to an existing session; null = silent join. */
     duct_conn_lost_fn     on_conn_lost;     /**< Leg detached, any reason; null = silent loss. */
     duct_peer_auth_fn     on_peer_auth;     /**< Sealed leg's peer named; null = silent. */
@@ -1509,6 +1530,29 @@ duct_admit_slots(const duct_proto_cfg_t *cfg)
             ? admit_reserve_with_push : admit_reserve_response;
 }
 
+struct duct_proto_off_waiter;
+
+typedef void (*duct_proto_off_fn)(duct_proto_t *proto, void *ctx);
+
+/** @brief Runtime-owned lifecycle node of a protocol.
+ *
+ *  The hold word and the off-waiter stack live behind this pointer so a
+ *  borrowed @c const @c duct_proto_t handle can hold and release the
+ *  protocol without casting away const. @c owner names the node's own
+ *  protocol for the off callbacks, which re-enable it. Never written by
+ *  callers; @c duct_proto_create embeds the node in the protocol's own
+ *  allocation.
+ */
+typedef struct duct_proto_rt {
+    /** Hold word: the top byte is the proto state, the low bits count
+     *  outstanding @c duct_proto_post holds. A protocol with outstanding
+     *  holds must not be destroyed. */
+    uint64_t _Atomic life;
+    /* Lock-free Treiber stack of waiter nodes drained once life reaches off/0. */
+    struct duct_proto_off_waiter * _Atomic off_waiters;
+    struct duct_proto *owner;
+} duct_proto_rt_t;
+
 /** @brief Protocol handle — the config, borrowed pointers and all, by value.
  *
  *  Completed here (public) so the runtime and worker can read callbacks and
@@ -1529,10 +1573,9 @@ struct duct_proto {
      *  runtime state the author never sets.
      */
     size_t admit_need[2];
-    /** Hold word owned by the runtime: the top byte is the proto state, the low
-     *  bits count outstanding @c duct_proto_post holds. Never written by
-     *  callers; a protocol with outstanding holds must not be destroyed. */
-    uint64_t _Atomic life;
+    /** Runtime-owned lifecycle node of this protocol's own allocation;
+     *  never written by callers. */
+    duct_proto_rt_t *rt;
 };
 
 /** @brief Borrow the live config off a protocol handle. */
@@ -1581,6 +1624,16 @@ duct_proto_t *duct_proto_create_owning(duct_proto_cfg_t *cfg, duct_wire_t *wire)
  *  @c duct_proto_create are caller-owned and not released here.
  */
 void duct_proto_destroy(duct_proto_t *proto);
+
+[[nodiscard]] duct_result_t duct_proto_drain(duct_engine_t *e, duct_proto_t *proto,
+                                             duct_proto_off_fn done, void *ctx);
+
+[[nodiscard]] duct_result_t duct_proto_disable(duct_engine_t *e, duct_proto_t *proto,
+                                               duct_close_reason_t reason,
+                                               duct_proto_off_fn done, void *ctx);
+
+[[nodiscard]] duct_result_t duct_proto_enable(duct_engine_t *e, duct_proto_t *proto,
+                                              const duct_proto_cfg_t *cfg);
 
 /** @brief Build a stream protocol with the built-in length-prefix wire layer.
  *

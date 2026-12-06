@@ -36,6 +36,7 @@ typedef struct duct_worker_rt {
              rx_resume_post, /**< s_rx_ack posted the read resume on its
                               *  crossing edge over the armed target. */
              commit_internal, /**< s_commit_response returned commit_internal. */
+             unseal_refused, /**< A datagram whose unseal failed or held no whole inner frame. */
              retry_saved,     /**< Successful emit/frame/timer retry save (s_retry_*_save). */
              dgram_shared_tx_drop, /**< x_udp_shared response dropped: its listener's
                                         dgram_tx_outbox lane was full. */

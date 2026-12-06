@@ -18,14 +18,23 @@
  *  logger to take every line, whole, in place of the stream while it stands, a later one
  *  to take over, a finished one that is no longer installed to leave the installed one
  *  alone, a logger with no write function to be ignored, and the stream to take the lines
- *  again once the last logger is finished. A host that gives no temporary
+ *  again once the last logger is finished. @c sc_concurrent expects lines written at once by
+ *  the engine's workers and by hand-off threads to come out whole, none lost, repeated or out
+ *  of order, one writer's lines never joined to another's, and every write and flush of the
+ *  logger to happen on a worker thread. A host that gives no temporary
  *  file skips the stream checks with a note and passes.
  */
 
 #include "duct_core.h"
+#include "duct.h"
+#include "duct_log.h"
+#include "duct_ticks.h"
+#include "test_helpers.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -45,21 +54,41 @@ static constexpr long long log_jitter_ms = 2;
 /** @brief Whether the host gave a temporary file; a note when it did not. */
 static bool g_skipped;
 
+/** RFC month names of the stamp, index = the number of the month minus one. */
+static constexpr char stamp_months[12][4] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+};
+
+/** @brief Columns of the RFC stamp and of the level word a plain sink writes after it. */
+enum : size_t {
+    stamp_rfc_len  = 19u, /**< @c "Dec 02 14:44:46.724", the blank of the caller after it. */
+    stamp_lvl_cols = 6u,  /**< The level word over five columns and its blank. */
+};
+
 /** @brief Parse the stamp at the head of @p line.
+ *  The RFC stamp carries no year; the run's own year stands in, the tests read the
+ *  stamps on the thread that wrote them. The message offset walks past the level
+ *  word every plain-sink line carries.
  *  @return the offset of the message, 0 when the line does not open with a stamp or names a time that does not exist.
  */
 static size_t stamp_of(const char *line, time_t *when)
 {
-    int year, month, day, hour, minute, second, milli, used = 0;
-    if (sscanf(line, "%4d-%2d-%2d %2d:%2d:%2d.%3d%n", &year, &month, &day, &hour, &minute, &second, &milli,
-               &used) != 7 || used != 23 || line[used] != ' ')
+    char month_name[4] = {};
+    int day, hour, minute, second, milli, used = 0;
+    if (sscanf(line, "%3[A-Za-z]%2d %2d:%2d:%2d.%3d%n", month_name, &day, &hour, &minute, &second, &milli,
+               &used) != 6 || used != 19 || line[used] != ' ')
         return 0u;
-    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 61)
+    int month = 0;
+    while (month < 12 && memcmp(stamp_months[month], month_name, 3u) != 0)
+        ++month;
+    if (month == 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 61)
         return 0u;
-    struct tm tm = { .tm_year = year - 1900, .tm_mon = month - 1, .tm_mday = day, .tm_hour = hour,
-                     .tm_min = minute, .tm_sec = second, .tm_isdst = -1 };
+    time_t now = time(nullptr);
+    struct tm tm = { .tm_year = localtime(&now)->tm_year, .tm_mon = month, .tm_mday = day,
+                     .tm_hour = hour, .tm_min = minute, .tm_sec = second, .tm_isdst = -1 };
     *when = mktime(&tm);
-    return (size_t)used + 1u;
+    return stamp_rfc_len + 1u + stamp_lvl_cols;
 }
 
 static const char *sc_line(void)
@@ -70,8 +99,8 @@ static const char *sc_line(void)
         return nullptr;
     }
     time_t before = time(nullptr);
-    duct_log(out, "port %u of %s", 4433u, "the server");
-    duct_log(out, "%s", "");
+    duct_log(out, nullptr, duct_log_lvl_info, "port %u of %s", 4433u, "the server");
+    duct_log(out, nullptr, duct_log_lvl_info, "%s", "");
     time_t after = time(nullptr);
     rewind(out);
     char first[log_cap],
@@ -101,7 +130,7 @@ static const char *sc_burst(void)
     }
     time_t before = time(nullptr);
     for (unsigned n = 0u; n < log_burst; ++n)
-        duct_log(out, "n%u", n);
+        duct_log(out, nullptr, duct_log_lvl_info, "n%u", n);
     time_t after = time(nullptr);
     rewind(out);
     char line[log_cap];
@@ -112,7 +141,7 @@ static const char *sc_burst(void)
         time_t when = 0;
         size_t at = stamp_of(line, &when);
         unsigned n = 0u;
-        long long ms = (long long)when * 1000 + (line[20] - '0') * 100 + (line[21] - '0') * 10 + (line[22] - '0');
+        long long ms = (long long)when * 1000 + (line[16] - '0') * 100 + (line[17] - '0') * 10 + (line[18] - '0');
         if (!at || sscanf(line + at, "n%u", &n) != 1 || n != total)
             err = "a line of a burst is not whole or out of order";
         else if (when < before - 1 || when > after + 1)
@@ -138,8 +167,8 @@ static const char *sc_truncate(void)
     char big[3000];
     memset(big, 'x', sizeof big - 1u);
     big[sizeof big - 1u] = '\0';
-    duct_log(out, "%s", big);
-    duct_log(out, "after %d", 7);
+    duct_log(out, nullptr, duct_log_lvl_info, "%s", big);
+    duct_log(out, nullptr, duct_log_lvl_info, "after %d", 7);
     rewind(out);
     char cut[4 * log_cap],
          next[log_cap];
@@ -161,7 +190,7 @@ static void *writer(void *arg)
     FILE *out = ((void **)arg)[0];
     unsigned id = (unsigned)(uintptr_t)((void **)arg)[1];
     for (unsigned n = 0u; n < log_lines; ++n)
-        duct_log(out, "t%u n%u", id, n);
+        duct_log(out, nullptr, duct_log_lvl_info, "t%u n%u", id, n);
     return nullptr;
 }
 
@@ -216,6 +245,49 @@ static const char *sc_localtime(void)
     expect(duct_localtime(1'700'000'000, &tm), "a plain time does not convert");
     expect(tm.tm_year == 123, "a time of November 2023 is not in the year 2023");
     expect(!duct_localtime(INT64_MAX, &tm), "a time past the platform's range converts");
+    return nullptr;
+}
+
+/** @brief Columns the RFC stamp, the tag field and the level word of a plain sink take. */
+enum : size_t {
+    tag_stamp_cols  = 20u, /**< The stamp and its blank. */
+    tag_field_cols  = 16u, /**< The bracketed tag, the pad after the closing bracket in. */
+    tag_lvl_cols    = 6u,  /**< The level word over five columns and its blank. */
+};
+
+static const char *sc_tag(void)
+{
+    FILE *out = tmpfile();
+    if (!out) {
+        g_skipped = true;
+        return nullptr;
+    }
+    duct_log(out, "ductun-client", duct_log_lvl_info, "netgen %u begins", 7u);
+    duct_log(out, "duct", duct_log_lvl_dbg, "tiny");
+    duct_log(out, nullptr, duct_log_lvl_info, "no tag at all");
+    rewind(out);
+    char wide[log_cap],
+         narrow[log_cap],
+         plain[log_cap];
+    bool read = fgets(wide, sizeof wide, out) && fgets(narrow, sizeof narrow, out)
+             && fgets(plain, sizeof plain, out);
+    fclose(out);
+    expect(read, "the tagged lines do not read back");
+    constexpr size_t body_at = tag_stamp_cols + tag_field_cols + tag_lvl_cols;
+    time_t when = 0;
+    expect(stamp_of(wide, &when) != 0u, "a tagged line does not open with the stamp");
+    expect(memcmp(wide + tag_stamp_cols, "[ductun-client] ", tag_field_cols) == 0,
+           "the tag is not bracketed and padded to its field");
+    expect(memcmp(wide + tag_stamp_cols + tag_field_cols, "INFO ", 5u) == 0 && wide[body_at - 1u] == ' ',
+           "the level word does not follow the tag field");
+    expect(strcmp(wide + body_at, "netgen 7 begins\n") == 0, "the tagged message is not the one formatted");
+    expect(memcmp(narrow + tag_stamp_cols, "[duct]          ", tag_field_cols) == 0
+           && strcmp(narrow + body_at, "tiny\n") == 0,
+           "a short tag does not hold its field");
+    time_t bare = 0;
+    size_t at = stamp_of(plain, &bare);
+    expect(at && strcmp(plain + at, "no tag at all\n") == 0,
+           "a line without a tag does not read as before");
     return nullptr;
 }
 
@@ -275,16 +347,16 @@ static const char *sc_logger(void)
                   later = { .write = taken_write, .ctx = &later_got },
                   mute = {};
     duct_logger_init(&mute);
-    duct_log(out, "no write function");
+    duct_log(out, nullptr, duct_log_lvl_info, "no write function");
     duct_logger_init(&logger);
-    duct_log(out, "to the logger %d", 1);
+    duct_log(out, nullptr, duct_log_lvl_info, "to the logger %d", 1);
     duct_log_err(out, 2, "and again");
     duct_logger_init(&later);
-    duct_log(out, "to the later logger");
+    duct_log(out, nullptr, duct_log_lvl_info, "to the later logger");
     duct_logger_fini(&logger);
-    duct_log(out, "still the later one");
+    duct_log(out, nullptr, duct_log_lvl_info, "still the later one");
     duct_logger_fini(&later);
-    duct_log(out, "to the stream");
+    duct_log(out, nullptr, duct_log_lvl_info, "to the stream");
     rewind(out);
     char first[log_cap],
          second[log_cap],
@@ -307,6 +379,255 @@ static const char *sc_logger(void)
     return nullptr;
 }
 
+/** @brief Workers the engine runs and threads that write the hand-off way, at once. */
+static constexpr unsigned log_workers  = 4u;
+static constexpr unsigned log_hands    = 2u;
+/** @brief Milliseconds the concurrent check waits for the last lines to land. */
+static constexpr unsigned log_wait_ms  = 5000u;
+
+/** @brief Rows of the concurrent tally: a worker's lines at 0, a hand-off thread's at 1. */
+enum : unsigned { batch_worker = 0u, batch_hand = 1u, batch_kinds = 2u };
+
+/** @brief What the concurrent tally counts: the tagged lines, the anomalies, the writes off a worker, the flushes and each writer's lines seen. */
+typedef struct {
+    atomic_uint     lines;      /**< Tagged lines taken. */
+    atomic_ullong   bad;        /**< Lines repeated, out of order where order holds, or a writer's lines joined to another's. */
+    atomic_ullong   off_worker; /**< Write calls made off a worker thread. */
+    atomic_ullong   flushes;    /**< Flush calls of the logger. */
+    atomic_ullong   runs;       /**< Posted worker writers that ran. */
+    pthread_mutex_t lock;       /**< Guards the tally of lines. */
+    unsigned        last[log_workers]; /**< Last sequence of a worker's writer, UINT_MAX before its first line. */
+    bool            seen[batch_kinds][log_workers][log_lines]; /**< Whether a writer's line of a sequence came out. */
+} batch_t;
+
+/** @brief Streams the concurrent writers take, one each. */
+static FILE *s_batch_out[log_workers + log_hands];
+
+/** @brief The concurrent tally. */
+static batch_t got;
+
+static void batch_write(void *ctx, FILE *, const char *lines, size_t len)
+{
+    auto got = (batch_t *)ctx;
+    if (duct_worker_self() == duct_worker_none)
+        duct_atomic_fetch(add, &got->off_worker, 1ull, relaxed);
+    unsigned kind0 = UINT_MAX, id0 = 0u;
+    for (size_t at = 0u; at < len;) {
+        const char *line = lines + at;
+        const char *stop = (const char *)memchr(line, '\n', len - at);
+        size_t wide = stop ? (size_t)(stop - line) : len - at;
+        at += wide + 1u;
+        unsigned id, seq, kind;
+        if (wide > 26u && sscanf(line + 26u, "w%u n%u", &id, &seq) == 2)
+            kind = batch_worker;
+        else if (wide > 26u && sscanf(line + 26u, "h%u n%u", &id, &seq) == 2)
+            kind = batch_hand;
+        else
+            continue;
+        if (kind0 == UINT_MAX) {
+            kind0 = kind;
+            id0 = id;
+        } else if (kind0 != kind || id0 != id)
+            duct_atomic_fetch(add, &got->bad, 1ull, relaxed);
+        pthread_mutex_lock(&got->lock);
+        if (kind == batch_worker) {
+            unsigned prev = got->last[id];
+            if (prev == UINT_MAX ? seq != 0u : seq != prev + 1u)
+                duct_atomic_fetch(add, &got->bad, 1ull, relaxed);
+            got->last[id] = seq;
+        }
+        if (got->seen[kind][id][seq])
+            duct_atomic_fetch(add, &got->bad, 1ull, relaxed);
+        got->seen[kind][id][seq] = true;
+        pthread_mutex_unlock(&got->lock);
+        duct_atomic_fetch(add, &got->lines, 1u, release);
+    }
+}
+
+static void batch_flush(void *ctx)
+{
+    duct_atomic_fetch(add, &((batch_t *)ctx)->flushes, 1ull, relaxed);
+}
+
+static void work_writer(duct_engine_t *, unsigned, void *ctx)
+{
+    duct_atomic_fetch(add, &got.runs, 1ull, relaxed);
+    unsigned at = (unsigned)(uintptr_t)ctx;
+    for (unsigned n = 0u; n < log_lines; ++n)
+        duct_log(s_batch_out[at], nullptr, duct_log_lvl_info, "w%u n%u", at, n);
+}
+
+static void *hand_writer(void *ctx)
+{
+    unsigned at = (unsigned)(uintptr_t)ctx;
+    duct_log_way(duct_log_way_handoff);
+    for (unsigned n = 0u; n < log_lines; ++n)
+        duct_log(s_batch_out[log_workers + at], nullptr, duct_log_lvl_info, "h%u n%u", at, n);
+    duct_log_way(duct_log_way_now);
+    return nullptr;
+}
+
+static const char *sc_concurrent(void)
+{
+    memset(got.last, 0xff, sizeof got.last);
+    expect(pthread_mutex_init(&got.lock, nullptr) == 0, "the tally's lock does not open");
+    unsigned outs = 0u;
+    for (; outs < log_workers + log_hands && (s_batch_out[outs] = tmpfile()); ++outs) {}
+    if (outs != log_workers + log_hands) {
+        g_skipped = true;
+        while (outs--)
+            fclose(s_batch_out[outs]);
+        pthread_mutex_destroy(&got.lock);
+        return nullptr;
+    }
+    auto engine = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1u, .workers = log_workers });
+    expect(engine, "the engine does not launch");
+    const duct_logger_t logger = { .write = batch_write, .flush = batch_flush, .ctx = &got };
+    duct_logger_init(&logger);
+    for (unsigned i = 0u; i < log_workers; ++i)
+        expect(duct_worker_post_work(i, engine, work_writer, (void *)(uintptr_t)i) == rc_ok, "a worker's writing is not posted");
+    pthread_t hands[log_hands];
+    unsigned started = 0u;
+    for (; started < log_hands; ++started)
+        if (pthread_create(&hands[started], nullptr, hand_writer, (void *)(uintptr_t)started) != 0)
+            break;
+    for (unsigned i = 0u; i < started; ++i)
+        pthread_join(hands[i], nullptr);
+    expect(started == log_hands, "a hand-off thread does not start");
+    unsigned waited = 0u;
+    while (duct_atomic_load(&got.lines, acquire) < (log_workers + log_hands) * log_lines && waited < log_wait_ms) {
+        th_sleep_ms(5u);
+        waited += 5u;
+    }
+    expect(duct_atomic_load(&got.lines, acquire) == (log_workers + log_hands) * log_lines, "a line written at once is lost");
+    expect(duct_atomic_load(&got.off_worker, relaxed) == 0u, "the logger wrote off a worker thread");
+    expect(duct_atomic_load(&got.bad, relaxed) == 0u, "lines written at once came out twice, out of order or with a writer's lines joined to another's");
+    expect(duct_atomic_load(&got.runs, relaxed) == log_workers, "a posted worker writer did not run");
+    for (unsigned i = 0u; i < log_workers; ++i)
+        expect(got.last[i] == log_lines - 1u, "a worker's lines did not all come out in order");
+    for (unsigned k = 0u; k < batch_kinds; ++k)
+        for (unsigned i = 0u; i < (k == batch_worker ? log_workers : log_hands); ++i)
+            for (unsigned n = 0u; n < log_lines; ++n)
+                expect(got.seen[k][i][n], "a line written at once is lost");
+    expect(duct_atomic_load(&got.flushes, relaxed) != 0u, "the logger was never flushed");
+    duct_logger_fini(&logger);
+    expect(duct_engine_stop(engine) == rc_ok, "the engine does not stop");
+    duct_engine_destroy(engine);
+    for (unsigned i = 0u; i < log_workers + log_hands; ++i)
+        fclose(s_batch_out[i]);
+    pthread_mutex_destroy(&got.lock);
+    return nullptr;
+}
+
+/** @brief Calls the bench warms up with and times per way. */
+static constexpr unsigned bench_warm  = 500u;
+static constexpr unsigned bench_calls = 10000u;
+
+/** @brief Nanoseconds of one call, the bench's samples, reused per way. */
+static uint32_t bench_samples[bench_calls];
+
+/** @brief Stream the bench's calls take. */
+static FILE *s_bench_out;
+
+/** @brief Median and min the worker's bench answers, and the flag it sets. */
+static uint32_t s_bench_cell,
+                s_bench_cell_min;
+static atomic_uint s_bench_done;
+
+static int bench_cmp(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static uint32_t bench_median(void)
+{
+    qsort(bench_samples, bench_calls, sizeof bench_samples[0], bench_cmp);
+    return bench_samples[bench_calls / 2u];
+}
+
+static uint32_t bench_time(atomic_uint *done)
+{
+    for (unsigned n = 0u; n < bench_warm; ++n)
+        duct_log(s_bench_out, nullptr, duct_log_lvl_info, "bench warm %u", n);
+    for (unsigned n = 0u; n < bench_calls; ++n) {
+        uint64_t at = duct_ticks_mono_ns();
+        duct_log(s_bench_out, nullptr, duct_log_lvl_info, "bench %u", n);
+        bench_samples[n] = (uint32_t)(duct_ticks_mono_ns() - at);
+    }
+    uint32_t med = bench_median();
+    if (!done)
+        return med;
+    s_bench_cell = med;
+    s_bench_cell_min = bench_samples[0];
+    duct_atomic_store(done, 1u, release);
+    return med;
+}
+
+static void *bench_hand(void *ctx)
+{
+    duct_log_way(duct_log_way_handoff);
+    bench_time(nullptr);
+    duct_log_way(duct_log_way_now);
+    return ctx;
+}
+
+static void bench_worker(duct_engine_t *, unsigned, void *ctx)
+{
+    bench_time((atomic_uint *)ctx);
+}
+
+static const char *sc_bench(void)
+{
+    s_bench_out = tmpfile();
+    if (!s_bench_out) {
+        g_skipped = true;
+        return nullptr;
+    }
+    auto engine = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1u, .workers = log_workers });
+    expect(engine, "the engine does not launch");
+
+    pthread_t hand;
+    expect(pthread_create(&hand, nullptr, bench_hand, nullptr) == 0, "the bench thread does not start");
+    pthread_join(hand, nullptr);
+    uint32_t hand_med = bench_median(), hand_min = bench_samples[0];
+
+    atomic_uint cell_done;
+    atomic_init(&cell_done, 0u);
+    expect(duct_worker_post_work(0u, engine, bench_worker, &cell_done) == rc_ok, "the worker's bench is not posted");
+    unsigned waited = 0u;
+    while (duct_atomic_load(&cell_done, acquire) == 0u && waited < log_wait_ms) {
+        th_sleep_ms(5u);
+        waited += 5u;
+    }
+    expect(duct_atomic_load(&cell_done, acquire) == 1u, "the worker's bench did not run");
+    uint32_t cell_med = s_bench_cell, cell_min = s_bench_cell_min;
+
+    bench_time(nullptr);
+    uint32_t now_med = bench_median(), now_min = bench_samples[0];
+
+    for (unsigned n = 0u; n < bench_warm; ++n) {
+        void *p = calloc(1u, 128u);
+        free(p);
+    }
+    for (unsigned n = 0u; n < bench_calls; ++n) {
+        uint64_t at = duct_ticks_mono_ns();
+        void *p = calloc(1u, 128u);
+        free(p);
+        bench_samples[n] = (uint32_t)(duct_ticks_mono_ns() - at);
+    }
+    uint32_t alloc_med = bench_median(), alloc_min = bench_samples[0];
+
+    printf("log: bench handoff %u/%uns cell %u/%uns now %u/%uns alloc %u/%uns (median/min of %u calls)\n",
+           hand_med, hand_min, cell_med, cell_min, now_med, now_min, alloc_med, alloc_min, bench_calls);
+
+    expect(duct_engine_stop(engine) == rc_ok, "the engine does not stop");
+    duct_engine_destroy(engine);
+    fclose(s_bench_out);
+    s_bench_out = nullptr;
+    return nullptr;
+}
+
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -320,13 +641,19 @@ int main(void)
     if (!err)
         err = sc_localtime();
     if (!err)
+        err = sc_tag();
+    if (!err)
         err = sc_error();
     if (!err)
         err = sc_logger();
+    if (!err)
+        err = sc_concurrent();
+    if (!err)
+        err = sc_bench();
     if (err) {
         fprintf(stderr, "log: %s\n", err);
         return 1;
     }
-    printf("log: OK (stamp, cut, threads, local time, error text, logger)%s\n", g_skipped ? "; stream checks skipped, no temporary file" : "");
+    printf("log: OK (stamp, cut, threads, local time, tag, error text, logger, concurrent)%s\n", g_skipped ? "; stream checks skipped, no temporary file" : "");
     return 0;
 }

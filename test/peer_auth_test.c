@@ -27,6 +27,7 @@
 #include "duct.h"
 #include "duct_noise.h"
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 #include <stdatomic.h>
 
@@ -230,12 +231,16 @@ static void s_reset(void)
  *  a sealed wire fires at all when no handshake follows it — nothing else in
  *  the session has run by then.
  */
-static const char *sc_silent(const duct_noise_keypair_t *srv_kp, duct_noise_pattern_t pattern)
+static const char *sc_silent(const duct_noise_static_slot_t *srv_slot,
+                             t_noise_handshake_t pattern)
 {
     s_reset();
-    duct_noise_cfg_t srv_cfg = {};
-    srv_cfg.suite.pattern = pattern;
-    srv_cfg.local_static = *srv_kp;
+    duct_noise_cfg_t srv_cfg = {
+        .n_static_slots = 1u,
+        .static_slots   = srv_slot,
+        .suite         = t_noise_suite(pattern, false),
+        .psk           = t_noise_psk(),
+    };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) return "io create failed";
@@ -271,17 +276,16 @@ static const char *sc_silent(const duct_noise_keypair_t *srv_kp, duct_noise_patt
 }
 
 static const char *sc_auth(duct_seal_framing_t framing,
-                           const duct_noise_keypair_t *srv_kp,
-                           const duct_noise_keypair_t *cli_kp,
-                           duct_noise_pattern_t pattern)
+                           const duct_noise_static_slot_t *srv_slot,
+                           const duct_noise_static_slot_t *cli_slot,
+                           t_noise_handshake_t pattern)
 {
     bool dgram = framing == seal_framing_datagram;
     s_reset();
-    duct_noise_cfg_t srv_cfg = {}, cli_cfg = {};
-    srv_cfg.suite.pattern = cli_cfg.suite.pattern = pattern;
-    srv_cfg.local_static = *srv_kp;
-    cli_cfg.local_static = *cli_kp;
-    memcpy(cli_cfg.remote_static_pub, srv_kp->pub, duct_noise_key_size);
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot,
+                                 .suite = t_noise_suite(pattern, dgram), .psk = t_noise_psk() },
+                     cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot,
+                                 .suite = t_noise_suite(pattern, dgram), .psk = t_noise_psk() };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) return "io create failed";
@@ -350,15 +354,30 @@ static const char *sc_auth(duct_seal_framing_t framing,
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
 
-    duct_noise_keypair_t srv_kp, cli_kp;
-    if (!duct_noise_keypair_generate(&srv_kp)
-        || !duct_noise_keypair_generate(&cli_kp)) {
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "peer_auth: keypair generation failed\n");
         return 1;
     }
-    memcpy(g_srv_pub, srv_kp.pub, sizeof g_srv_pub);
-    memcpy(g_cli_pub, cli_kp.pub, sizeof g_cli_pub);
+    memcpy(g_srv_pub, srv_pub, sizeof g_srv_pub);
+    memcpy(g_cli_pub, cli_pub, sizeof g_cli_pub);
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
 
     g_leg_wire = duct_wire_create_dgram_batch(0u, false);
     if (!g_leg_wire) {
@@ -366,17 +385,17 @@ int main(void)
         return 1;
     }
 
-    static const struct { duct_noise_pattern_t pattern; const char *name; } patterns[] = {
-        { noise_pattern_ikpsk2, "IKpsk2" },
-        { noise_pattern_xkpsk3, "XKpsk3" },
+    static const struct { t_noise_handshake_t pattern; const char *name; } patterns[] = {
+        { t_noise_ikpsk2, "IKpsk2" },
+        { t_noise_xkpsk3, "XKpsk3" },
     };
     int pass = 1;
     for (size_t i = 0u; i < sizeof patterns / sizeof patterns[0]; ++i) {
-        auto err = sc_auth(seal_framing_stream, &srv_kp, &cli_kp, patterns[i].pattern);
+        auto err = sc_auth(seal_framing_stream, &srv_slot, &cli_slot, patterns[i].pattern);
         if (err) { fprintf(stderr, "peer_auth: %s, stream: %s\n", patterns[i].name, err); pass = 0; }
-        err = sc_silent(&srv_kp, patterns[i].pattern);
+        err = sc_silent(&srv_slot, patterns[i].pattern);
         if (err) { fprintf(stderr, "peer_auth: %s, silent: %s\n", patterns[i].name, err); pass = 0; }
-        err = sc_auth(seal_framing_datagram, &srv_kp, &cli_kp, patterns[i].pattern);
+        err = sc_auth(seal_framing_datagram, &srv_slot, &cli_slot, patterns[i].pattern);
         if (err) { fprintf(stderr, "peer_auth: %s, datagram: %s\n", patterns[i].name, err); pass = 0; }
     }
 

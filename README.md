@@ -75,7 +75,7 @@ int main(void)
   * **Linux:** `epoll` (default) or `poll`.
   * **macOS / iOS:** `kqueue` (default) or `poll`.
   * **Windows:** `WSAPoll` (default), `IOCP`, or `WSAEventSelect` (via MSYS2 MinGW-w64 or Clang64).
-* **Rust Bindings:** Official FFI (`ductio-sys`) and idiomatic Rust interface (`ductio`) available in [`bindings/rust`](bindings/rust/README.md).
+* **Rust Bindings:** Official FFI (`duct_ffi`) and idiomatic Rust interface (`ductio`) available in [`bindings/rust`](bindings/rust/README.md).
 
 ## Prerequisites
 
@@ -128,7 +128,7 @@ Options can be customized via `-D<OPTION>=<VALUE>`:
 | `DUCT_BUILD_TESTS` | `ON` (top-level) | Build unit and integration tests |
 | `DUCT_BUILD_EXAMPLES` | `ON` (top-level) | Build runnable example programs |
 | `DUCT_BUILD_RUST_TESTS`| `OFF` (`ON` with Noise on native Linux/macOS) | Build and run Rust binding tests |
-| `DUCT_WITH_OPENSSL` | `OFF` | Enable OpenSSL TLS 1.3 engine |
+| `DUCT_WITH_OPENSSL` | `OFF` (`ON` with Noise) | Enable OpenSSL TLS 1.3 engine |
 | `DUCT_WITH_NOISE` | `OFF` | Enable Noise Protocol Framework engine |
 | `DUCT_EVENTS_MODEL` | Platform default | Event reactor backend (`epoll`, `kqueue`, `iocp`, `poll`, `wsaevent`) |
 | `DUCT_ENABLE_RUNTIME_STATS` | `OFF` | Compile internal performance and diagnostic counters |
@@ -165,7 +165,7 @@ src/              Core runtime implementation
 src/include/      Internal engine headers (WFQ, OLB, session table, codecs)
 os/               Platform reactor implementations (Linux, macOS, Windows)
 arch/             ISA-specific context switching routines
-bindings/rust/    Rust crate (ductio) and raw FFI bindings (ductio-sys)
+bindings/rust/    Rust crate (ductio) and raw FFI bindings (duct_ffi)
 examples/         Runnable example services
 test/             Unit and integration tests
 ```

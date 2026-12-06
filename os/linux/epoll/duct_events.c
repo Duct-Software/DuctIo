@@ -21,21 +21,19 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-/** Wait batch capacity. */
+/** @brief Events one @c epoll_wait call can return. */
 static constexpr unsigned events_max_batch = 64u;
 
-/** @brief This backend's own @c duct_events_env_t body — @c epoll
- *  instance + wake @c eventfd, heap-allocated on the owning I/O thread.
- */
+/** @brief epoll descriptor, wake @c eventfd and cancel hook of one I/O thread. */
 typedef struct duct_events_env {
-    void (*cancel_io)(duct_sock_t fd);
+    void (*cancel_io)(duct_events_env_t *env, duct_sock_t fd);
     int epoll_fd,
         wake_fd;
 } duct_events_env_t;
 
 /** @name Tag pack/unpack
- *  Bits 0-1 for tag kind; 2-63 for the caller's opaque payload —
- *  a heap pointer with its alignment-low bits zero or a packed word.
+ *  Bits 0-1 for the tag kind, 2-63 for the caller's payload.
+ *  A heap pointer stored here has its low alignment bits clear.
  *  @{
  */
 static constexpr uint64_t events_tag_mask  = 3u;
@@ -55,7 +53,10 @@ static inline void *s_tag_unpack(uint64_t word, duct_io_tag_t *kind)
 
 /** @} */
 
-/** @brief Translate @c epoll_events into @c duct_io_ev_flags_t. */
+/** @brief epoll event bits as @c duct_io_ev_flags_t.
+ *  @return @c io_ev_read, @c io_ev_write, @c io_ev_error and @c io_ev_hup for
+ *          @c EPOLLIN, @c EPOLLOUT, @c EPOLLERR and @c EPOLLHUP.
+ */
 static inline duct_io_ev_flags_t s_events_flags(uint32_t epoll_events)
 {
     duct_io_ev_flags_t flags = 0u;
@@ -70,9 +71,12 @@ static inline duct_io_ev_flags_t s_events_flags(uint32_t epoll_events)
     return flags;
 }
 
-/** @brief Map dial event @p epoll_events on @p fd to the connect's outcome.
- *  A failed connect always raises EPOLLERR, so an event free of it and of EPOLLHUP is
- *  a connection made, and SO_ERROR is read for the others alone. */
+/** @brief Connect result for dial events @p epoll_events on @p fd.
+ *  An event without @c EPOLLERR and @c EPOLLHUP is a completed connect.
+ *  Any other event reads @c SO_ERROR.
+ *  @return @c rc_ok for a completed connect. The @c SO_ERROR code otherwise,
+ *          or @c rc_fatal when @c SO_ERROR reports success.
+ */
 static duct_result_t s_dial_outcome(duct_sock_t fd, uint32_t epoll_events)
 {
     if (!(epoll_events & (EPOLLERR | EPOLLHUP)))
@@ -81,30 +85,23 @@ static duct_result_t s_dial_outcome(duct_sock_t fd, uint32_t epoll_events)
     return rc == rc_ok ? rc_fatal : rc;
 }
 
-/** @brief Kernel-side busy polling for this epoll instance, opt-in through
- *  @c DUCT_BUSY_POLL_US (microseconds; unset or 0 leaves it off).
+/** @brief Kernel busy-poll for this epoll instance.
+ *  @c DUCT_BUSY_POLL_US is the poll time in microseconds. Unset or 0 leaves
+ *  polling off.
+ *  The value is set with @c EPIOCSPARAMS on this epoll, not with
+ *  @c net.core.busy_poll, so it needs no privilege and does not affect another
+ *  process. The budget is 64, @c NAPI_POLL_WEIGHT. A larger budget is
+ *  @c EPERM without @c CAP_NET_ADMIN.
+ *  A refused ioctl leaves ordinary readiness in place: an older kernel, or a
+ *  socket with no NAPI id.
  *
- *  Ordinary readiness wakeups travel NIC -> IRQ -> softirq -> socket queue
- *  -> epoll; with this set the thread already inside @c epoll_wait polls
- *  the device's NAPI queue itself, so the softirq scheduling step drops
- *  out of the arrival path. Distinct from the engine userspace spin
- *  (@c DUCT_BUSY_SPIN_US), which removes thread park/wake:
- *  both can be active together.
- *
- *  Configured per-epoll via @c EPIOCSPARAMS (Linux 6.9+), requiring no privilege
- *  and touching no other process. The budget stays at the kernel unprivileged
- *  ceiling (@c NAPI_POLL_WEIGHT) -- asking for more is @c EPERM without
- *  CAP_NET_ADMIN. Best-effort: an older kernel, a socket with no
- *  NAPI id behind it (loopback, veth), or a refused ioctl all leave
- *  the ordinary readiness path in place.
+ *  This is separate from @c DUCT_BUSY_SPIN_US, which only skips the thread's
+ *  own park. The two can both be set.
  */
 #ifndef EPIOCSPARAMS
-/* Declared here when the build host headers predate Linux 6.9: the
- * layout and request code are kernel UAPI, so a binary
- * built against older headers still drives a newer kernel correctly, and
- * an older kernel refuses the ioctl with ENOTTY, which this path ignores.
- * Reaches a stable published contract without pulling a header that may
- * not exist on the builder. */
+/* The layout and request code are kernel UAPI. Defined here when the build
+ * headers predate Linux 6.9. An older kernel refuses the ioctl with ENOTTY.
+ */
 struct epoll_params {
     uint32_t busy_poll_usecs;
     uint16_t busy_poll_budget;
@@ -157,7 +154,7 @@ fail:
     return nullptr;
 }
 
-void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_sock_t fd)
+void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_events_env_t *env, duct_sock_t fd)
 {
     return env->cancel_io;
 }
@@ -313,8 +310,9 @@ void duct_events_kick(duct_events_env_t *env)
     duct_discard kicked;
 }
 
-/** @brief Rewrite @p listener's level-triggered mask: EPOLLIN for @p rx,
- *  EPOLLOUT for @p tx. */
+/** @brief Set @p listener's level-triggered mask.
+ *  @c EPOLLIN when @p rx is set, @c EPOLLOUT when @p tx is set.
+ */
 static void s_listener_interest(duct_events_env_t *env, duct_listener_t *listener,
                                 bool rx, bool tx)
 {
@@ -327,28 +325,28 @@ static void s_listener_interest(duct_events_env_t *env, duct_listener_t *listene
 
 void duct_events_dgram_tx_interest(duct_events_env_t *env, duct_listener_t *listener, bool armed)
 {
-    s_listener_interest(env, listener, !listener->rx_parked, armed);
+    s_listener_interest(env, listener, !duct_has(listener->flags, fl_listener_rx_parked), armed);
 }
 
 void duct_events_listener_rx_interest(duct_events_env_t *env, duct_listener_t *listener, bool want)
 {
     s_listener_interest(env, listener, want,
-                        duct_atomic_load(&listener->dgram_tx_write_armed, relaxed));
+                        duct_has(listener->flags, fl_listener_tx_write_armed));
 }
 
-bool duct_events_dgram_tx_pool_alloc([[maybe_unused]] duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_pool_alloc([[maybe_unused]] duct_listener_t *listener)
 {
-    return true;
+    return rc_ok;
 }
 
 void duct_events_dgram_tx_pool_free([[maybe_unused]] duct_listener_t *listener)
 {
 }
 
-bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
-                               [[maybe_unused]] duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
+                                        [[maybe_unused]] duct_listener_t *listener)
 {
-    return false;
+    return rc_not_supported;
 }
 
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
@@ -356,10 +354,22 @@ duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
     return (duct_x_slot_hooks_t){};
 }
 
+duct_result_t duct_events_dgram_sock_registered([[maybe_unused]] const struct duct_proto *const *protos,
+                                                 [[maybe_unused]] unsigned n)
+{
+    return rc_not_supported;
+}
 
-/** @brief Accept from @p listener until its queue is empty, an accept fails, a pace holds it or a want of descriptors parks it.
- *  Each accepted fd dispatches through @ref duct_io_on_accept, which starts that pace;
- *  @ref duct_io_accept parks the listener.
+duct_result_t duct_events_dgram_reply([[maybe_unused]] const duct_listener_t *listener,
+                                      [[maybe_unused]] const duct_peer_t *peer,
+                                      [[maybe_unused]] duct_view_u8 payload)
+{
+    return rc_not_supported;
+}
+
+
+/** @brief Accept from @p listener while it is not held and @c duct_io_accept returns @c rc_ok.
+ *  Each accepted descriptor is passed to @c duct_io_on_accept.
  */
 static inline void s_handle_accept(duct_listener_t *listener)
 {

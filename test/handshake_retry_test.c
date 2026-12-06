@@ -23,6 +23,7 @@
 #include "duct_noise.h"
 #include "test_helpers.h"
 #include "dgram_test_helpers.h"
+#include "noise_test_suites.h"
 
 #include <stdatomic.h>
 
@@ -195,15 +196,17 @@ static const char *judge(const case_t *c, relay_t *px)
     duct_unreachable();
 }
 
-static const char *run_case(const case_t *c, const duct_noise_keypair_t *srv_kp,
-                            const duct_noise_keypair_t *cli_kp)
+static const char *run_case(const case_t *c,
+                            const duct_noise_static_slot_t *srv_slot,
+                            const duct_noise_static_slot_t *cli_slot)
 {
     atomic_store_explicit(&g_greeted, 0, memory_order_release);
     atomic_store_explicit(&g_closed, 0, memory_order_release);
-    duct_noise_cfg_t srv_cfg = { .local_static = *srv_kp, .suite.pattern = noise_pattern_xkpsk3 },
-                     cli_cfg = { .local_static = *cli_kp, .suite.pattern = noise_pattern_xkpsk3,
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot,
+                                 .suite = t_noise_suite(t_noise_xkpsk3, true), .psk = t_noise_psk() },
+                     cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot,
+                                 .suite = t_noise_suite(t_noise_xkpsk3, true), .psk = t_noise_psk(),
                                  .hs_rto_ms = c->rto };
-    memcpy(cli_cfg.remote_static_pub, srv_kp->pub, duct_noise_key_size);
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io)
@@ -265,13 +268,29 @@ static const char *run_case(const case_t *c, const duct_noise_keypair_t *srv_kp,
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    duct_noise_keypair_t srv_kp, cli_kp;
-    if (!duct_noise_keypair_generate(&srv_kp) || !duct_noise_keypair_generate(&cli_kp)) {
+    t_noise_suites_init();
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "handshake_retry: keypair generation failed\n");
         return 1;
     }
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; ++i) {
-        auto err = run_case(&cases[i], &srv_kp, &cli_kp);
+        auto err = run_case(&cases[i], &srv_slot, &cli_slot);
         if (err) {
             fprintf(stderr, "handshake_retry: %s: %s\n", cases[i].name, err);
             return 1;

@@ -28,8 +28,9 @@ if(DUCT_PLATFORM STREQUAL "darwin" AND DUCT_EVENTS_MODEL STREQUAL "poll")
 endif()
 duct_cache_uint(DUCT_SESSION_MAX_LEGS 16 "Maximum concurrent legs (bound conns) per session")
 duct_cache_uint(DUCT_SESSION_MAX_STREAMS 128 "Maximum concurrent streams per multiplexed session")
-duct_cache_uint(DUCT_CONN_TX_OLB_CAP 65536 "Per-conn TX OLB capacity in bytes, the floor a protocol's tx_olb_cap raises")
-duct_cache_uint(DUCT_CONN_RX_OLB_CAP 196608 "Per-conn RX OLB capacity in bytes")
+duct_cache_uint(DUCT_CONN_TX_OLB_CAP 65536 "Per-conn TX OLB capacity in bytes, the ceiling a protocol's tx_olb_cap ask may not exceed, duct_conn_setup refusing above it")
+duct_cache_uint(DUCT_CONN_RX_OLB_CAP 131072 "Per-conn RX OLB capacity in bytes, the staged-datagram budget the compaction threshold clears: the floor is twice the worst datagram plus its record header, and a value below it fails the build")
+duct_cache_uint(DUCT_CONN_FRAME_MAX 65535 "Largest frame any wire may declare, bytes: the rx floor and the lane floor derive from it, and the wire creators refuse a size above it")
 duct_cache_uint(DUCT_DGRAM_TX_OUTBOX_LANE_CAP 131072 "Per-worker lane capacity for a listener's dgram_tx_outbox, bytes")
 duct_cache_uint(DUCT_DGRAM_SOCK_RCVBUF 8388608 "Kernel SO_RCVBUF requested for datagram sockets, bytes: what a socket holds while its RX slot pool is stalled, ~64 ms of a 1 Gbit/s socket")
 duct_cache_uint(DUCT_DGRAM_SOCK_SNDBUF 4194304 "Kernel SO_SNDBUF requested for datagram listener sockets and a Windows x_udp_peer dial, bytes")
@@ -106,6 +107,15 @@ else()
     set(DUCT_RIO_FORCE_DISABLE 0)
 endif()
 
+option(DUCT_WITH_LOG_POOL
+    "Hand log lines through the worker's block pool (1 MiB of pages) with a heap overflow past it"
+    OFF)
+if(DUCT_WITH_LOG_POOL)
+    set(DUCT_BUILD_WITH_LOG_POOL 1)
+else()
+    set(DUCT_BUILD_WITH_LOG_POOL 0)
+endif()
+
 option(DUCT_WITH_OPENSSL
     "Build the OpenSSL TLS 1.3 engine adapter and tests"
     OFF)
@@ -113,6 +123,23 @@ option(DUCT_WITH_OPENSSL
 option(DUCT_WITH_NOISE
     "Build the Noise protocol engines (IKpsk2, XKpsk3) and tests"
     OFF)
+
+if(DUCT_WITH_NOISE AND NOT DUCT_WITH_OPENSSL)
+    set(DUCT_WITH_OPENSSL ON CACHE BOOL "Build the OpenSSL TLS 1.3 engine adapter and tests" FORCE)
+    message(STATUS "DuctIo: DUCT_WITH_NOISE=ON turns DUCT_WITH_OPENSSL on")
+endif()
+
+if(DUCT_WITH_OPENSSL)
+    set(DUCT_BUILD_WITH_OPENSSL 1)
+else()
+    set(DUCT_BUILD_WITH_OPENSSL 0)
+endif()
+
+if(DUCT_WITH_NOISE)
+    set(DUCT_BUILD_WITH_NOISE 1)
+else()
+    set(DUCT_BUILD_WITH_NOISE 0)
+endif()
 
 include(CheckCSourceCompiles)
 set(_duct_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")

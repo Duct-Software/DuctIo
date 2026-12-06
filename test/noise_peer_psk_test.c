@@ -29,6 +29,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "noise_test_suites.h"
+
 static constexpr size_t port_cap = 4096u;
 static constexpr unsigned peers = 3u;
 /** @brief Longest hello the staging of a world holds, a length past the old
@@ -95,22 +97,24 @@ typedef struct {
     uint8_t  xk_hello[hello_stage_max];
 } book_t;
 
-static bool s_peer_psk(void *ctx, const uint8_t pub[duct_noise_key_size], duct_view_u8 hello,
-                       uint8_t out[duct_noise_key_size])
+static bool s_peer_psk(void *ctx, [[maybe_unused]] uint8_t psk_slot,
+                       duct_view_cu8 pub, duct_view_cu8 hello, duct_view_u8 out)
 {
     auto book = (book_t *)ctx;
     ++book->asked;
     book->hello_len = hello.size;
     memcpy(book->hello, hello.data, hello.size);
+    if (pub.size != duct_noise_key_size || out.size < duct_noise_key_size)
+        return false;
     for (unsigned i = 0u; i < peers; ++i)
-        if (!book->peer[i].withdrawn && memcmp(book->peer[i].pub, pub, duct_noise_key_size) == 0) {
-            memcpy(out, book->peer[i].psk, duct_noise_key_size);
+        if (!book->peer[i].withdrawn && memcmp(book->peer[i].pub, pub.data, duct_noise_key_size) == 0) {
+            memcpy(out.data, book->peer[i].psk, duct_noise_key_size);
             return true;
         }
     return false;
 }
 
-static bool s_hello_seen(void *ctx, duct_view_u8 hello)
+static bool s_hello_seen(void *ctx, duct_view_cu8 hello)
 {
     auto book = (book_t *)ctx;
     ++book->xk_asked;
@@ -121,9 +125,16 @@ static bool s_hello_seen(void *ctx, duct_view_u8 hello)
 }
 
 typedef struct {
-    duct_noise_cfg_t server,
-                     client[peers];
-    book_t           book;
+    duct_noise_cfg_t         server,
+                             client[peers];
+    duct_noise_static_slot_t srv_slot,
+                             cli_slot[peers];
+    uint8_t                  srv_priv[duct_noise_key_size],
+                             srv_pub[duct_noise_key_size],
+                             cli_priv[peers][duct_noise_key_size],
+                             cli_pub[peers][duct_noise_key_size],
+                             wire_key[duct_noise_key_size];
+    book_t                   book;
     uint8_t client_hello[peers][hello_stage_max]; /** The hello each client's
                               *  config names, its own fill of @c hello_len bytes. */
 } world_t;
@@ -134,33 +145,48 @@ static void s_fill(size_t n, uint8_t p[static n], unsigned seed)
         p[i] = (uint8_t)(seed + i);
 }
 
-static bool s_world(world_t *w, size_t hello_len, duct_noise_pattern_t pattern)
+static bool s_world(world_t *w, size_t hello_len, t_noise_handshake_t pattern, bool dgram)
 {
     *w = (world_t){};
-    uint8_t wire_key[duct_noise_key_size];
-    s_fill(sizeof wire_key, wire_key, 0x70u);
+    s_fill(sizeof w->wire_key, w->wire_key, 0x70u);
     auto server = &w->server;
-    if (!duct_noise_keypair_generate(&server->local_static))
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ w->srv_priv, sizeof w->srv_priv },
+            (duct_view_u8){ w->srv_pub, sizeof w->srv_pub }, (duct_view_u8){}))
         return false;
-    server->suite.pattern = pattern;
-    server->peer_psk = s_peer_psk;
-    server->verify_ctx = &w->book;
-    server->hello_len = hello_len;
-    memcpy(server->wire_key, wire_key, sizeof wire_key);
+    w->srv_slot = (duct_noise_static_slot_t){
+        .priv = { w->srv_priv, sizeof w->srv_priv },
+        .pub  = { w->srv_pub, sizeof w->srv_pub },
+    };
+    server->n_static_slots = 1u;
+    server->static_slots   = &w->srv_slot;
+    server->suite         = t_noise_suite(pattern, dgram);
+    server->peer_psk       = s_peer_psk;
+    server->verify_ctx     = &w->book;
+    server->hello          = (duct_view_cu8){ .size = hello_len };
+    server->wire_key       = (duct_view_cu8){ w->wire_key, sizeof w->wire_key };
     for (unsigned i = 0u; i < peers; ++i) {
         auto peer = &w->book.peer[i];
         auto client = &w->client[i];
-        if (!duct_noise_keypair_generate(&client->local_static))
+        if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+                (duct_view_u8){ w->cli_priv[i], sizeof w->cli_priv[i] },
+                (duct_view_u8){ w->cli_pub[i], sizeof w->cli_pub[i] }, (duct_view_u8){}))
             return false;
-        client->suite.pattern = pattern;
-        memcpy(peer->pub, client->local_static.pub, duct_noise_key_size);
+        w->cli_slot[i] = (duct_noise_static_slot_t){
+            .priv       = { w->cli_priv[i], sizeof w->cli_priv[i] },
+            .pub        = { w->cli_pub[i], sizeof w->cli_pub[i] },
+            .remote_pub = { w->srv_pub, sizeof w->srv_pub },
+        };
+        client->n_static_slots = 1u;
+        client->static_slots   = &w->cli_slot[i];
+        client->suite     = t_noise_suite(pattern, dgram);
+        memcpy(peer->pub, w->cli_pub[i], duct_noise_key_size);
         s_fill(sizeof peer->psk, peer->psk, 0x10u * (i + 1u));
-        client->hello_len = hello_len;
-        client->hello = w->client_hello[i];
-        memcpy(client->remote_static_pub, server->local_static.pub, duct_noise_key_size);
-        memcpy(client->psk, peer->psk, sizeof client->psk);
-        memcpy(client->wire_key, wire_key, sizeof wire_key);
-        s_fill(hello_len, w->client_hello[i], 0xa0u + 0x10u * i);
+        client->hello     = (duct_view_cu8){ w->client_hello[i], hello_len };
+        client->psk       = (duct_view_cu8){ peer->psk, sizeof peer->psk };
+        client->wire_key  = (duct_view_cu8){ w->wire_key, sizeof w->wire_key };
+        if (hello_len > 0u)
+            s_fill(hello_len, w->client_hello[i], 0xa0u + 0x10u * i);
     }
     return true;
 }
@@ -231,7 +257,7 @@ static bool s_carries_one_way(const pair_t *p, duct_seal_engine_t *from, duct_se
     size_t     need = p->vt->seal_size(from, span.size);
     if (need == 0u || need > sizeof wire)
         return false;
-    p->vt->seal(from, &span, 1u, wire);
+    p->vt->seal(from, &span, 1u, (duct_view_u8){ wire, need });
     s_clear(to_port);
     return p->vt->unseal(to, duct_view(duct_view_u8, wire, need), &to_port->base) == rc_ok
         && to_port->ct_len == span.size && memcmp(to_port->ct, text, span.size) == 0;
@@ -246,21 +272,21 @@ static bool s_named(const pair_t *p, const world_t *w, unsigned peer)
 {
     auto at_rsp = p->vt->peer_identity(p->rsp);
     auto at_ini = p->vt->peer_identity(p->ini);
-    auto hello_len = w->server.hello_len;
+    auto hello_len = w->server.hello.size;
     return at_rsp.size == duct_noise_key_size + hello_len
         && memcmp(at_rsp.data, w->book.peer[peer].pub, duct_noise_key_size) == 0
-        && memcmp((const uint8_t *)at_rsp.data + duct_noise_key_size, w->client[peer].hello, hello_len) == 0
+        && memcmp((const uint8_t *)at_rsp.data + duct_noise_key_size, w->client[peer].hello.data, hello_len) == 0
         && at_ini.size == duct_noise_key_size
-        && memcmp(at_ini.data, w->server.local_static.pub, duct_noise_key_size) == 0;
+        && memcmp(at_ini.data, w->srv_pub, duct_noise_key_size) == 0;
 }
 
 static bool s_asked_with(const world_t *w, unsigned times, unsigned peer)
 {
     /* The ask carries the payload whole — the hello, then its zero padding — so
      * the hello is read at the lead, never by the view's length. */
-    size_t lead = w->server.hello_len < w->book.hello_len ? w->server.hello_len : w->book.hello_len;
-    return w->book.asked == times && w->book.hello_len >= w->server.hello_len
-        && memcmp(w->book.hello, w->client[peer].hello, lead) == 0;
+    size_t lead = w->server.hello.size < w->book.hello_len ? w->server.hello.size : w->book.hello_len;
+    return w->book.asked == times && w->book.hello_len >= w->server.hello.size
+        && memcmp(w->book.hello, w->client[peer].hello.data, lead) == 0;
 }
 
 static const char *s_each_peer(const duct_seal_engine_vtbl_t *vt, world_t *w)
@@ -280,13 +306,16 @@ static const char *s_each_peer(const duct_seal_engine_vtbl_t *vt, world_t *w)
 
 static bool s_xk(const world_t *w)
 {
-    return w->server.suite.pattern == noise_pattern_xkpsk3;
+    return w->server.suite.prog == duct_noise_prog_xkpsk3();
 }
 
 static const char *s_wrong_psk(const duct_seal_engine_vtbl_t *vt, world_t *w)
 {
+    uint8_t bad_psk[duct_noise_key_size];
+    memcpy(bad_psk, w->book.peer[0].psk, sizeof bad_psk);
+    bad_psk[0] ^= 1u;
     duct_noise_cfg_t cli = w->client[0];
-    cli.psk[0] ^= 1u;
+    cli.psk = (duct_view_cu8){ bad_psk, sizeof bad_psk };
     pair_t p;
     if (!s_open(&p, vt, &w->server, &cli))
         return "engine create failed";
@@ -299,9 +328,18 @@ static const char *s_wrong_psk(const duct_seal_engine_vtbl_t *vt, world_t *w)
 
 static const char *s_unknown_peer(const duct_seal_engine_vtbl_t *vt, world_t *w)
 {
-    duct_noise_cfg_t cli = w->client[0];
-    if (!duct_noise_keypair_generate(&cli.local_static))
+    uint8_t bad_priv[duct_noise_key_size], bad_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ bad_priv, sizeof bad_priv },
+            (duct_view_u8){ bad_pub, sizeof bad_pub }, (duct_view_u8){}))
         return "keypair generation failed";
+    const duct_noise_static_slot_t bad_slot = {
+        .priv       = { bad_priv, sizeof bad_priv },
+        .pub        = { bad_pub, sizeof bad_pub },
+        .remote_pub = { w->srv_pub, sizeof w->srv_pub },
+    };
+    duct_noise_cfg_t cli = w->client[0];
+    cli.static_slots = &bad_slot;
     pair_t p;
     if (!s_open(&p, vt, &w->server, &cli))
         return "engine create failed";
@@ -314,8 +352,11 @@ static const char *s_unknown_peer(const duct_seal_engine_vtbl_t *vt, world_t *w)
 
 static const char *s_other_wire_key(const duct_seal_engine_vtbl_t *vt, world_t *w)
 {
+    uint8_t bad_wk[duct_noise_key_size];
+    memcpy(bad_wk, w->wire_key, sizeof bad_wk);
+    bad_wk[0] ^= 1u;
     duct_noise_cfg_t srv = w->server;
-    srv.wire_key[0] ^= 1u;
+    srv.wire_key = (duct_view_cu8){ bad_wk, sizeof bad_wk };
     pair_t p;
     if (!s_open(&p, vt, &srv, &w->client[0]))
         return "engine create failed";
@@ -325,7 +366,7 @@ static const char *s_other_wire_key(const duct_seal_engine_vtbl_t *vt, world_t *
     return as_built ? nullptr : "the wire key does not decide whether message 1 reads";
 }
 
-static bool s_refuse([[maybe_unused]] void *ctx, [[maybe_unused]] const uint8_t peer[duct_noise_key_size])
+static bool s_refuse([[maybe_unused]] void *ctx, [[maybe_unused]] duct_view_cu8 peer)
 {
     return false;
 }
@@ -343,7 +384,7 @@ static const char *s_verify_first(const duct_seal_engine_vtbl_t *vt, world_t *w)
     return refused && w->book.asked == 0u ? nullptr : "peer_psk was asked for a peer verify_peer refused";
 }
 
-static bool s_refuse_hello([[maybe_unused]] void *ctx, [[maybe_unused]] duct_view_u8 hello)
+static bool s_refuse_hello([[maybe_unused]] void *ctx, [[maybe_unused]] duct_view_cu8 hello)
 {
     return false;
 }
@@ -388,7 +429,7 @@ static const char *s_withdrawn(const duct_seal_engine_vtbl_t *vt, world_t *w)
 
 static const char *s_short_hello(const duct_seal_engine_vtbl_t *vt, world_t *w)
 {
-    size_t hello_len = w->server.hello_len;
+    size_t hello_len = w->server.hello.size;
     if (hello_len == 0u)
         return nullptr;
     /* The world's peer_psk stands and its hello_ok does not: an empty payload is
@@ -397,18 +438,19 @@ static const char *s_short_hello(const duct_seal_engine_vtbl_t *vt, world_t *w)
     const size_t lens[] = { 0u, hello_len - 1u, hello_len };
     for (unsigned i = 0u; i < 3u; ++i) {
         size_t len = lens[i];
-        auto hs = duct_noise_hs_create_for(w->server.suite.pattern, &w->client[0].local_static,
-                                           w->server.local_static.pub, w->server.wire_key, true,
-                                           (duct_view_u8){});
+        const duct_noise_suite_t hs_suite = w->server.suite;
+        auto hs = duct_noise_hs_create(&hs_suite, seal_framing_stream, 1u, &w->cli_slot[0],
+                                       1u, &w->server.wire_key, w->server.wire_key,
+                                       true, (duct_view_cu8){});
         if (!hs)
             return "handshake state failed";
-        duct_noise_hs_set_psk(hs, w->book.peer[0].psk);
+        duct_noise_hs_set_psk(hs, 0u, (duct_view_cu8){ w->book.peer[0].psk, sizeof w->book.peer[0].psk });
         uint8_t zeros[hello_stage_max] = {};
         uint8_t framed[port_cap];
         size_t  hdr = vt->pdu_hdr_size, n = 0u;
-        duct_view_u8 payload = { .data = zeros, .size = len };
-        bool    wrote = s_xk(w) ? duct_noise_hs_write_msg1_xk(hs, payload, sizeof framed - hdr, framed + hdr, &n)
-                                : duct_noise_hs_write_msg1(hs, payload, sizeof framed - hdr, framed + hdr, &n);
+        duct_view_cu8 payload = { .data = zeros, .size = len };
+        bool    wrote = duct_noise_hs_write_step(hs, payload,
+                                                 (duct_view_u8){ framed + hdr, sizeof framed - hdr }, &n);
         duct_noise_hs_destroy(hs);
         if (!wrote)
             return "crafting message 1 failed";
@@ -436,10 +478,10 @@ static const char *s_older_peer(const duct_seal_engine_vtbl_t *vt, world_t *w)
 {
     /* The older hello reads short of the config's, never past it: the
      * responder's rooms follow its own hello length. */
-    size_t sl = w->server.hello_len,
+    size_t sl = w->server.hello.size,
            cl = sl < 24u ? sl : 24u;
     w->server.hello_ok = s_hello_seen;
-    w->client[0].hello_len = cl;
+    w->client[0].hello = (duct_view_cu8){ w->client_hello[0], cl };
     s_fill(cl, w->client_hello[0], 0xa0u);
     uint8_t want[hello_stage_max] = {};
     memcpy(want, w->client_hello[0], cl < sl ? cl : sl);
@@ -492,16 +534,17 @@ static const struct {
 
 int main(void)
 {
+    t_noise_suites_init();
     static world_t w;
     const duct_seal_engine_vtbl_t *vts[] = { duct_noise_vtbl(), duct_noise_vtbl_dgram() };
     const size_t hellos[] = { 0u, 22u, 48u, 64u, 128u, 129u, 200u };
-    const duct_noise_pattern_t patterns[] = { noise_pattern_ikpsk2, noise_pattern_xkpsk3 };
+    const t_noise_handshake_t patterns[] = { t_noise_ikpsk2, t_noise_xkpsk3 };
     for (size_t p = 0u; p < sizeof patterns / sizeof *patterns; ++p)
         for (size_t v = 0u; v < sizeof vts / sizeof *vts; ++v)
             for (size_t h = 0u; h < sizeof hellos / sizeof *hellos; ++h)
                 for (size_t s = 0u; s < sizeof k_scenarios / sizeof *k_scenarios; ++s) {
-                    const char *err = s_world(&w, hellos[h], patterns[p]) ? k_scenarios[s].run(vts[v], &w)
-                                                                          : "keypair generation failed";
+                    const char *err = s_world(&w, hellos[h], patterns[p], v != 0u)
+                                         ? k_scenarios[s].run(vts[v], &w) : "keypair generation failed";
                     if (err) {
                         fprintf(stderr, "noise_peer_psk: pattern %u, %s, hello %zu, %s: %s\n",
                                 (unsigned)patterns[p], vts[v]->name, hellos[h], k_scenarios[s].name, err);

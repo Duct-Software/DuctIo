@@ -96,23 +96,22 @@ on_dgram([[maybe_unused]] duct_session_t *s, [[maybe_unused]] duct_conn_id_t con
  * first datagram carrying k_cid opens a session; every later one, from any
  * address, joins the same session's own primary leg — deliberately not
  * inferred from anything but this explicit lookup. */
-static duct_resolve_disposition_t
-preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-         duct_view_u8 peek, duct_handle_t *out_tok,
-         duct_conn_id_t *out_conn_id, [[maybe_unused]] void **out_user_ctx,
-         [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size < sizeof(uint32_t))
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     uint32_t cid;
     memcpy(&cid, peek.data, sizeof cid);
     if (cid != k_cid)
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     if (!duct_atomic_load(&g_open, acquire))
-        return resolve_new;
-    *out_tok = duct_atomic_load(&g_tok, acquire);
-    *out_conn_id = duct_conn_id_primary;
-    return resolve_join;
+        return (duct_preparse_answer_t){ .disp = resolve_new };
+    return (duct_preparse_answer_t){
+        .disp = resolve_join,
+        .tok = duct_atomic_load(&g_tok, acquire),
+        .conn_id = duct_conn_id_primary,
+    };
 }
 
 static void s_reset(void)
@@ -629,20 +628,16 @@ static bool sc_shared_multiplexed(void)
 }
 
 /* AI-generated test code. */
-static duct_resolve_disposition_t
-preparse_of([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-            duct_view_u8 peek, duct_handle_t *out_tok,
-            duct_conn_id_t *out_conn_id, [[maybe_unused]] void **out_user_ctx,
-            [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+preparse_of(void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size < sizeof(uint32_t))
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     uint32_t cid;
     memcpy(&cid, peek.data, sizeof cid);
     if (cid != *(const uint32_t *)ctx)
-        return resolve_reject;
-    *out_conn_id = duct_conn_id_primary;
-    return resolve_new;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
+    return (duct_preparse_answer_t){ .disp = resolve_new, .conn_id = duct_conn_id_primary };
 }
 
 /** @brief Two datagram listeners of one worker each hold their own RX slot

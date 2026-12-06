@@ -12,7 +12,7 @@ static constexpr size_t dir_wide_max = 1024u;
  * account; both standing empty leave the answer false. The product directory is made
  * through CreateDirectoryW on a wide copy of the path, the buffer keeping UTF-8. A
  * directory standing is the answer. */
-bool duct_logfile_default_dir(char *buf, size_t cap, const char *product)
+bool duct_set_state_dir(char *buf, size_t cap, const char *product)
 {
     const char *env = getenv("LOCALAPPDATA");
     if (!(env && *env))

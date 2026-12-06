@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
+/** @file duct_core.c
+ *  @brief Linux side of the memory, futex and thread primitives.
+ *
+ *  Stores the page size and the online CPU count, pins a thread to one logical
+ *  CPU of each physical core, and performs the anonymous mappings, the futex
+ *  operations, the stop-signal hook, the UDP segmentation probe and the tun
+ *  offload request.
+ */
+
 #include "duct_core.h"
 #include "duct_dgram_out.h"
 #include "duct_file.h"
@@ -28,6 +37,7 @@
 size_t pg_size;
 unsigned cpu_count;
 
+/** @brief Kernel acceptance of @c UDP_SEGMENT, recorded by @c s_probe_udp. */
 static bool s_gso;
 
 bool duct_x_has_gso(void)
@@ -35,8 +45,8 @@ bool duct_x_has_gso(void)
     return s_gso;
 }
 
-/* A tap stays out: its packets open with an Ethernet header, and the cut and
- * the merge both read IP at offset 0. */
+/* A tap is rejected: its frames start with an Ethernet header, and the cut
+ * and the merge read IP at offset 0. */
 size_t duct_x_vnet_hdr_len(int fd)
 {
     struct ifreq ifr = {};
@@ -48,18 +58,18 @@ size_t duct_x_vnet_hdr_len(int fd)
 }
 
 #ifndef TUN_F_USO4
-/* Declared here when the build host's headers predate the flags: the values
- * are kernel UAPI, so a binary built against older headers still asks a newer
- * kernel for them. */
+/** @brief IPv4 UDP segmentation flag. Kernel UAPI value, supplied when the
+ *  build headers predate it so the value still reaches a newer kernel.
+ */
 #define TUN_F_USO4 0x20
+/** @brief IPv6 UDP segmentation flag. Defined with @c TUN_F_USO4 when the headers predate both. */
 #define TUN_F_USO6 0x40
 #endif
 
-/* CSUM covers the partial checksum a NEEDS_CSUM record carries, TSO4 and TSO6
- * the TCP segmentation types of src/duct_vnet.c, TSO_ECN its ECN bit, USO4 and
- * USO6 its UDP type. The kernel takes the USO pair together or not at all, and
- * a request it refuses sets nothing: the request goes out with the pair and,
- * refused, again without it. A type added there needs its bits here. */
+/* @c TUN_F_CSUM is the partial checksum. @c TUN_F_TSO4, @c TUN_F_TSO6 and
+ * @c TUN_F_TSO_ECN are the TCP segmentation bits. @c TUN_F_USO4 and
+ * @c TUN_F_USO6 are one pair: the kernel accepts both or neither. A refused
+ * request sets nothing, so the call is repeated without the pair. */
 duct_result_t duct_x_vnet_offload(int fd)
 {
     constexpr unsigned tcp = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_TSO_ECN;
@@ -71,8 +81,12 @@ duct_result_t duct_x_vnet_offload(int fd)
     return rc_fatal;
 }
 
-/** @brief Add every cpu of a sysfs list, "0-3,5" form, to @p out.
- *  False when the file is unreadable; @p out then keeps whatever it held.
+/** @brief Add the CPUs named in the sysfs list at @p path to @p out.
+ *  The text is comma-separated numbers and ranges, as in @c 0-3,5.
+ *  The read is limited to 255 bytes.
+ *  @param[in,out] out  CPU set. The named CPUs are added to it.
+ *  @retval true   The file was read. Named CPUs are added to @p out.
+ *  @retval false  The open or the read failed. @p out is unchanged.
  */
 static bool s_read_cpu_list(const char *path, cpu_set_t *out)
 {
@@ -98,10 +112,12 @@ static bool s_read_cpu_list(const char *path, cpu_set_t *out)
     return true;
 }
 
-/** @brief Cpus this process may pin onto.
- *  Filled by duct_ctor's first call, before any bind narrows a thread's mask: a
- *  mask read after a bind describes that one thread alone. The set is non-empty
- *  whenever the snapshot succeeded, so emptiness marks it unfilled.
+/** @brief CPUs this process may pin onto.
+ *  The first call reads the affinity mask and @c /sys/devices/system/cpu/isolated.
+ *  The pool is their intersection. An empty intersection uses the isolated set
+ *  when the isolated set has a CPU, and the affinity mask otherwise.
+ *  A failed affinity read leaves the set empty and is tried again next call.
+ *  @return The pool. An empty set means no successful read yet.
  */
 static const cpu_set_t *s_pin_pool(void)
 {
@@ -117,17 +133,17 @@ static const cpu_set_t *s_pin_pool(void)
     cpu_set_t iso = {};
     duct_discard s_read_cpu_list("/sys/devices/system/cpu/isolated", &iso);
     CPU_AND(&pool, &iso, &aff);
-    /* Inherited masks exclude isolcpus cores -- PID1 and every descendant get
-     * the unisolated set -- so an empty intersection still leaves those cores
-     * available, and the isolated set itself is the better pool. */
+    /* An inherited affinity mask already excludes isolcpus, so the intersection
+     * with the isolated set is empty and those CPUs would be dropped. */
     if (CPU_COUNT(&pool) == 0)
         pool = CPU_COUNT(&iso) ? iso : aff;
     return &pool;
 }
 
-/** @brief Resolve pin slot @p slot to a logical cpu, one per physical core.
- *  Walks ascending; -1 once the walk runs out, which an empty pool does
- *  immediately.
+/** @brief Logical CPU for pin slot @p slot.
+ *  Slots count distinct thread-sibling groups in ascending CPU order.
+ *  A missing @c thread_siblings_list for a CPU treats the CPU as its own core.
+ *  @return The logical CPU. -1 when @p slot is past the last group.
  */
 static int s_pin_cpu_at(unsigned slot)
 {
@@ -137,9 +153,6 @@ static int s_pin_cpu_at(unsigned slot)
     for (unsigned cpu = 0u; cpu < (unsigned)CPU_SETSIZE; ++cpu) {
         if (!CPU_ISSET((int)cpu, pool) || CPU_ISSET((int)cpu, &taken))
             continue;
-        /* Claiming the whole SMT group keeps two pinned roles off one core.
-         * A sysfs view without the file, e.g. a minimal container, claims just
-         * this cpu and degrades to every cpu being its own core. */
         char path[80];
         snprintf(path, sizeof path,
                  "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", cpu);
@@ -152,9 +165,11 @@ static int s_pin_cpu_at(unsigned slot)
     return -1;
 }
 
-/** @brief Settle @c s_gso on a throwaway UDP socket.
- *  A failed socket or a refused option leaves it false; the early exits end
- *  this function, clear of the rest of @c duct_ctor. */
+/** @brief Set @c s_gso from one throwaway UDP socket.
+ *  @c s_gso becomes true when @c getsockopt of @c UDP_SEGMENT succeeds.
+ *  A failed socket or a refused option leaves it false. Without @c UDP_SEGMENT
+ *  the function does nothing.
+ */
 static void s_probe_udp(void)
 {
 #ifdef UDP_SEGMENT
@@ -170,18 +185,21 @@ static void s_probe_udp(void)
 }
 
 static void duct_ctor(void) __attribute__((constructor(DUCT_CTOR_PRI_CORE)));
+/** @brief Core-tier process startup.
+ *  Runs as a constructor at @c DUCT_CTOR_PRI_CORE, before @c main.
+ *  Stores the page size, or 4096 when @c sysconf of @c _SC_PAGESIZE fails, and
+ *  the online CPU count, or 0 when @c sysconf of @c _SC_NPROCESSORS_ONLN fails.
+ *  Fills the pin pool while the process has a single thread.
+ *  Raises the soft descriptor limit to the hard limit. Aborts when the limit
+ *  is still below @c duct_runtime_max_fds. Then probes UDP segmentation.
+ */
 static void duct_ctor(void)
 {
     long n = sysconf(_SC_PAGESIZE);
     pg_size = (n > 0) ? (size_t)n : 4096u;
     n = sysconf(_SC_NPROCESSORS_ONLN);
     cpu_count = (n > 0) ? (unsigned)n : 0u;
-    /* Primes the pin pool while this process is still single-threaded and no
-     * bind has narrowed a mask. */
     duct_discard s_pin_pool();
-    /* A full engine needs duct_runtime_max_fds descriptors, more than the usual soft
-     * default of 1024: the soft limit goes up to the hard one first, and a limit still
-     * short of that stops the process here, ahead of main. */
     struct rlimit fds;
     if (getrlimit(RLIMIT_NOFILE, &fds) == 0) {
         rlim_t limit = fds.rlim_cur;
@@ -196,8 +214,10 @@ static void duct_ctor(void)
     s_probe_udp();
 }
 
-/** @brief Map @p size bytes, rounded up to the page size, with protection @p prot and @p flags.
- *  @return Zeroed handle on failure.
+/** @brief Map at least @p size bytes with protection @p prot and @p flags.
+ *  The length is rounded up to the page size. The mapping is private and anonymous.
+ *  @return A handle with @c base and @c size. A zeroed handle when @p size is 0,
+ *          the rounded length overflows, or @c mmap fails.
  */
 static duct_vm_handle_t s_vm_map(size_t size, int prot, int flags)
 {
@@ -224,8 +244,8 @@ duct_vm_handle_t duct_vm_reserve_lazy(size_t size)
     return s_vm_map(size, PROT_READ | PROT_WRITE, MAP_NORESERVE);
 }
 
-/* mprotect read-write, mlock, then MADV_DONTDUMP to keep the pages out of core files. All three
- * or none: a failure of any one unlocks the range and makes it inaccessible again. */
+/* mprotect to read/write, then mlock, then MADV_DONTDUMP so the pages stay out
+ * of core dumps. A failure of any step unlocks the range and makes it inaccessible. */
 duct_result_t duct_vm_lock(void *base, size_t size)
 {
     if (mprotect(base, size, PROT_READ | PROT_WRITE) == 0 && mlock(base, size) == 0
@@ -254,6 +274,11 @@ duct_result_t duct_vm_commit([[maybe_unused]] void *base, [[maybe_unused]] size_
     return rc_ok;
 }
 
+void duct_vm_decommit(void *base, size_t size)
+{
+    duct_vm_discard(base, size);
+}
+
 void duct_vm_reuse([[maybe_unused]] void *base, [[maybe_unused]] size_t size)
 {
 }
@@ -273,12 +298,12 @@ void duct_thread_set_name(const char *name)
     duct_discard pthread_setname_np(pthread_self(), name);
 }
 
-/* One list serves duct_thread_block_stop_signals and the stop hook, so a
- * signal the hook handles is one the engine's threads block. */
+/** @brief Signals the stop hook handles and engine threads block. */
 static const int s_stop_signals[] = { SIGINT, SIGTERM, SIGHUP };
 
 static constexpr unsigned s_stop_count = sizeof s_stop_signals / sizeof *s_stop_signals;
 
+/** @brief Handlers replaced by @c duct_stop_hook_arm. */
 static struct sigaction s_stop_previous[s_stop_count];
 
 void duct_thread_block_stop_signals(void)
@@ -290,10 +315,12 @@ void duct_thread_block_stop_signals(void)
     duct_discard pthread_sigmask(SIG_BLOCK, &stop, nullptr);
 }
 
-/** @brief Handler of the stop hook: set the stop request.
- *  Keeps @c errno, which the code the signal interrupted may read.
+/** @brief Handler for the stop signals.
+ *  Saves @c errno, calls @c duct_on_stop_signal, then restores @c errno.
+ *  Uninstrumented under ThreadSanitizer: the runtime is not reentrant from
+ *  a signal handler.
  */
-static void s_on_stop_signal([[maybe_unused]] int signo)
+duct_no_tsan static void s_on_stop_signal([[maybe_unused]] int signo)
 {
     int saved = errno;
     duct_on_stop_signal();
@@ -347,7 +374,7 @@ static void s_raw_sigaction(int signum, void *handler)
 
 void duct_stop_hook_arm(void)
 {
-    /* SA_RESTART: restartable system calls the signal interrupts resume. */
+    /* SA_RESTART resumes a system call the signal interrupted. */
     struct sigaction act = { .sa_handler = s_on_stop_signal, .sa_flags = SA_RESTART };
     sigemptyset(&act.sa_mask);
     for (unsigned i = 0u; i < s_stop_count; ++i) {
@@ -364,7 +391,9 @@ void duct_stop_hook_disarm(void)
         duct_discard sigaction(s_stop_signals[i], &s_stop_previous[i], nullptr);
 }
 
-/** @brief Convert @p tv to nanoseconds. */
+/** @brief Convert @p tv to nanoseconds.
+ *  @return @c tv_sec * 1000000000 + @c tv_usec * 1000.
+ */
 static uint64_t s_timeval_ns(struct timeval tv)
 {
     return (uint64_t)tv.tv_sec * 1000000000ull + (uint64_t)tv.tv_usec * 1000u;

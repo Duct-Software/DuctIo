@@ -17,7 +17,11 @@
  *  the packets behind a parked one from overtaking it.
  */
 
+#ifndef _WIN32
+#define _GNU_SOURCE
+#endif
 #include "duct.h"
+#include "duct_conn_block.h"
 #include "test_helpers.h"
 
 #ifdef _WIN32
@@ -43,6 +47,22 @@ static atomic_int g_attempts   = 0;
 static unsigned g_left = pkt_total;
 static unsigned g_seq  = 0u;
 static constexpr unsigned read_batch = 32u;
+
+/* AI-generated test code. */
+static atomic_int g_lanes_seen = 0;
+
+static bool s_lanes_quiesced(void)
+{
+    for (uint32_t i = 0u; i < duct_max_conns; ++i) {
+        duct_do_if(!duct_conn_block_live(i), continue);
+        auto lane = duct_conn_lane(duct_conn_block_at(i));
+        duct_do_if(!lane, continue);
+        auto ln = duct_mpsc_lane(lane, 0u);
+        duct_discard duct_atomic_fetch(add, &g_lanes_seen, 1, release);
+        duct_do_if(duct_atomic_load(&ln.ctrl->lane_refs, acquire) != 0u, return false);
+    }
+    return true;
+}
 /* One row per packet of the whole run, not one per read batch: the echo
  * hands the row on as fl_send_static, and a parked answer must keep reading
  * its bytes while later batches arrive — the conn block's TX retry copy
@@ -248,6 +268,17 @@ int main(void)
         error = "refusals were never retried";
     if (!error && duct_atomic_load(&g_bad_write, acquire) != 0)
         error = "a committed slot held the wrong bytes, or arrived out of order";
+    if (!error) {
+        unsigned waited = 0u;
+        while (!s_lanes_quiesced() && waited < wait_ms) {
+            th_sleep_ms(10u);
+            waited += 10u;
+        }
+        if (!s_lanes_quiesced())
+            error = "a lane fence unit leaked: a holder died without returning it";
+        else if (duct_atomic_load(&g_lanes_seen, acquire) == 0)
+            error = "the fence probe saw no lane conn at all";
+    }
 
     if (primary != duct_sock_bad)
         close(primary);

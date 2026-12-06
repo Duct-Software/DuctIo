@@ -125,8 +125,9 @@ s_register_execute(register_store_t *store, const char *cmd, size_t cmd_len,
 /** @brief Server static keypair and shared PSK, passed to every session's
  *  create_state. */
 typedef struct {
-    duct_noise_keypair_t server_kp;
-    uint8_t              psk[32];
+    uint8_t server_priv[duct_noise_key_size];
+    uint8_t server_pub[duct_noise_key_size];
+    uint8_t psk[32];
 } server_ctx_t;
 
 /** @brief Per-session state: in-flight or completed Noise handshake, plus
@@ -136,7 +137,7 @@ typedef struct {
     register_store_t store;
     union {
         duct_noise_hs_t        *hs;        /**< Valid while !established. */
-        duct_noise_transport_t  transport; /**< Valid once established. */
+        duct_noise_transport_t *transport; /**< Valid once established. */
     };
 } session_state_t;
 
@@ -147,7 +148,13 @@ s_create_state([[maybe_unused]] duct_session_t *s, void *ctx, void **out)
     auto st = duct_new(session_state_t);
     duct_do_if(!st, return rc_no_memory);
 
-    st->hs = duct_noise_hs_create(&sctx->server_kp, nullptr, sctx->psk, false);
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { sctx->server_priv, sizeof sctx->server_priv },
+        .pub  = { sctx->server_pub,  sizeof sctx->server_pub },
+    };
+    const duct_view_cu8 psk_v = { sctx->psk, sizeof sctx->psk };
+    st->hs = duct_noise_hs_create(nullptr, seal_framing_datagram, 1u, &srv_slot, 1u, &psk_v,
+                                  (duct_view_cu8){}, false, (duct_view_cu8){});
     if (!st->hs) {
         duct_del(st);
         return rc_no_memory;
@@ -161,7 +168,7 @@ s_destroy_state([[maybe_unused]] duct_session_t *s, [[maybe_unused]] void *ctx, 
 {
     auto st = (session_state_t *)state;
     if (st->established)
-        duct_noise_transport_destroy(&st->transport);
+        duct_noise_transport_destroy(st->transport);
     else
         duct_noise_hs_destroy(st->hs);
     duct_del(st);
@@ -187,24 +194,28 @@ s_respond_owned(duct_response_t *out, void *buf, size_t len)
 static duct_result_t
 s_handle_handshake(session_state_t *st, const duct_frame_t *frame, duct_response_t *out)
 {
-    duct_view_u8 msg1 = { frame->payload.data + 1u, frame->payload.size - 1u };
+    duct_view_cu8 msg1 = { frame->payload.data + 1u, frame->payload.size - 1u };
 
     uint8_t remote_static[32],
             payload[64];
     size_t payload_len = 0u;
-    bool read = duct_noise_hs_read_msg1(st->hs, msg1, remote_static, sizeof payload, payload, &payload_len);
+    bool read = duct_noise_hs_read_step(st->hs, msg1, nullptr,
+                                        (duct_view_u8){ remote_static, sizeof remote_static }, nullptr,
+                                        (duct_view_u8){ payload, sizeof payload }, &payload_len);
     duct_do_if(!read, return rc_drop);
 
-    auto resp = duct_at(duct_new(uint8_t, 1u + duct_noise_msg2_size));
+    size_t msg2_cap = duct_noise_prog_msg_max_size(duct_noise_hs_suite(st->hs), 1u);
+    auto resp = duct_at(duct_new(uint8_t, 1u + msg2_cap));
     duct_do_if(!resp, return rc_drop);
     resp[0] = msg_type_handshake;
     size_t msg2_len = 0u;
-    if (!duct_noise_hs_write_msg2(st->hs, (duct_view_u8){}, duct_noise_msg2_size, resp + 1u, &msg2_len)) {
+    if (!duct_noise_hs_write_step(st->hs, (duct_view_cu8){},
+                                  (duct_view_u8){ resp + 1u, msg2_cap }, &msg2_len)) {
         duct_del(resp);
         return rc_drop;
     }
 
-    duct_noise_transport_t transport = {};
+    duct_noise_transport_t *transport = nullptr;
     bool split_ok = duct_noise_hs_split(st->hs, &transport);
     duct_noise_hs_destroy(st->hs);
     if (!split_ok) {
@@ -223,24 +234,24 @@ s_handle_handshake(session_state_t *st, const duct_frame_t *frame, duct_response
 static duct_result_t
 s_handle_command(session_state_t *st, const duct_frame_t *frame, duct_response_t *out)
 {
-    duct_view_u8 sealed_in = { frame->payload.data + 1u, frame->payload.size - 1u };
+    duct_view_cu8 sealed_in = { frame->payload.data + 1u, frame->payload.size - 1u };
 
     char cmd[128];
     size_t cmd_len = 0u;
-    bool opened = duct_noise_transport_unseal(&st->transport, sealed_in,
-                                              sizeof cmd, (uint8_t *)cmd, &cmd_len);
+    bool opened = duct_noise_transport_unseal(st->transport, sealed_in,
+                                              (duct_view_u8){ (uint8_t *)cmd, sizeof cmd }, &cmd_len);
     duct_do_if(!opened, return rc_drop);
 
     char reply[128];
     size_t reply_len = s_register_execute(&st->store, cmd, cmd_len, reply, sizeof reply);
 
-    size_t sealed_cap = duct_noise_transport_seal_size(reply_len);
+    size_t sealed_cap = duct_noise_transport_seal_size(st->transport, reply_len);
     auto sealed = duct_at(duct_new(uint8_t, 1u + sealed_cap));
     duct_do_if(!sealed, return rc_drop);
     sealed[0] = msg_type_command;
     duct_view_u8 plain = duct_view_bytes((duct_view_cc){ reply, reply_len });
-    size_t sealed_len = duct_noise_transport_seal(&st->transport, &plain, 1u,
-                                                  sealed_cap, sealed + 1u);
+    size_t sealed_len = duct_noise_transport_seal(st->transport, &plain, 1u,
+                                                  (duct_view_u8){ sealed + 1u, sealed_cap });
     if (!sealed_len) {
         duct_del(sealed);
         return rc_drop;
@@ -268,10 +279,11 @@ s_on_dgram([[maybe_unused]] duct_session_t *s, [[maybe_unused]] duct_conn_id_t c
 /** @brief Arguments for s_client_thread; owned by main() for the
  *  pthread_join's duration. */
 typedef struct {
-    uint16_t                    port;
-    const duct_noise_keypair_t *client_kp;
-    const uint8_t              *server_pub;
-    const uint8_t              *psk;
+    uint16_t       port;
+    const uint8_t *client_priv;
+    const uint8_t *client_pub;
+    const uint8_t *server_pub;
+    const uint8_t *psk;
 } client_args_t;
 
 /** @brief Shared failure path for the handshake below: log, destroy
@@ -285,13 +297,14 @@ s_client_fail(duct_noise_hs_t *hs, const char *why)
 }
 
 static bool
-s_client_handshake(duct_sock_t fd, duct_noise_hs_t *hs, duct_noise_transport_t *out_transport)
+s_client_handshake(duct_sock_t fd, duct_noise_hs_t *hs, duct_noise_transport_t **out_transport)
 {
     uint8_t msg1[256];
     msg1[0] = msg_type_handshake;
     size_t msg1_len = 0u;
-    if (!duct_noise_hs_write_msg1(hs, (duct_view_u8){}, sizeof(msg1) - 1u, msg1 + 1u, &msg1_len))
-        return s_client_fail(hs, "write_msg1 failed");
+    if (!duct_noise_hs_write_step(hs, (duct_view_cu8){},
+                                  (duct_view_u8){ msg1 + 1u, sizeof(msg1) - 1u }, &msg1_len))
+        return s_client_fail(hs, "write msg1 failed");
     if (send(fd, (const char *)msg1, (int)(1u + msg1_len), 0) != (int)(1u + msg1_len))
         return s_client_fail(hs, "send msg1 failed");
 
@@ -299,8 +312,13 @@ s_client_handshake(duct_sock_t fd, duct_noise_hs_t *hs, duct_noise_transport_t *
     ssize_t got = recv(fd, (char *)rbuf, sizeof rbuf, 0);
     if (got < 1 || rbuf[0] != msg_type_handshake)
         return s_client_fail(hs, "recv msg2 failed");
-    if (!duct_noise_hs_read_msg2(hs, (duct_view_u8){ rbuf + 1u, (size_t)got - 1u }))
-        return s_client_fail(hs, "read_msg2 failed (mutual auth)");
+    uint8_t empty_pay[1];
+    size_t empty_len = 0u;
+    if (!duct_noise_hs_read_step(hs, (duct_view_cu8){ rbuf + 1u, (size_t)got - 1u }, nullptr,
+                                 (duct_view_u8){}, nullptr,
+                                 (duct_view_u8){ empty_pay, sizeof empty_pay }, &empty_len)
+        || empty_len != 0u)
+        return s_client_fail(hs, "read msg2 failed (mutual auth)");
 
     bool ok = duct_noise_hs_split(hs, out_transport);
     duct_noise_hs_destroy(hs);
@@ -317,7 +335,7 @@ s_client_command(duct_sock_t fd, duct_noise_transport_t *t, const char *cmd)
     sealed[0] = msg_type_command;
     duct_view_u8 plain = duct_view_bytes((duct_view_cc){ cmd, cmd_len });
     size_t sealed_len = duct_noise_transport_seal(t, &plain, 1u,
-                                                  sizeof(sealed) - 1u, sealed + 1u);
+                                                  (duct_view_u8){ sealed + 1u, sizeof(sealed) - 1u });
     if (!sealed_len) {
         fprintf(stderr, "client: seal failed for '%s'\n", cmd);
         return false;
@@ -336,8 +354,8 @@ s_client_command(duct_sock_t fd, duct_noise_transport_t *t, const char *cmd)
 
     char reply[128];
     size_t reply_len = 0u;
-    if (!duct_noise_transport_unseal(t, (duct_view_u8){ rbuf + 1u, (size_t)got - 1u },
-                                     sizeof reply, (uint8_t *)reply, &reply_len)) {
+    if (!duct_noise_transport_unseal(t, (duct_view_cu8){ rbuf + 1u, (size_t)got - 1u },
+                                     (duct_view_u8){ (uint8_t *)reply, sizeof reply }, &reply_len)) {
         fprintf(stderr, "client: unseal failed for '%s'\n", cmd);
         return false;
     }
@@ -364,29 +382,36 @@ s_client_thread(void *arg)
     }
     printf("client: connected to 127.0.0.1:%u, starting Noise handshake\n", a->port);
 
-    auto hs = duct_noise_hs_create(a->client_kp, a->server_pub, a->psk, true);
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { a->client_priv, duct_noise_key_size },
+        .pub        = { a->client_pub,  duct_noise_key_size },
+        .remote_pub = { a->server_pub,  duct_noise_key_size },
+    };
+    const duct_view_cu8 psk_v = { a->psk, 32u };
+    auto hs = duct_noise_hs_create(nullptr, seal_framing_datagram, 1u, &cli_slot, 1u, &psk_v,
+                                   (duct_view_cu8){}, true, (duct_view_cu8){});
     if (!hs) {
         fprintf(stderr, "client: handshake state create failed\n");
         duct_sock_close(fd);
         return nullptr;
     }
 
-    duct_noise_transport_t transport = {};
+    duct_noise_transport_t *transport = nullptr;
     if (!s_client_handshake(fd, hs, &transport)) {
         duct_sock_close(fd);
         return nullptr;
     }
     printf("client: handshake established, session secured\n");
 
-    s_client_command(fd, &transport, "PING");
-    s_client_command(fd, &transport, "SET balance 100");
-    s_client_command(fd, &transport, "GET balance");
-    s_client_command(fd, &transport, "INCR balance 25");
-    s_client_command(fd, &transport, "INCR balance");
-    s_client_command(fd, &transport, "GET missing-key");
-    s_client_command(fd, &transport, "STATUS");
+    s_client_command(fd, transport, "PING");
+    s_client_command(fd, transport, "SET balance 100");
+    s_client_command(fd, transport, "GET balance");
+    s_client_command(fd, transport, "INCR balance 25");
+    s_client_command(fd, transport, "INCR balance");
+    s_client_command(fd, transport, "GET missing-key");
+    s_client_command(fd, transport, "STATUS");
 
-    duct_noise_transport_destroy(&transport);
+    duct_noise_transport_destroy(transport);
     duct_sock_close(fd);
     return nullptr;
 }
@@ -402,19 +427,22 @@ int main(void)
     const char    *err = nullptr;
     uint16_t       port = 0u;
 
-    duct_noise_keypair_t server_kp = {},
-                         client_kp = {};
+    uint8_t       srv_priv[duct_noise_key_size] = {}, srv_pub[duct_noise_key_size] = {};
+    uint8_t       cli_priv[duct_noise_key_size] = {}, cli_pub[duct_noise_key_size] = {};
     uint8_t       psk[32]      = {};
     server_ctx_t  server_ctx  = {};
     client_args_t client_args = {};
 
-    if (!duct_noise_keypair_generate(&server_kp) || !duct_noise_keypair_generate(&client_kp)) {
+    if (!duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ srv_priv, sizeof srv_priv }, (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(nullptr,
+            (duct_view_u8){ cli_priv, sizeof cli_priv }, (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         err = "keypair generation failed";
         goto cleanup;
     }
     RAND_bytes(psk, sizeof psk);
     /* One process stands in for both sides of key provisioning here: a
-     * real client reads server_kp.pub from its own config, a real server
+     * real client reads srv_pub from its own config, a real server
      * an allowlist of client keys (WireGuard's own peer-config model). */
 
     io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
@@ -423,7 +451,8 @@ int main(void)
     wire = duct_wire_create_dgram_batch(0u, false);
     if (!wire) { err = "wire create failed"; goto cleanup; }
 
-    server_ctx.server_kp = server_kp;
+    memcpy(server_ctx.server_priv, srv_priv, sizeof srv_priv);
+    memcpy(server_ctx.server_pub,  srv_pub,  sizeof srv_pub);
     memcpy(server_ctx.psk, psk, sizeof psk);
     proto = duct_proto_create(&(duct_proto_cfg_t){
         .name = "noise-register", .wire = wire,
@@ -448,8 +477,8 @@ int main(void)
     }
     printf("server: listening on 127.0.0.1:%u (Noise-secured register service)\n", port);
 
-    client_args = (client_args_t){ .port = port, .client_kp = &client_kp,
-                                   .server_pub = server_kp.pub, .psk = psk };
+    client_args = (client_args_t){ .port = port, .client_priv = cli_priv,
+                                   .client_pub = cli_pub, .server_pub = srv_pub, .psk = psk };
     if (pthread_create(&client_th, nullptr, s_client_thread, &client_args) != 0) {
         err = "client thread create failed";
         goto cleanup;
@@ -464,8 +493,10 @@ cleanup:
     duct_proto_destroy(proto);
     OPENSSL_cleanse(&server_ctx, sizeof server_ctx);
     OPENSSL_cleanse(psk, sizeof psk);
-    OPENSSL_cleanse(&client_kp, sizeof client_kp);
-    OPENSSL_cleanse(&server_kp, sizeof server_kp);
+    OPENSSL_cleanse(cli_priv, sizeof cli_priv);
+    OPENSSL_cleanse(cli_pub, sizeof cli_pub);
+    OPENSSL_cleanse(srv_priv, sizeof srv_priv);
+    OPENSSL_cleanse(srv_pub, sizeof srv_pub);
 
     if (err) {
         fprintf(stderr, "noise_register: %s\n", err);

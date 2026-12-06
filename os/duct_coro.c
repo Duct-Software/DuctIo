@@ -2,15 +2,13 @@
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
 /** @file duct_coro.c
- *  @brief Stackful coroutine backend: stack pool, per-thread scheduler
- *  state, resume/yield/wait around the per-ISA context switch.
+ *  @brief Stack pool and per-thread context switch for stackful coroutines.
  *
- *  @par Scope
- *  - Owns: stack pool allocation, guard-page protection, resume/yield/wait.
- *  - Run and wait queues live with the coroutine runtime.
- *
- *  Windows adds one platform step: @ref duct_coro_resume patches the NT_TIB
- *  stack bounds around each switch, via the s_teb_* accessors below.
+ *  Each slot is a guard page and a stack, with the coroutine record at the
+ *  top of the usable stack. Windows writes @c NT_TIB @c StackBase and
+ *  @c StackLimit around a switch: @c _chkstk and SEH read them to decide
+ *  whether @c rsp is in range. MinGW exposes no named TEB field, so the
+ *  accessors read @c gs.
  */
 
 #include "duct_coro.h"
@@ -45,7 +43,9 @@ static thread_local size_t s_coro_stack_usable;
 static_assert(offsetof(NT_TIB, StackBase) == 0x08 && offsetof(NT_TIB, StackLimit) == 0x10,
     "NT_TIB layout changed — s_teb_* accessors assume gs:0x08/0x10");
 
-/** @brief Current thread's NT_TIB.StackBase. */
+/** @brief @c NT_TIB StackBase of the current thread.
+ *  @return The stack base the TEB records.
+ */
 static inline void *s_teb_stack_base(void)
 {
     void *v;
@@ -53,13 +53,15 @@ static inline void *s_teb_stack_base(void)
     return v;
 }
 
-/** @brief Set current thread's NT_TIB.StackBase. */
+/** @brief Store @p v as the current thread's @c NT_TIB StackBase. */
 static inline void s_teb_set_stack_base(void *v)
 {
     __asm__ volatile ("movq %0, %%gs:%c1" :: "r" (v), "i" (offsetof(NT_TIB, StackBase)) : "memory");
 }
 
-/** @brief Current thread's NT_TIB.StackLimit. */
+/** @brief @c NT_TIB StackLimit of the current thread.
+ *  @return The stack limit the TEB records.
+ */
 static inline void *s_teb_stack_limit(void)
 {
     void *v;
@@ -67,7 +69,7 @@ static inline void *s_teb_stack_limit(void)
     return v;
 }
 
-/** @brief Set current thread's NT_TIB.StackLimit. */
+/** @brief Store @p v as the current thread's @c NT_TIB StackLimit. */
 static inline void s_teb_set_stack_limit(void *v)
 {
     __asm__ volatile ("movq %0, %%gs:%c1" :: "r" (v), "i" (offsetof(NT_TIB, StackLimit)) : "memory");
@@ -75,7 +77,7 @@ static inline void s_teb_set_stack_limit(void *v)
 
 #endif
 
-/** @brief Entry trampoline: run func(arg), mark done, switch back to the scheduler. */
+/** @brief Run the coroutine function, mark it done, and switch back to the scheduler. */
 static void s_coro_entry(void)
 {
     auto co = s_coro_current;

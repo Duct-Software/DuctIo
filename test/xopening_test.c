@@ -37,17 +37,17 @@ typedef struct {
 } src_t;
 
 /** @brief Test source handing out @c len[idx] bytes of @c idx * 16 + position. */
-static size_t src_next(void *ctx, unsigned idx, uint8_t *out, size_t cap)
+static size_t src_next(void *ctx, unsigned idx, duct_view_u8 out)
 {
     auto src = (src_t *)ctx;
     src->skew += idx != src->asks;
     ++src->asks;
-    src->room = cap;
+    src->room = out.size;
     if (idx >= src->count)
         return 0u;
     size_t n = src->len[idx];
-    for (size_t j = 0u; j < n && n <= cap; ++j)
-        out[j] = (uint8_t)(idx * 16u + j);
+    for (size_t j = 0u; j < n && n <= out.size; ++j)
+        out.data[j] = (uint8_t)(idx * 16u + j);
     return n;
 }
 
@@ -78,7 +78,7 @@ static const char *sc_emit(void)
     uint8_t buf[64];
     src_t src = { .len = { 5u, 9u, 20u, 1u }, .count = 4u };
     sink_t sink = { .refuse_at = ~0u };
-    unsigned took = duct_x_opening_emit(src_next, &src, buf, sizeof buf, sink_put, &sink);
+    unsigned took = duct_x_opening_emit(src_next, &src, (duct_view_u8){ buf, sizeof buf }, sink_put, &sink);
     if (took != 4u || sink.taken != 4u || src.asks != 5u || src.skew)
         return "the loop did not ask once per packet and once more for the end, from 0";
     for (unsigned i = 0u; i < 4u; ++i)
@@ -89,19 +89,19 @@ static const char *sc_emit(void)
 
     src = (src_t){ .len = { 5u, 70u, 3u, 3u }, .count = 4u };
     sink = (sink_t){ .refuse_at = ~0u };
-    took = duct_x_opening_emit(src_next, &src, buf, sizeof buf, sink_put, &sink);
+    took = duct_x_opening_emit(src_next, &src, (duct_view_u8){ buf, sizeof buf }, sink_put, &sink);
     if (took != 1u || sink.taken != 1u)
         return "a packet past the room did not end the opening";
 
     src = (src_t){ .len = { 5u, 6u, 7u, 8u }, .count = 4u };
     sink = (sink_t){ .refuse_at = 2u };
-    took = duct_x_opening_emit(src_next, &src, buf, sizeof buf, sink_put, &sink);
+    took = duct_x_opening_emit(src_next, &src, (duct_view_u8){ buf, sizeof buf }, sink_put, &sink);
     if (took != 2u || src.asks != 3u)
         return "a refusing sink did not end the opening at its refusal";
 
     src = (src_t){ .count = 0u };
     sink = (sink_t){ .refuse_at = ~0u };
-    took = duct_x_opening_emit(src_next, &src, buf, sizeof buf, sink_put, &sink);
+    took = duct_x_opening_emit(src_next, &src, (duct_view_u8){ buf, sizeof buf }, sink_put, &sink);
     if (took != 0u || src.asks != 1u)
         return "an empty source did not end the opening at once";
     return nullptr;

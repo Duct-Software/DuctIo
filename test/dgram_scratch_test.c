@@ -65,19 +65,25 @@ static const void *g_seen_at;
 static size_t      g_seen_len;
 static uint8_t     g_seen_bytes[sent_len];
 
-static duct_resolve_disposition_t
-capture([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek,
-        [[maybe_unused]] duct_handle_t *out_tok, [[maybe_unused]] duct_conn_id_t *out_conn_id,
-        [[maybe_unused]] void **out_user_ctx, [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+capture([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     ++g_seen;
     g_seen_at = peek.data;
     g_seen_len = peek.size;
     memcpy(g_seen_bytes, peek.data, duct_min(peek.size, sizeof g_seen_bytes));
-    return resolve_reject;
+    return (duct_preparse_answer_t){ .disp = resolve_reject };
 }
 
-static duct_proto_t g_proto = { .cfg = { .preparse = capture, .preparse_mode = resolve_sync } };
+/* The classifier's hold takes and releases a real proto: the destroy's
+ * zero-holds assert proves each drain gave its hold back. */
+static duct_result_t
+on_frame([[maybe_unused]] duct_session_t *s, [[maybe_unused]] duct_conn_id_t conn_id,
+         [[maybe_unused]] const duct_frame_t *frame, [[maybe_unused]] duct_response_t *out,
+         [[maybe_unused]] void *proto_state)
+{
+    return rc_ok;
+}
 
 static void fill(uint8_t bytes[static sent_len], uint8_t seed)
 {
@@ -105,17 +111,25 @@ static void check_scratch_read(duct_vmq_mpsc_t *wfq)
     auto rx = uc_bind(&port);
     auto tx = uc_connect(port);
     assert(rx != duct_sock_bad && tx != duct_sock_bad);
+    /* The drain's dry pass reads past the queue and relies on the socket
+     * answering empty at once: an engine listener is non-blocking from its
+     * own open path, and this hand-made one answers to the same discipline. */
+    th_set_nonblock(rx);
 
     auto pool = duct_new(duct_x_slot_pool_t);
-    auto protos = duct_at(duct_new(const duct_proto_t *, 1u));
+    auto box = duct_at(duct_new(duct_protos_box_t, 1u, alignof(max_align_t), sizeof(const duct_proto_t *)));
     auto l = duct_new(duct_listener_t);
-    assert(pool && protos && l);
-    protos[0] = &g_proto;
+    auto proto = duct_proto_create(&(duct_proto_cfg_t){
+        .name = "dgram-scratch", .on_frame = on_frame,
+        .preparse = capture, .preparse_mode = resolve_sync, .max_response = 64u,
+    });
+    assert(pool && box && l && proto);
+    box->n = 1u;
+    box->protos[0] = proto;
     l->listen_fd = rx;
     l->xport_type = x_udp;
     l->rx_slots = pool;
-    l->protos = protos;
-    l->n_protos = 1u;
+    l->box = box;
 
     s_io_this = t;
     if (t->dgram_scratch) {
@@ -164,6 +178,7 @@ static void check_scratch_read(duct_vmq_mpsc_t *wfq)
     duct_sock_close(tx);
     s_io_this = nullptr;
     duct_io_cleanup();
+    duct_proto_destroy(proto);
 }
 
 int main(void)

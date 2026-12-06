@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 Duct Software, authors: Constantin Papizh, Dmitriy Puzyrkov, Olzhas Zharasbayev */
 
+/** @file duct_core.c
+ *  @brief Darwin side of the memory, wait and thread primitives.
+ *
+ *  Stores the page size and the online CPU count, raises the descriptor limit,
+ *  and performs the anonymous mappings, the address wait and the stop-signal
+ *  hook. Pinning is not available. Tun offload and UDP segmentation are reported
+ *  absent.
+ */
+
 #define __STDC_WANT_LIB_EXT1__ 1
 
 #include "duct_core.h"
@@ -26,17 +35,21 @@ bool duct_x_has_gso(void) { return false; }
 size_t duct_x_vnet_hdr_len([[maybe_unused]] int fd) { return 0u; }
 
 static void duct_ctor(void) __attribute__((constructor));
+/** @brief Process startup.
+ *  Runs as a constructor before @c main.
+ *  Stores the page size, or 4096 when @c sysconf of @c _SC_PAGESIZE fails, and
+ *  the online CPU count, or 1 when @c sysconf of @c _SC_NPROCESSORS_ONLN fails.
+ *  Raises the soft descriptor limit to the smaller of the hard limit and
+ *  @c OPEN_MAX. @c setrlimit rejects a soft limit of @c RLIM_INFINITY, the
+ *  usual hard value here. Aborts when the limit is still below
+ *  @c duct_runtime_max_fds.
+ */
 static void duct_ctor(void)
 {
     long n = sysconf(_SC_PAGESIZE);
     pg_size = n > 0 ? (size_t)n : 4096u;
     n = sysconf(_SC_NPROCESSORS_ONLN);
     cpu_count = n > 0 ? (unsigned)n : 1u;
-    /* A full engine needs duct_runtime_max_fds descriptors, more than the usual soft
-     * default of 256: the soft limit goes up to its ceiling first, and a limit still
-     * short of that stops the process here, ahead of main. setrlimit answers EINVAL to a
-     * soft limit of RLIM_INFINITY, the usual hard value here, and its manual prescribes
-     * OPEN_MAX as the ceiling. */
     struct rlimit fds;
     if (getrlimit(RLIMIT_NOFILE, &fds) == 0) {
         rlim_t ceiling = duct_min(fds.rlim_max, (rlim_t)OPEN_MAX),
@@ -51,8 +64,11 @@ static void duct_ctor(void)
     }
 }
 
-/** @brief Map @p size bytes, rounded up to the page size, with protection @p prot.
- *  @return Zeroed handle on failure.
+/** @brief Map at least @p size bytes with protection @p prot.
+ *  The length is rounded up to the page size from @c sysconf. The mapping is
+ *  private and anonymous.
+ *  @return A handle with @c base and @c size. A zeroed handle when @p size is 0,
+ *          the page size or the rounded length is 0, or @c mmap fails.
  */
 static duct_vm_handle_t s_vm_map(size_t size, int prot)
 {
@@ -81,8 +97,9 @@ duct_vm_handle_t duct_vm_reserve_lazy(size_t size)
     return s_vm_map(size, PROT_READ | PROT_WRITE);
 }
 
-/* mprotect read-write and mlock, then MADV_ZERO_WIRED_PAGES, whose answer is not read. A failure of
- * the first two unlocks the range and makes it inaccessible again. */
+/* mprotect to read/write, then mlock. MADV_ZERO_WIRED_PAGES is applied and its
+ * result is ignored. A failure of either call unlocks the range and makes it
+ * inaccessible. */
 duct_result_t duct_vm_lock(void *base, size_t size)
 {
     if (mprotect(base, size, PROT_READ | PROT_WRITE) == 0 && mlock(base, size) == 0) {
@@ -101,9 +118,8 @@ void duct_vm_del(duct_vm_handle_t *h)
     *h = (duct_vm_handle_t){};
 }
 
-/* MADV_FREE_REUSABLE takes the pages out of the footprint at once. A page written
- * again keeps its data and counts once the pageout scan finds it in use, so no
- * MADV_FREE_REUSE precedes the reuse. */
+/* MADV_FREE_REUSABLE lets the kernel reclaim the pages. A page written again
+ * before reclaim keeps its data, so the reuse does not call MADV_FREE_REUSE. */
 void duct_vm_discard(void *base, size_t size)
 {
     if (size)
@@ -113,6 +129,11 @@ void duct_vm_discard(void *base, size_t size)
 duct_result_t duct_vm_commit([[maybe_unused]] void *base, [[maybe_unused]] size_t size)
 {
     return rc_ok;
+}
+
+void duct_vm_decommit(void *base, size_t size)
+{
+    duct_vm_discard(base, size);
 }
 
 void duct_vm_reuse(void *base, size_t size)
@@ -164,12 +185,12 @@ void duct_futex_wake(void *addr, uint32_t count)
             return;
 }
 
-/* One list serves duct_thread_block_stop_signals and the stop hook, so a
- * signal the hook handles is one the engine's threads block. */
+/** @brief Signals the stop hook handles and engine threads block. */
 static const int s_stop_signals[] = { SIGINT, SIGTERM, SIGHUP };
 
 static constexpr unsigned s_stop_count = sizeof s_stop_signals / sizeof *s_stop_signals;
 
+/** @brief Handlers replaced by @c duct_stop_hook_arm. */
 static struct sigaction s_stop_previous[s_stop_count];
 
 void duct_thread_block_stop_signals(void)
@@ -181,7 +202,12 @@ void duct_thread_block_stop_signals(void)
     duct_discard pthread_sigmask(SIG_BLOCK, &stop, nullptr);
 }
 
-static void s_on_stop_signal([[maybe_unused]] int signo)
+/** @brief Handler for the stop signals.
+ *  Saves @c errno, calls @c duct_on_stop_signal, then restores @c errno.
+ *  Uninstrumented under ThreadSanitizer: the runtime is not reentrant from
+ *  a signal handler.
+ */
+duct_no_tsan static void s_on_stop_signal([[maybe_unused]] int signo)
 {
     int saved = errno;
     duct_on_stop_signal();
@@ -202,7 +228,9 @@ void duct_stop_hook_disarm(void)
         duct_discard sigaction(s_stop_signals[i], &s_stop_previous[i], nullptr);
 }
 
-/** @brief Convert @p tv to nanoseconds. */
+/** @brief Convert @p tv to nanoseconds.
+ *  @return @c tv_sec * 1000000000 + @c tv_usec * 1000.
+ */
 static uint64_t s_timeval_ns(struct timeval tv)
 {
     return (uint64_t)tv.tv_sec * 1000000000ull + (uint64_t)tv.tv_usec * 1000u;

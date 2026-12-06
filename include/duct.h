@@ -201,6 +201,9 @@ duct_result_t duct_listener_bind(duct_engine_t *e, const duct_listener_cfg_t *cf
                                   duct_sock_t *out_fds, unsigned max_fds,
                                   unsigned *out_n_fds);
 
+duct_result_t duct_listener_protos_set(duct_engine_t *e, duct_sock_t fd,
+                                       const duct_proto_t *const *protos, unsigned n);
+
 /** @brief Open an outbound connection; one session for the link.
  *
  *  A call returning @c rc_ok ends in @c on_session_open, or with a null session
@@ -456,9 +459,11 @@ duct_result_t duct_session_invoke_done(duct_engine_t *e,
  *  @param tok  Session token.
  *  @param fn   Work to run on the worker.
  *  @param ctx  Argument forwarded to @p fn.
- *  @return The result @c fn returned, on success.
- *  @retval rc_closed   @p tok is stale or the engine is not running.
- *  @retval rc_timeout  The bound elapsed first.
+ *  @return The code @c fn returned, when @c fn finished before the bound.
+ *          @c rc_closed when @p tok is stale, the engine is not running, or the post was refused.
+ *          @c rc_timeout when the bound elapsed first.
+ *          @c rc_invalid_arg when @p e or @p fn is null.
+ *          @c rc_no_memory when the wait record cannot be allocated.
  */
 duct_result_t duct_session_invoke_sync(duct_engine_t *e,
                                         duct_handle_t tok,
@@ -561,6 +566,7 @@ typedef struct duct_rt_stats {
              batch_partial_defer, /**< Partial batch defers (batch_defer_idx > 0). */
              defer_oom_drop,     /**< Frames ack+dropped: a defer-node alloc failed. */
              commit_internal,    /**< Commits that hit transient TX backpressure. */
+             unseal_refused,     /**< Datagrams whose unseal failed or held no whole inner frame. */
              retry_saved,        /**< Successful emit/frame/timer retry saves. */
              fastpath_armed_skip, /**< x_udp_peer/x_tcp/x_raw/x_raw_packet worker
                                     *  fast-path sends skipped without a syscall,
@@ -716,14 +722,14 @@ typedef struct duct_rt_stats {
  */
 #define duct_rt_stats_members(apply)                                                               \
     apply(wfq_drain) apply(futex_wait) apply(rx_resume_post) apply(batch_partial_defer)            \
-    apply(defer_oom_drop) apply(commit_internal) apply(retry_saved) apply(fastpath_armed_skip)     \
-    apply(fastpath_eagain) apply(dgram_shared_tx_drop) apply(tx_drain_posts)                       \
-    apply(tx_drain_deduped) apply(wfq_push_full) apply(fence_push_full) apply(rx_full_latch)       \
-    apply(io_loop_pass) apply(io_busy_spin) apply(io_busy_enter) apply(io_busy_exit)               \
-    apply(dgram_tx_real_kick) apply(dgram_tx_real_kick_idle) apply(dgram_hop_swap_fail)            \
-    apply(dgram_hop_wheel_give) apply(dgram_hop_wheel_reap) apply(dgram_hop_wheel_extend)          \
-    apply(dgram_hop_wheel_forced) apply(dgram_hop_band_taken) apply(dgram_hop_band_stall)          \
-    apply(dgram_hop_band_drop) apply(dgram_hop_band_error)                                         \
+    apply(defer_oom_drop) apply(commit_internal) apply(unseal_refused) apply(retry_saved)          \
+    apply(fastpath_armed_skip) apply(fastpath_eagain) apply(dgram_shared_tx_drop)                  \
+    apply(tx_drain_posts) apply(tx_drain_deduped) apply(wfq_push_full) apply(fence_push_full)      \
+    apply(rx_full_latch) apply(io_loop_pass) apply(io_busy_spin) apply(io_busy_enter)              \
+    apply(io_busy_exit) apply(dgram_tx_real_kick) apply(dgram_tx_real_kick_idle)                   \
+    apply(dgram_hop_swap_fail) apply(dgram_hop_wheel_give) apply(dgram_hop_wheel_reap)             \
+    apply(dgram_hop_wheel_extend) apply(dgram_hop_wheel_forced) apply(dgram_hop_band_taken)        \
+    apply(dgram_hop_band_stall) apply(dgram_hop_band_drop) apply(dgram_hop_band_error)             \
     apply(dgram_shared_rx_drop)           \
     apply(dgram_rx_slot_route) apply(dgram_rx_slot_copy) apply(dgram_tx_batch_calls)              \
     apply(dgram_tx_batch_msgs) apply(dgram_tx_batch_max) apply(dgram_fast_sent)                    \

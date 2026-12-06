@@ -130,57 +130,51 @@ on_timer_hold([[maybe_unused]] duct_session_t *s, [[maybe_unused]] duct_response
 
 enum pp_mode { pp_reject, pp_not_me, pp_join_held, pp_join_real, pp_join_stale, pp_join_occupied, pp_new_ctx };
 
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 preparse(void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-         [[maybe_unused]] duct_view_u8 peek, duct_handle_t *out_tok,
-         duct_conn_id_t *out_conn_id, void **out_user_ctx,
-         [[maybe_unused]] size_t *out_lead)
+         [[maybe_unused]] duct_view_u8 peek)
 {
     auto mode = (enum pp_mode)(uintptr_t)ctx;
-    duct_resolve_disposition_t disp = resolve_reject;
+    duct_preparse_answer_t ans = { .disp = resolve_reject };
     switch (mode) {
     case pp_reject:
-        disp = resolve_reject;
+        ans.disp = resolve_reject;
         break;
     case pp_not_me:
-        disp = resolve_not_me;
+        ans.disp = resolve_not_me;
         break;
     case pp_join_held:
         /* The first connection joins; every later one is the test's marker, whatever its read held. */
         if (duct_atomic_load(&g_preparse_calls, acquire) != 0) {
-            disp = resolve_reject;
+            ans.disp = resolve_reject;
             break;
         }
         [[fallthrough]];
-    case pp_join_real: {
-        auto tok = duct_atomic_load(&g_ctrl_tok, acquire);
-        duct_atomic_store(&g_preparse_gen, (unsigned)s_tok_gen(tok), relaxed);
-        *out_tok = tok;
-        *out_conn_id = 1u;
-        disp = s_tok_gen(tok) ? resolve_join : resolve_reject;
+    case pp_join_real:
+        ans.tok = duct_atomic_load(&g_ctrl_tok, acquire);
+        duct_atomic_store(&g_preparse_gen, (unsigned)s_tok_gen(ans.tok), relaxed);
+        ans.conn_id = 1u;
+        ans.disp = s_tok_gen(ans.tok) ? resolve_join : resolve_reject;
         break;
-    }
     case pp_join_stale:
-        *out_tok = (duct_handle_t)(((uint64_t)999u << 32) | 999u);
-        *out_conn_id = 1u;
-        disp = resolve_join;
+        ans.tok = (duct_handle_t)(((uint64_t)999u << 32) | 999u);
+        ans.conn_id = 1u;
+        ans.disp = resolve_join;
         break;
-    case pp_join_occupied: {
-        auto tok = duct_atomic_load(&g_ctrl_tok, acquire);
-        duct_atomic_store(&g_preparse_gen, (unsigned)s_tok_gen(tok), relaxed);
-        *out_tok = tok;
-        *out_conn_id = 0u;   /* conn 0 is the control leg — occupied */
-        disp = s_tok_gen(tok) ? resolve_join : resolve_reject;
+    case pp_join_occupied:
+        ans.tok = duct_atomic_load(&g_ctrl_tok, acquire);
+        duct_atomic_store(&g_preparse_gen, (unsigned)s_tok_gen(ans.tok), relaxed);
+        ans.conn_id = 0u;   /* conn 0 is the control leg — occupied */
+        ans.disp = s_tok_gen(ans.tok) ? resolve_join : resolve_reject;
         break;
-    }
     case pp_new_ctx:
-        *out_user_ctx = (void *)0xC0FFEEu;
-        disp = resolve_new;
+        ans.user_ctx = (void *)0xC0FFEEu;
+        ans.disp = resolve_new;
         break;
     }
     duct_atomic_fetch(add, &g_preparse_calls, 1, relaxed);
-    duct_atomic_store(&g_preparse_disp, (int)disp, relaxed);
-    return disp;
+    duct_atomic_store(&g_preparse_disp, (int)ans.disp, relaxed);
+    return ans;
 }
 
 /* ── Harness ──────────────────────────────────────────────────────── */

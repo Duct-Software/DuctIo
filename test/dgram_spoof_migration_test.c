@@ -78,23 +78,22 @@ on_dgram([[maybe_unused]] duct_session_t *s, [[maybe_unused]] duct_conn_id_t con
     return rc_ok;
 }
 
-static duct_resolve_disposition_t
-preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-         duct_view_u8 peek, duct_handle_t *out_tok,
-         duct_conn_id_t *out_conn_id, [[maybe_unused]] void **out_user_ctx,
-         [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size < sizeof(uint32_t))
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     uint32_t cid;
     memcpy(&cid, peek.data, sizeof cid);
     if (cid != k_cid)
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     if (!duct_atomic_load(&g_open, acquire))
-        return resolve_new;
-    *out_tok = duct_atomic_load(&g_tok, acquire);
-    *out_conn_id = duct_conn_id_primary;
-    return resolve_join;
+        return (duct_preparse_answer_t){ .disp = resolve_new };
+    return (duct_preparse_answer_t){
+        .disp = resolve_join,
+        .tok = duct_atomic_load(&g_tok, acquire),
+        .conn_id = duct_conn_id_primary,
+    };
 }
 
 static duct_result_t
@@ -247,17 +246,17 @@ static const char *sc_spoof_does_not_redirect(void)
     return error;
 }
 
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 preparse_sealed([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-                [[maybe_unused]] duct_view_u8 peek, duct_handle_t *out_tok,
-                duct_conn_id_t *out_conn_id, [[maybe_unused]] void **out_user_ctx,
-                [[maybe_unused]] size_t *out_lead)
+                [[maybe_unused]] duct_view_u8 peek)
 {
     if (!duct_atomic_load(&g_open, acquire))
-        return resolve_new;
-    *out_tok = duct_atomic_load(&g_tok, acquire);
-    *out_conn_id = duct_conn_id_primary;
-    return resolve_join;
+        return (duct_preparse_answer_t){ .disp = resolve_new };
+    return (duct_preparse_answer_t){
+        .disp = resolve_join,
+        .tok = duct_atomic_load(&g_tok, acquire),
+        .conn_id = duct_conn_id_primary,
+    };
 }
 
 static duct_result_t

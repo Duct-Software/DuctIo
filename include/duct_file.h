@@ -91,6 +91,16 @@ duct_nonnull(1, 2) duct_result_t duct_file_write(duct_file_t *f, const void *src
  */
 duct_nonnull(1) duct_result_t duct_file_flush(duct_file_t *f);
 
+duct_nonnull(1) duct_result_t duct_file_setbuf(duct_file_t *f, size_t bytes);
+
+/** @brief Whether the stream @p out draws ANSI color: a terminal, with the VT
+ *  processing of its console switched on where the platform asks for it.
+ *  The verdict is fixed for the life of the stream; the call takes it once.
+ *  @param out  Stream to test, an unbuffered text or byte stream.
+ *  @return True when escape bytes in writes to @p out render as color.
+ */
+duct_nonnull(1) bool duct_file_color_vt(FILE *out);
+
 /** @brief Set the position of @p f to @p off bytes from the start, the one seek the module takes.
  *  @return @c rc_ok, or @c rc_fatal when the OS refuses.
  */

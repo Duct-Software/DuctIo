@@ -28,6 +28,9 @@ static const char *sc_trim(void)
     expect(!duct_str_trim(s_of("")).size, "an empty span grew");
     expect(duct_str_blank(' ') && duct_str_blank('\t') && !duct_str_blank('\n') && !duct_str_blank('x'),
            "the blank set is not space and tab alone");
+    expect(duct_str_ws(' ') && duct_str_ws('\t') && duct_str_ws('\r') && duct_str_ws('\n')
+               && !duct_str_ws('x') && !duct_str_ws('\0'),
+           "the list-blank set is not blank, carriage return and line feed alone");
     return nullptr;
 }
 

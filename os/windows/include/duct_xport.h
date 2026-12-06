@@ -275,15 +275,15 @@ static inline void duct_x_tcp_close_diag(SOCKET fd, duct_close_reason_t reason)
         int so_err = 0;
         int so_len = (int)sizeof so_err;
         duct_discard getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&so_err, &so_len);
-        duct_log(stderr, "duct: tcp close reason %u fd %u so_error %d (no tcp info)",
+        duct_log(stderr, "duct", duct_log_lvl_info, "tcp close reason %u fd %u so_error %d (no tcp info)",
                  (unsigned)reason, (unsigned)fd, so_err);
         return;
     }
     int so_err = 0;
     int so_len = (int)sizeof so_err;
     duct_discard getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&so_err, &so_len);
-    duct_log(stderr,
-             "duct: tcp close reason %u fd %u so_error %d state %lu rtt_us %lu "
+    duct_log(stderr, "duct", duct_log_lvl_info,
+             "tcp close reason %u fd %u so_error %d state %lu rtt_us %lu "
              "retrans %lu timeouts %lu syn_retrans %u",
              (unsigned)reason, (unsigned)fd, so_err, info.State, info.RttUs,
              info.BytesRetrans, info.TimeoutEpisodes, (unsigned)info.SynRetrans);

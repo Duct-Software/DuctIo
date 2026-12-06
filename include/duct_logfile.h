@@ -3,7 +3,7 @@
 
 /** @file duct_logfile.h
  *  @brief The engine log's file arm: a file sink over the process's logger slot, and the
- *  resolver of the platform's default log directory.
+ *  resolver of the platform's default state directory.
  *
  *  The host opens the file at boot, installs the sink as the process's logger and names the
  *  product's name; @c duct_log then hands the sink every finished line of the process through
@@ -55,7 +55,7 @@ typedef struct {
  */
 duct_nonnull(1) void duct_logfile_fini(duct_logfile_t *sink);
 
-/** @brief Fill @p buf with the platform's default directory for @p product and make it.
+/** @brief Fill @p buf with the platform's default state directory for @p product and make it.
  *  The directory stands one level under the platform's base: @c %LOCALAPPDATA% on Windows,
  *  @c %ProgramData% behind it for a service or a system account; @c $XDG_STATE_HOME on
  *  Linux, @c $HOME/.local/state behind it, @c /var/log for the system context;
@@ -66,7 +66,7 @@ duct_nonnull(1) void duct_logfile_fini(duct_logfile_t *sink);
  *          the host passes an explicit path or runs console-only, its diag naming the loss
  *          without a path.
  */
-[[nodiscard]] duct_nonnull(1, 3) bool duct_logfile_default_dir(char *buf, size_t cap, const char *product);
+[[nodiscard]] duct_nonnull(1, 3) bool duct_set_state_dir(char *buf, size_t cap, const char *product);
 
 #ifdef __cplusplus
 }

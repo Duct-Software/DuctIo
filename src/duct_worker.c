@@ -25,10 +25,12 @@
 #include "duct_build_config.h"
 #include "duct_conn_block.h"
 #include "duct_session_block.h"
-#include "../pool/duct_block_pool.h"
+#include "duct_block_pool.h"
+#include "duct_log.h"
 #include "duct_relay.h"
 #include "duct_dgram_out.h"
 #include "duct_protocol.h"
+#include "duct_proto.h"
 #include "duct_session.h"
 #include "duct_stats.h"
 #include "duct_span.h"
@@ -187,6 +189,7 @@ static duct_tx_hold_t *s_conn_tx_hold(const duct_conn_t *conn)
 /** @brief Unbounded drain quota sentinel. */
 static constexpr size_t   wfq_quota_none          = SIZE_MAX;
 static constexpr unsigned worker_ext_drain_quota  = 16u;
+static constexpr unsigned worker_log_lines_quota  = 256u;
 static constexpr size_t   egress_lane_cap = kbytes(256u);
 
 /** @brief Fraction of the key lifetime each arm pulls its fire forward within. */
@@ -483,13 +486,97 @@ static_assert(offsetof(duct_worker_t, wake_latch) < offsetof(duct_worker_t, time
     "the fields other threads write fill cachelines of their own");
 
 typedef struct {
-    duct_worker_t   *workers;
-    pthread_t       *threads;
-    unsigned         n_workers;
-    uint64_t         seal_key_lifetime_ms;
+    duct_worker_t    *workers;
+    pthread_t        *threads;
+    unsigned          n_workers;
+    uint64_t _Atomic  warm;
+    uint64_t          seal_key_lifetime_ms;
+    duct_block_pool_t log_blocks;
 } duct_worker_module_state_t;
 
 static duct_worker_module_state_t s_wmod;
+
+duct_msg_chain_decl(duct_msg_log_line,
+    FILE           *out;
+    uint16_t        len;   /**< Body bytes, a line never passes log_line_max. */
+    duct_log_lvl_t  lvl;
+    uint8_t         spare;
+    uint32_t        blk;
+    char            text[];
+);
+
+/* A pooled node's block returns with the thread's next release commit and
+ * the drain's exec_done path never touches the node again; a heap node frees
+ * like any message. */
+static duct_exec_rc_t s_msg_exec_log_line(void *self)
+{
+    auto m = (duct_msg_log_line *)self;
+    duct_log_cell_put(m->out, m->lvl, m->text, m->len);
+    if (m->blk == duct_blk_none)
+        return duct_msg_done(m);
+    duct_block_pool_release_defer(&s_wmod.log_blocks, m->blk);
+    return exec_done;
+}
+
+static thread_local unsigned s_log_pick;
+static thread_local unsigned s_log_home = duct_worker_none;
+
+static unsigned s_log_warm_pick(void)
+{
+    uint64_t warm = duct_atomic_load(&s_wmod.warm, relaxed);
+    if (s_log_home < s_wmod.n_workers && (warm >> s_log_home) & 1u)
+        return s_log_home;
+    auto n = s_wmod.n_workers;
+    unsigned k = s_log_pick++ % n, id = k;
+    if (warm) {
+        unsigned s = k & 63u;
+        uint64_t rot = (warm >> s) | (warm << ((64u - s) & 63u));
+        if (n < 64u) {
+            rot &= (1ull << n) - 1ull;
+            if (rot) {
+                unsigned bit = (unsigned)__builtin_ctzll(rot);
+                id = s + bit < n ? s + bit : k;
+            }
+        } else
+            id = (s + (unsigned)__builtin_ctzll(rot)) & 63u;
+    }
+    s_log_home = id;
+    return id;
+}
+
+static bool s_log_handoff(FILE *out, duct_log_lvl_t lvl, const char *line, size_t len)
+{
+    auto id = s_log_warm_pick();
+    auto blk = duct_block_pool_acquire(&s_wmod.log_blocks);
+    duct_msg_log_line *m;
+    if (blk == duct_blk_none) {
+        m = duct_msg_new(duct_msg_log_line, s_msg_exec_log_line, msg_kind_log_line, len);
+        if (!m)
+            return false;
+    } else {
+        m = (duct_msg_log_line *)duct_block_pool_at(&s_wmod.log_blocks, blk);
+        m->msg.exec_fn = s_msg_exec_log_line;
+        m->msg.arg = (void *)msg_kind_log_line;
+    }
+    m->out = out;
+    m->len = (uint16_t)len;
+    m->lvl = lvl;
+    m->blk = blk;
+    memcpy(m->text, line, len);
+    if (!duct_worker_post_ctrl_msg(id, &m->msg)) {
+        if (blk == duct_blk_none)
+            duct_msg_done(m);
+        else
+            duct_block_pool_release(&s_wmod.log_blocks, blk, 0u);
+        return false;
+    }
+    return true;
+}
+
+duct_log_handoff_fn duct_worker_log_handoff(void)
+{
+    return s_log_handoff;
+}
 
 #if DUCT_RUNTIME_STATS
 const duct_worker_rt_t *duct_worker_rtstats(unsigned worker_id)
@@ -673,15 +760,7 @@ s_payload_classify(duct_view_u8 payload, duct_send_flags_t flags,
     return payload_copy;
 }
 
-#if !DUCT_EVENTS_MODEL_IOCP /* the lane-tx batch entries are the reactive
-                             * backends' alone; iocp's outbox packs views */
-/** @brief Build the payload span of one @c x_udp_shared batch entry
- *  (§2.4: @c { hdr[16], duct_span_t }): §2.1's recognition over the response,
- *  the copy class landing in a heap block the entry owns.
- *
- *  @return true with @p out_span held (pin or owned copy); false when the
- *          copy's allocation fails — the caller's @c rc_again path.
- */
+/* Stage a copy when payload_classify found no zero-copy substrate or pin ceiling was hit. */
 static bool s_dgram_span_take(duct_response_t *out, redirect_t *redirect,
                               duct_span_t *out_span)
 {
@@ -689,11 +768,8 @@ static bool s_dgram_span_take(duct_response_t *out, redirect_t *redirect,
                            out->release_arg, redirect, out_span)
         == payload_ref)
         return true;
-    /* Copy: foreign or sub-threshold. A custom release or owned free fires
-     * here, once, on the worker — and the response must leave holding
-     * nothing, or the commit's own cleanup releases a second time
-     * (@c duct_response_release_owned clears nothing by contract). The copy's
-     * single holder is the span's reference. */
+    /* Copy: foreign or sub-threshold. Fire any custom release/owned free once
+     * here and clear response fields so outer commit cleanup will not double-free. */
     uint32_t len = (uint32_t)out->payload.size;
     auto copy = duct_at(duct_new(uint8_t, len));
     duct_do_if(!copy, return false);
@@ -708,7 +784,6 @@ static bool s_dgram_span_take(duct_response_t *out, redirect_t *redirect,
     *out_span = duct_span_of_ptr(copy, 0u, len);
     return true;
 }
-#endif /* !DUCT_EVENTS_MODEL_IOCP */
 
 /** @brief A span's payload view: the shared §5.3 resolver. */
 static duct_view_u8 s_dgram_span_body(duct_span_t *span)
@@ -766,107 +841,67 @@ static duct_dgram_tx_entry_t *
 s_dgram_tx_lane_reserve(const duct_vmq_lane_t *ln, size_t entry_bytes,
                         duct_vmq_reserve_pos_t *out_pos, duct_vmq_push_rc_t *out_rc);
 
-/** @brief One staged send on a shared datagram listener, from the reservation of its lane entry to its publication. */
+/* Enforce 1-in-flight fairness per session on async shared-dgram outbox listeners.
+ * Returns false (transitioning busy -> wait) while an entry for @p s is still unsettled. */
+static inline bool s_dgram_tx_gate_open(duct_session_t *s)
+{
+    uint8_t busy = dgram_tx_busy;
+    return duct_atomic_load(&s->dgram_tx_inflight, acquire) == (uint8_t)dgram_tx_idle
+        || (!duct_atomic_cas(strong, &s->dgram_tx_inflight, &busy, (uint8_t)dgram_tx_wait,
+                             acq_rel, acquire)
+            && busy != (uint8_t)dgram_tx_wait);
+}
+
+static inline void s_dgram_tx_gate_arm(duct_session_t *s)
+{
+    duct_atomic_store(&s->dgram_tx_inflight, (uint8_t)dgram_tx_busy, release);
+}
+
+/* Reserved lane slot on a shared datagram listener before descriptor publish. */
 typedef struct {
-    duct_vmq_lane_t        ln;    /**< This worker's lane of the listener's outbox. */
-    duct_vmq_reserve_pos_t pos;   /**< Position of the reserved entry in the lane. */
-    duct_dgram_tx_entry_t *entry; /**< The reserved entry, carrying the peer and the slot reference. */
-    duct_x_slot_pool_t    *pools; /**< The listener's TX slot pools, null where the entry takes the descriptor form. */
-    uint32_t               ref;   /**< Reference of the TX slot taken, @c treiber_empty without one. */
-    duct_view_u8             span;  /**< Staged form alone: the slot's writable payload. */
+    duct_vmq_lane_t        ln;
+    duct_vmq_reserve_pos_t pos;
+    duct_dgram_tx_entry_t *entry;
 } dgram_out_t;
 
-/** @brief Open a staged send of @p need payload bytes to @p peer on @p listener, on this worker's lane.
- *  A listener with TX slot pools stages into a slot of the class @p need asks for, and the lane entry
- *  carries its reference alone; without pools the entry takes the §2.4 descriptor form, and the
- *  caller fills it through @ref s_dgram_out_desc — the payload never copies. A class found empty arms
- *  the lane's wait latch and is tried once more, which closes the race with the io thread's drain
- *  wake.
- *  @return true with @p o set and its span writable for @p need bytes; false with @p rc the cause,
- *          @c vmq_push_too_large for a size past the large class, @c vmq_push_full for a dry class,
- *          or the lane's own refusal.
- */
+/* Reserve one entry on this worker's MPSC lane of @p listener's shared dgram outbox.
+ * Uses armed reservation so wait_latch is set on full, closing the race with IO drain wake. */
 static bool s_dgram_out_open(duct_listener_t *listener, const duct_peer_t *peer,
-                             const duct_peer_t *local, size_t need,
-                             dgram_out_t *o, duct_vmq_push_rc_t *rc)
+                             const duct_peer_t *local, dgram_out_t *o,
+                             duct_vmq_push_rc_t *rc)
 {
     o->ln = duct_mpsc_lane(duct_io_dgram_shared_outbox(listener), s_this_worker->worker_id);
-    o->pools = duct_io_dgram_shared_tx_slots(listener);
-    o->ref = treiber_empty;
-    if (o->pools) {
-        if (!duct_x_slot_fits(o->pools, need)) {
-            *rc = vmq_push_too_large;
-            return false;
-        }
-        o->ref = duct_x_slot_take(o->pools, need);
-        if (o->ref == treiber_empty) {
-            duct_atomic_store(&o->ln.ctrl->wait_latch, 1, relaxed);
-            atomic_thread_fence(memory_order_seq_cst);
-            o->ref = duct_x_slot_take(o->pools, need);
-            if (o->ref == treiber_empty) {
-                *rc = vmq_push_full;
-                return false;
-            }
-            duct_atomic_store(&o->ln.ctrl->wait_latch, 0, relaxed);
-        }
-        o->span = duct_x_slot_span(o->pools, o->ref);
-    }
     o->entry = s_dgram_tx_lane_reserve(&o->ln, sizeof(duct_dgram_tx_entry_t), &o->pos, rc);
-    if (!o->entry) {
-        if (o->pools)
-            duct_x_slot_put(o->pools, o->ref);
-        return false;
-    }
+    duct_do_if(!o->entry, return false);
     o->entry->peer = *peer;
     o->entry->local = local ? *local : (duct_peer_t){};
     o->entry->handle = 0u;
-    if (o->pools) {
-        o->entry->staged.len = 0u;
-        o->entry->staged.slot = o->ref;
-        o->entry->staged.done_delta = 0u;
-    }
     return true;
 }
 
-/** @brief Fill @p o's reserved entry with the descriptor form: the batch
- *  entry's inline header and its span, the span's pin moving to the lane
- *  record — from the publish on, the io thread's send owns the reference
- *  and drops it at delivery. */
-static void s_dgram_out_desc(dgram_out_t *o, const duct_worker_dgram_batch_entry_t *e)
+/* Write the flat { hdr[16], duct_span_t } descriptor into the reserved lane entry;
+ * ownership of @p span moves to the IO thread upon subsequent publish. */
+static void s_dgram_out_desc(dgram_out_t *o, const uint8_t hdr[static wire_tx_hdr_max],
+                             const duct_span_t *span)
 {
     static_assert(wire_tx_hdr_max == dgram_tx_desc_half,
                   "the descriptor's inline header half is the wire header ceiling");
     static_assert(sizeof(duct_span_t) == dgram_tx_desc_half,
                   "the descriptor's span half is one span");
-    memcpy(o->entry->desc, e->hdr, wire_tx_hdr_max);
-    memcpy(o->entry->desc + dgram_tx_desc_half, &e->span, sizeof(duct_span_t));
+    memcpy(o->entry->desc, hdr, wire_tx_hdr_max);
+    memcpy(o->entry->desc + dgram_tx_desc_half, span, sizeof(duct_span_t));
 }
 
-/** @brief Give back the slot of a staged send that is not published. */
-static void s_dgram_out_abort(const dgram_out_t *o)
+/* Commit the descriptor entry on the worker's MPSC outbox lane. */
+static void s_dgram_out_publish(dgram_out_t *o)
 {
-    if (o->pools)
-        duct_x_slot_put(o->pools, o->ref);
-}
-
-/** @brief Publish the staged send as @p len payload bytes.
- *  A slot's entry stays one record; a descriptor entry publishes as it
- *  stands, its span's length already inside it.
- */
-static void s_dgram_out_publish(dgram_out_t *o, size_t len)
-{
-    if (o->pools)
-        o->entry->staged.len = (uint32_t)len;
     duct_vmq_publish_shrink(&o->ln, &o->pos, sizeof(duct_dgram_tx_entry_t));
 }
 
-/** @brief Test whether this worker's lane and the TX pools of @p listener take a send of @p need payload bytes now. */
-static bool s_dgram_out_fits(duct_listener_t *listener, size_t need)
+static bool s_dgram_out_fits(duct_listener_t *listener)
 {
     auto ln = duct_mpsc_lane(duct_io_dgram_shared_outbox(listener), s_this_worker->worker_id);
-    auto pools = duct_io_dgram_shared_tx_slots(listener);
-    return duct_vmq_room(&ln) >= vmq_msg_aligned(sizeof(duct_dgram_tx_entry_t))
-        && (!pools || duct_x_slot_has(pools, need));
+    return duct_vmq_room(&ln) >= vmq_msg_aligned(sizeof(duct_dgram_tx_entry_t));
 }
 
 static void s_ctl_apply_now(duct_session_t *s, const duct_response_t *out);
@@ -933,7 +968,8 @@ static thread_local struct {
 static void s_rx_ack_check(duct_conn_t *conn, uint64_t prev_acked, uint64_t new_acked)
 {
     atomic_thread_fence(memory_order_seq_cst);
-    uint64_t target = duct_atomic_load(&duct_conn_rx_olb(conn)->resume_at, relaxed);
+    auto rx = duct_conn_rx_olb(conn);
+    uint64_t target = duct_atomic_load(&rx->resume_at, relaxed);
     if (duct_olb_rx_resume_crossed(prev_acked, new_acked, target)) {
         auto ch = duct_conn_handle_get(conn);
         duct_io_post_rx_read(&ch);
@@ -1463,8 +1499,11 @@ static void s_wake(unsigned worker_id)
     if (worker_id >= s_wmod.n_workers)
         return;
     auto w = &s_wmod.workers[worker_id];
-    if (duct_atomic_exchange(&w->wake_latch, 1u, release) == 0u)
+    if (duct_atomic_exchange(&w->wake_latch, 1u, release) == 0u) {
+        if (worker_id < 64u)
+            duct_atomic_fetch(or, &s_wmod.warm, 1ull << worker_id, relaxed);
         duct_futex_wake((void *)&w->wake_latch, 1);
+    }
 }
 
 void duct_worker_wake_id(unsigned worker_id)
@@ -1635,15 +1674,18 @@ static duct_nonnull(1) size_t s_drain_ext(duct_worker_t *w)
         return 0u;
     auto cur = w->ext_pending.head;
     auto saved_tail = w->ext_pending.tail;
-    size_t count = 0u;
+    size_t count = 0u, lines = 0u;
     w->ext_pending.head = nullptr;
     w->ext_pending.tail = nullptr;
     while (cur && count < worker_ext_drain_quota) {
+        if (cur->exec_fn == s_msg_exec_log_line && lines == worker_log_lines_quota)
+            break;
         auto next = duct_msg_next(cur);
+        auto fn = cur->exec_fn;
         auto rc = exec_done;
         duct_msg_next(cur) = nullptr;
-        if (cur->exec_fn)
-            rc = cur->exec_fn(cur);
+        if (fn)
+            rc = fn(cur);
         switch (rc) {
         case exec_done:
             break;
@@ -1656,15 +1698,21 @@ static duct_nonnull(1) size_t s_drain_ext(duct_worker_t *w)
             duct_del(cur);
             break;
         }
+        fn == s_msg_exec_log_line ? (void)++lines : (void)++count;
         cur = next;
-        ++count;
     }
     if (cur) {
         w->ext_pending.head = cur;
         w->ext_pending.tail = saved_tail;
     }
-    return count;
+    return count + lines;
 }
+
+/** @brief Resolve outcome for @c s_dispatch_resolve. */
+typedef enum : uint8_t { res_ok, res_gone, res_no_proto, res_unbound, res_retired } resolve_rc_t;
+
+static resolve_rc_t
+s_dispatch_resolve(duct_conn_handle_t h, duct_conn_t **out_conn, duct_session_t **out_s);
 
 static duct_nonnull(1, 2) size_t s_drain_lane(const duct_vmq_lane_t *ln,
                                               duct_worker_t *w,
@@ -1683,6 +1731,12 @@ static duct_nonnull(1, 2) size_t s_drain_lane(const duct_vmq_lane_t *ln,
                charge_bytes = 0u;
         uint32_t batch_defer_idx = 0u;
         if (hdr->type == msg_frame_batch) {
+            duct_conn_t *bconn;
+            duct_session_t *bsess;
+            if (s_dispatch_resolve((duct_conn_handle_t){
+                    .word = ((const duct_msg_frame_batch_t *)&hdr->payload[0])->conn },
+                    &bconn, &bsess) == res_unbound)
+                break;
             rc = s_dispatch_batch(hdr, w, &batch_defer_idx);
             auto b = (const duct_msg_frame_batch_t *)&hdr->payload[0];
             /* On partial defer, only acked frames [0..i) count against quota,
@@ -1800,7 +1854,6 @@ static duct_nonnull(1) size_t s_drain_pass(duct_worker_t *w,
 {
     auto wfq = w->wfq;
     size_t drained = 0u;
-    drained += s_drain_ext(w);
     /* Frame batches are published only to the NORM lane; HI and LO never
      * carry wire bytes, so their byte quota stays unbounded. */
     if (hi_lane < wfq->n_lanes)
@@ -1813,6 +1866,7 @@ static duct_nonnull(1) size_t s_drain_pass(duct_worker_t *w,
     if (lo_lane < wfq->n_lanes)
         drained += s_drain_range(wfq, lo_lane, lo_lane + w->n_io, w,
                                         duct_wfq_quota_bg, wfq_quota_none);
+    drained += s_drain_ext(w);
     return drained;
 }
 
@@ -2088,9 +2142,6 @@ static duct_exec_rc_t s_dispatch_msg(duct_vmq_hdr_t *hdr)
     return m->exec_fn ? m->exec_fn(m) : exec_done;
 }
 
-/** @brief Resolve outcome for @c s_dispatch_resolve. */
-typedef enum : uint8_t { res_ok, res_gone, res_no_proto, res_unbound, res_retired } resolve_rc_t;
-
 /** @brief Shared handle → conn → session → proto resolution for frame/inter-pkt
  *  dispatch and frame retry. @c res_unbound is a live conn with no session yet,
  *  @c phase == conn_unbound and no @c fl_req_close armed — its own ctrl
@@ -2131,6 +2182,7 @@ static inline void s_hctx_wake(duct_coop_t *cp, duct_stream_ctx_t *h);
 
 static bool s_engine_park_flush(duct_conn_t *conn);
 static uint8_t *s_engine_park_span(duct_conn_t *conn, duct_wire_codec_t *codec, size_t len);
+static void s_engine_retry_ensure(duct_conn_t *conn, duct_wire_codec_t *codec);
 
 static void redirect_take(duct_session_t *s, const duct_proto_cfg_t *cfg,
                           duct_conn_id_t cid, duct_stream_id_t sid,
@@ -2146,6 +2198,23 @@ static duct_exec_rc_t s_dispatch_one_frame(duct_worker_t *w, duct_conn_t *conn,
 
 static duct_exec_rc_t s_dispatch_sealed_frame(duct_worker_t *w, duct_conn_t *conn,
     duct_session_t *s, duct_conn_handle_t handle, const duct_msg_frame_t *task);
+
+static void s_sealed_stale_ack(duct_conn_t *conn, const duct_msg_frame_t *task)
+{
+    auto sc = duct_conn_sealed_ctx(conn);
+    uint32_t unacked = task->len;
+    if (sc && sc->codec && sc->codec->task_off > 0u) {
+        unacked = sc->codec->task_off < task->len ? task->len - sc->codec->task_off : 0u;
+        sc->codec->task_off = 0u;
+    }
+    if (sc && sc->head_unsealed) {
+        sc->head_unsealed = false;
+        if (!sc->codec || unacked == task->len)
+            unacked = 0u;
+    }
+    if (unacked > 0u)
+        s_rx_ack(conn, unacked, task->offset + task->len);
+}
 
 static duct_exec_rc_t s_dispatch_frame(duct_worker_t *w, duct_conn_handle_t handle,
                                         const duct_msg_frame_t *task)
@@ -2174,9 +2243,8 @@ static duct_exec_rc_t s_dispatch_frame(duct_worker_t *w, duct_conn_handle_t hand
             && (duct_conn_phase(conn) == conn_bound
                 || duct_atomic_load(&conn->session_token, acquire) != handle_null)
             && duct_conn_rx_olb(conn)) {
-            auto sc = duct_conn_sealed_ctx(conn);
-            if (task->sealed_epoch && sc && sc->head_unsealed)
-                sc->head_unsealed = false;
+            if (task->sealed_epoch)
+                s_sealed_stale_ack(conn, task);
             else
                 s_rx_ack(conn, task->len, task->offset + task->len);
         }
@@ -2696,29 +2764,16 @@ static bool s_unseal_tx_append_dgram(duct_unseal_ctx_t *self, duct_view_u8 bytes
     auto dctx = duct_conn_dgram_ctx(conn);
     auto listener = dctx->listener;
     size_t pre = self->codec->tx_prefix_len;
+    /* Sealed engine egress (handshake/rekey/close_notify) on x_udp_shared:
+     * callers treat false from tx_append as fatal, so these rare packets
+     * bypass the per-session data gate and materialize into one owned span. */
+    auto copy = duct_at(duct_new(uint8_t, pre + bytes.size));
+    duct_do_if(!copy, return false);
     duct_io_post_dgram_tx(listener);
     dgram_out_t dout;
     duct_vmq_push_rc_t push_rc;
-    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, pre + bytes.size, &dout, &push_rc))
-        return false;
-    if (dout.pools) {
-        auto at = (uint8_t *)dout.span.data;
-        if (pre)
-            memcpy(at, self->codec->prefix, pre);
-        if (bytes.size)
-            memcpy(at + pre, bytes.data, bytes.size);
-        if (pre)
-            duct_wire_codec_lead(self->codec, pre + bytes.size, at);
-        s_dgram_out_publish(&dout, pre + bytes.size);
-        duct_io_post_dgram_tx(listener);
-        return true;
-    }
-    /* The descriptor form: sealed engine bytes exist only here, so the whole
-     * datagram materializes into one block the entry's span names — no
-     * inline header, the prefix part of the payload. */
-    auto copy = duct_at(duct_new(uint8_t, pre + bytes.size));
-    if (!copy) {
-        s_dgram_out_abort(&dout);
+    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, &dout, &push_rc)) {
+        duct_del(copy);
         return false;
     }
     if (pre)
@@ -2727,9 +2782,9 @@ static bool s_unseal_tx_append_dgram(duct_unseal_ctx_t *self, duct_view_u8 bytes
         memcpy(copy + pre, bytes.data, bytes.size);
     if (pre)
         duct_wire_codec_lead(self->codec, pre + bytes.size, copy);
-    *(duct_span_t *)(void *)(dout.entry->desc + dgram_tx_desc_half)
-        = duct_span_of_ptr(copy, 0u, (uint32_t)(pre + bytes.size));
-    s_dgram_out_publish(&dout, pre + bytes.size);
+    duct_span_t span = duct_span_of_ptr(copy, 0u, (uint32_t)(pre + bytes.size));
+    s_dgram_out_desc(&dout, (const uint8_t[wire_tx_hdr_max]){}, &span);
+    s_dgram_out_publish(&dout);
     duct_io_post_dgram_tx(listener);
     return true;
 }
@@ -2737,13 +2792,18 @@ static bool s_unseal_tx_append_dgram(duct_unseal_ctx_t *self, duct_view_u8 bytes
 static duct_result_t s_hs_arm(duct_unseal_ctx_t *self, uint32_t delay_ms);
 
 /** @brief The conn's peer address: the RX ring's own for a socket conn, the
- *  shared ctx's for a shared leg, none for a conn that names no address.
- *  Read into every engine context the worker builds. */
+ *  shared ctx's for a shared leg, none for a conn that names no address. A
+ *  socket conn mid-hop answers the hop's target: the I/O thread rewrites the
+ *  ring's copy under @c fl_conn_hopping, so the worker reads it only past
+ *  that flag. Read into every engine context the worker builds. */
 static duct_peer_t s_conn_peer(const duct_conn_t *conn)
 {
     auto rx = duct_conn_rx_olb(conn);
-    if (rx)
+    if (rx) {
+        if (duct_has(duct_conn_state(conn), fl_conn_hopping))
+            return *duct_conn_hop_peer(conn);
         return rx->peer;
+    }
     if (conn->xport_type == x_udp_shared && duct_conn_dgram_ctx(conn)->listener)
         return duct_conn_dgram_ctx(conn)->peer;
     return (duct_peer_t){};
@@ -2833,10 +2893,10 @@ uint64_t _Atomic duct_timer_global_id = 0;
  */
 static duct_timer_handle_t
 s_timer_arm(duct_worker_t *w, duct_timer_ctx_t ctx, uint64_t delay_us, uint64_t interval_us,
-            duct_exec_fn exec)
+            duct_exec_fn exec, void (*arg_free)(void *))
 {
-    return duct_timer_add_ctx(&w->timers, w->worker_id, 0u, delay_us, interval_us,
-                              interval_us ? 0u : 1u, exec, &ctx);
+    return duct_timer_add_ctx_owned(&w->timers, w->worker_id, 0u, delay_us, interval_us,
+                                    interval_us ? 0u : 1u, exec, &ctx, arg_free);
 }
 
 /** @brief Arm a one-shot timer running @p exec after @p delay_us, its payload
@@ -2848,7 +2908,7 @@ s_timer_arm_once(duct_worker_t *w, duct_handle_t session_tok, uint64_t token, ui
                  duct_exec_fn exec)
 {
     duct_timer_ctx_t ctx = { .session_tok = session_tok, .token = token };
-    return s_timer_arm(w, ctx, delay_us, 0u, exec);
+    return s_timer_arm(w, ctx, delay_us, 0u, exec, nullptr);
 }
 
 /** @brief Find the slot of @p tk holding @p key, @c session_timer_keys for none.
@@ -2967,10 +3027,13 @@ static duct_result_t s_hs_arm(duct_unseal_ctx_t *self, uint32_t delay_ms)
 
 /** @brief Bytes one engine message takes on @p conn's egress: the engine's
  *  budget and the codec's PDU prefix, the record the descriptor carries. */
-static size_t s_hs_need([[maybe_unused]] const duct_conn_t *conn,
+static size_t s_hs_need(const duct_conn_t *conn,
                         const duct_wire_codec_t *codec)
 {
-    return codec->engine->vtbl->engine_hs_budget + codec->tx_prefix_len;
+    size_t step = codec->engine->vtbl->engine_hs_budget;
+    if (conn->xport_type == x_udp_shared && codec->engine->vtbl->tx_flush != nullptr)
+        step = duct_min(step, (size_t)1232u);
+    return step + codec->tx_prefix_len;
 }
 
 /** @brief Test whether one engine message fits @p conn's egress now.
@@ -2983,7 +3046,7 @@ static bool s_hs_fits(const duct_conn_t *conn, const duct_wire_codec_t *codec)
 {
     size_t need = s_hs_need(conn, codec);
     if (conn->xport_type == x_udp_shared)
-        return s_dgram_out_fits(duct_conn_dgram_ctx(conn)->listener, need);
+        return s_dgram_out_fits(duct_conn_dgram_ctx(conn)->listener);
     auto tx = duct_conn_tx_olb(conn);
     return !tx || duct_olb_tx_room_contig(tx, need);
 }
@@ -2997,6 +3060,8 @@ static void s_rekey_take(duct_conn_t *conn, duct_wire_codec_t *codec, duct_unsea
     if (!codec->rekey_due || !s_hs_fits(conn, codec))
         return;
     auto rc = codec->engine->vtbl->rekey(codec->engine, ctx);
+    if (ctx->tx_more)
+        s_engine_retry_ensure(conn, codec);
     if (rc == rc_again || rc == rc_no_memory)
         return;
     codec->rekey_due = false;
@@ -3151,6 +3216,15 @@ static duct_x_slot_pool_t *s_ct_chunks(duct_worker_t *w)
  *  @return The codec, or @c nullptr without a chunk pool or when the wire
  *          refuses the build.
  */
+static void s_codec_proto_pin(const duct_conn_t *conn, duct_wire_codec_t *codec)
+{
+    auto p = duct_atomic_load(&duct_conn_ctx(conn)->proto, acquire);
+    if (p) {
+        duct_proto_hold(p);
+        codec->proto = p;
+    }
+}
+
 duct_zero_regs static duct_wire_codec_t *s_codec_carve(duct_conn_t *conn, duct_x_slot_pool_t *chunks)
 {
     auto codec = duct_conn_codec_slot(conn);
@@ -3191,6 +3265,7 @@ static duct_wire_codec_t *s_tls_codec_open(duct_conn_t *conn, duct_view_u8 tx_pr
         }
     }
     sc->codec = codec;
+    s_codec_proto_pin(conn, codec);
     s_rekey_arm(conn, codec);
     auto tx = duct_conn_tx_olb(conn);
     if (!tx)
@@ -3207,6 +3282,8 @@ static duct_wire_codec_t *s_tls_codec_open(duct_conn_t *conn, duct_view_u8 tx_pr
         duct_wire_tx_t tx_stage;
         auto ctx = s_engine_ctx(conn, codec, &tx_stage);
         codec->engine->vtbl->start(codec->engine, &ctx);
+        if (ctx.tx_more)
+            s_engine_retry_ensure(conn, codec);
     }
     if (lead.size)
         duct_olb_tx_publish(tx);
@@ -3331,16 +3408,7 @@ static duct_exec_rc_t s_dispatch_sealed_frame(duct_worker_t *w, duct_conn_t *con
     auto cfg = duct_proto_cfg_of(s->proto);
     auto cid = duct_session_conn_id_by_handle(s, handle);
     if (task->sealed_epoch != conn->wire_epoch || cid == duct_session_max_legs) {
-        /* Stale: wire_epoch bumps on every rebind, so any mismatch proves
-         * this task predates conn's current generation. If ack-at-unseal
-         * already ran for it, its ring bytes are already accounted for:
-         * clears the bit without double-acknowledgement; otherwise acknowledges
-         * immediately. */
-        auto sc = duct_conn_sealed_ctx(conn);
-        if (sc && sc->head_unsealed)
-            sc->head_unsealed = false;
-        else
-            s_rx_ack(conn, task->len, task->offset + task->len);
+        s_sealed_stale_ack(conn, task);
         return exec_done;
     }
     auto sc = duct_conn_sealed_ctx(conn);
@@ -3356,130 +3424,162 @@ static duct_exec_rc_t s_dispatch_sealed_frame(duct_worker_t *w, duct_conn_t *con
             return exec_done;
         }
         sc->codec = codec;
+        s_codec_proto_pin(conn, codec);
     }
+    bool self_frame = duct_has(codec->engine->vtbl->flags, fl_seal_stream_self_frame);
     [[gnu::cleanup(s_redirect_release)]] redirect_t redirect;
     redirect.span = nullptr;
     redirect.ct = nullptr;
-    if (!sc->head_unsealed) {
-        auto vt = codec->engine->vtbl;
-        if (duct_x_slot_obj_cap(duct_at(codec->ct_buf)) - codec->ct_len < vt->pdu_ct_max) {
-            s_codec_compact(codec);
-            if (duct_x_slot_obj_cap(duct_at(codec->ct_buf)) - codec->ct_len < vt->pdu_ct_max
-                && !s_codec_spill(codec, s_ct_chunks(s_this_worker), vt->pdu_ct_max)) {
-                return exec_defer;
-            }
-        }
-        if (codec->engine_park_len
-            && duct_conn_park_cap - codec->engine_park_len < s_hs_need(conn, codec)
-            && !s_engine_park_flush(conn)) {
-            return exec_defer;
-        }
-        /* task->header_size specifies the frame slice for rebind-replay
-         * safety. Zero indicates datagram transports that carry no record
-         * header. */
-        size_t hdr = task->header_size;
-        duct_view_u8 pdu = { .data = duct_conn_rx_data(conn) + task->offset + hdr,
-                           .size = task->len - hdr };
-        if (duct_conn_record_framed(conn) && !s_tx_held(s, s_conn_tx_hold(conn), conn))
-            redirect_take(s, cfg, cid, 0u, codec, pdu, &redirect);
-        auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_ring, .ring = { .tx = duct_conn_tx_olb(conn) } };
-        redirect.at = redirect.span;
-        redirect.base = (duct_unseal_ctx_t){
-            .handle = handle.word,
-            .codec = codec, .tx_buf = &tx_stage,
-            .peer = s_conn_peer(conn),
-            .reserve = redirect.span ? s_redirect_reserve : s_unseal_reserve,
-            .commit = redirect.span ? s_redirect_commit : s_unseal_commit,
-            .tx_append = s_unseal_tx_append,
-        };
-        auto ct_was = codec->ct_len;
-        s_rekey_take(conn, codec, &redirect.base);
-        auto rc = conn->wire->unseal(conn->wire, codec, pdu, &redirect.base);
-        /* rc_again leaves the PDU to replay whole, as the deferred task replays
-         * it; the run after the arm is the room check the arm pairs with. */
-        if (rc == rc_again) {
-            s_tx_wait_arm(conn, 0u);
-            rc = conn->wire->unseal(conn->wire, codec, pdu, &redirect.base);
-            if (rc == rc_again) {
-                return exec_defer;
-            }
-        }
-        /* On datagram transports with independent records, unseal failures are
-         * acknowledged and dropped while preserving the session. On stream
-         * transports, unseal failures terminate the connection. */
-        if (rc != rc_ok) {
-            if (duct_conn_record_framed(conn)) {
-                s_fire_error(s, cfg, rc);
-                s_rx_ack(conn, task->len, task->offset + task->len);
-            } else {
-                s_sealed_fatal(handle, s, cfg, rc);
-            }
-            return exec_done;
-        }
-        sc->head_unsealed = true;
-        s_rx_ack(conn, task->len, task->offset + task->len); /* ack-at-unseal */
-        if (!s_peer_auth_fire(s, cfg, cid, codec)) {
-            /* The refused PDU's cleartext alone goes: a leg commits none
-             * before its peer is named. */
-            codec->ct_len = ct_was;
-            sc->head_unsealed = false;
-            return exec_done;
-        }
-    }
-    if (!codec->inner) {
-        /* inner == nullptr: "raw bytes over TLS" — the whole
-         * record's cleartext is one frame; no inner wire to drain through,
-         * so no loop, no on_parse call. A record that yields no cleartext
-         * at all (a handshake-only record — the null engine's own hello
-         * exchange never calls commit) has nothing to dispatch: a
-         * zero-size phantom frame is not a real application message. */
-        bool redir = redirect.span != nullptr;
-        uint32_t consumed = redir ? (uint32_t)redirect.len
-                                  : (codec->ct_len - codec->ct_parse_off);
-        if (consumed > 0u) {
-            void *src = redir ? redirect.span
-                              : (void *)(duct_at(codec->ct_buf) + codec->ct_parse_off);
-            duct_frame_t frame = { .payload = { .data = src, .size = consumed } };
-            duct_span_t span = redir ? (duct_span_t){}
-                                     : duct_span_of_ptr(duct_at(codec->ct_buf), 0u, consumed);
-            if (s_dispatch_one_frame(w, conn, s, cid, frame, span,
-                                     redir ? &redirect : nullptr) == exec_defer) {
-                if (redir) {
-                    memcpy(duct_at(codec->ct_buf) + codec->ct_len, redirect.span, consumed);
-                    codec->ct_len += consumed;
-                }
-                return exec_defer; /* ct_parse_off not advanced: replayed next pass */
-            }
-            if (!redir)
-                codec->ct_parse_off += consumed;
-        }
-        sc->head_unsealed = false;
-        s_codec_compact(codec);
-        return exec_done;
-    }
     for (;;) {
-        duct_frame_t frame = {};
-        size_t consumed = 0u;
-        [[maybe_unused]] size_t needed = 0u;
-        duct_view_u8 avail = { .data = duct_at(codec->ct_buf) + codec->ct_parse_off,
-                             .size = codec->ct_len - codec->ct_parse_off };
-        auto rc = codec->inner->on_parse(codec->inner, avail, &frame,
-                                         codec->inner_parser, &consumed, &needed);
-        if (rc == rc_again) {
+        if (!sc->head_unsealed) {
+            auto vt = codec->engine->vtbl;
+            if (duct_x_slot_obj_cap(duct_at(codec->ct_buf)) - codec->ct_len < vt->pdu_ct_max) {
+                s_codec_compact(codec);
+                if (duct_x_slot_obj_cap(duct_at(codec->ct_buf)) - codec->ct_len < vt->pdu_ct_max
+                    && !s_codec_spill(codec, s_ct_chunks(s_this_worker), vt->pdu_ct_max)) {
+                    return exec_defer;
+                }
+            }
+            if (codec->engine_park_len
+                && duct_conn_park_cap - codec->engine_park_len < s_hs_need(conn, codec)
+                && !s_engine_park_flush(conn)) {
+                return exec_defer;
+            }
+            size_t hdr = self_frame ? 0u : task->header_size;
+            size_t skip = codec->task_off + hdr;
+            duct_view_u8 pdu = { .data = duct_conn_rx_data(conn) + task->offset + skip,
+                               .size = task->len - skip };
+            redirect.span = nullptr;
+            redirect.ct = nullptr;
+            redirect.len = 0u;
+            redirect.cap = 0u;
+            if (duct_conn_record_framed(conn) && !s_tx_held(s, s_conn_tx_hold(conn), conn))
+                redirect_take(s, cfg, cid, 0u, codec, pdu, &redirect);
+            auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_ring, .ring = { .tx = duct_conn_tx_olb(conn) } };
+            redirect.at = redirect.span;
+            redirect.base = (duct_unseal_ctx_t){
+                .handle = handle.word,
+                .codec = codec, .tx_buf = &tx_stage,
+                .peer = s_conn_peer(conn),
+                .reserve = redirect.span ? s_redirect_reserve : s_unseal_reserve,
+                .commit = redirect.span ? s_redirect_commit : s_unseal_commit,
+                .tx_append = s_unseal_tx_append,
+                .opening_ceiling = codec->opening_ceiling,
+                .stream_consumed = 0u,
+            };
+            auto ct_was = codec->ct_len;
+            s_rekey_take(conn, codec, &redirect.base);
+            auto rc = conn->wire->unseal(conn->wire, codec, pdu, &redirect.base);
+            if (rc == rc_again) {
+                s_tx_wait_arm(conn, 0u);
+                rc = conn->wire->unseal(conn->wire, codec, pdu, &redirect.base);
+                if (rc == rc_again) {
+                    if (redirect.base.tx_more)
+                        s_engine_retry_ensure(conn, codec);
+                    return exec_defer;
+                }
+            }
+            if (redirect.base.tx_more)
+                s_engine_retry_ensure(conn, codec);
+            if (rc != rc_ok) {
+                uint32_t unacked = task->len - codec->task_off;
+                codec->task_off = 0u;
+                if (duct_conn_record_framed(conn)) {
+                    s_fire_error(s, cfg, rc);
+                    s_rx_ack(conn, unacked, task->offset + task->len);
+                } else {
+                    s_sealed_fatal(handle, s, cfg, rc);
+                }
+                return exec_done;
+            }
+            if (self_frame) {
+                uint32_t step = (uint32_t)redirect.base.stream_consumed;
+                if (step == 0u || step > task->len - codec->task_off) {
+                    codec->task_off = 0u;
+                    s_sealed_fatal(handle, s, cfg, rc_invalid_arg);
+                    return exec_done;
+                }
+                codec->task_off += step;
+                s_rx_ack(conn, step, task->offset + codec->task_off);
+            } else {
+                s_rx_ack(conn, task->len, task->offset + task->len);
+            }
+            sc->head_unsealed = true;
+            if (!s_peer_auth_fire(s, cfg, cid, codec)) {
+                codec->ct_len = ct_was;
+                sc->head_unsealed = false;
+                if (self_frame) {
+                    uint32_t rem = task->len - codec->task_off;
+                    codec->task_off = 0u;
+                    if (rem)
+                        s_rx_ack(conn, rem, task->offset + task->len);
+                }
+                return exec_done;
+            }
+        }
+        if (!codec->inner) {
+            bool redir = redirect.span != nullptr;
+            uint32_t consumed = redir ? (uint32_t)redirect.len
+                                      : (codec->ct_len - codec->ct_parse_off);
+            if (consumed > 0u) {
+                void *src = redir ? redirect.span
+                                  : (void *)(duct_at(codec->ct_buf) + codec->ct_parse_off);
+                duct_frame_t frame = { .payload = { .data = src, .size = consumed } };
+                duct_span_t span = redir ? (duct_span_t){}
+                                         : duct_span_of_ptr(duct_at(codec->ct_buf), 0u, consumed);
+                if (s_dispatch_one_frame(w, conn, s, cid, frame, span,
+                                         redir ? &redirect : nullptr) == exec_defer) {
+                    if (redir) {
+                        memcpy(duct_at(codec->ct_buf) + codec->ct_len, redirect.span, consumed);
+                        codec->ct_len += consumed;
+                    }
+                    return exec_defer;
+                }
+                if (!redir)
+                    codec->ct_parse_off += consumed;
+            }
             sc->head_unsealed = false;
             s_codec_compact(codec);
+        } else {
+            bool need_more = false;
+            for (;;) {
+                duct_frame_t frame = {};
+                size_t consumed = 0u;
+                [[maybe_unused]] size_t needed = 0u;
+                duct_view_u8 avail = { .data = duct_at(codec->ct_buf) + codec->ct_parse_off,
+                                     .size = codec->ct_len - codec->ct_parse_off };
+                auto rc = codec->inner->on_parse(codec->inner, avail, &frame,
+                                                 codec->inner_parser, &consumed, &needed);
+                if (rc == rc_again) {
+                    sc->head_unsealed = false;
+                    s_codec_compact(codec);
+                    need_more = true;
+                    break;
+                }
+                if (rc != rc_ok || consumed == 0u) {
+                    codec->task_off = 0u;
+                    s_sealed_fatal(handle, s, cfg, rc == rc_ok ? rc_invalid_arg : rc);
+                    return exec_done;
+                }
+                auto span = duct_span_of_ptr(duct_at(codec->ct_buf), 0u, consumed);
+                if (s_dispatch_one_frame(w, conn, s, cid, frame, span, nullptr) == exec_defer)
+                    return exec_defer;
+                codec->ct_parse_off += (uint32_t)consumed;
+            }
+            if (!need_more) {
+                codec->task_off = 0u;
+                return exec_done;
+            }
+        }
+        if (redirect.span) {
+            duct_x_slot_release_obj(redirect.ct);
+            redirect.span = nullptr;
+            redirect.ct = nullptr;
+        }
+        if (!self_frame || codec->task_off >= task->len) {
+            codec->task_off = 0u;
             return exec_done;
         }
-        /* Zero consumption with rc_ok violates the parser contract;
-         * terminates the connection with rc_invalid_arg. */
-        if (rc != rc_ok || consumed == 0u) {
-            s_sealed_fatal(handle, s, cfg, rc == rc_ok ? rc_invalid_arg : rc);
-            return exec_done;
-        }
-        auto span = duct_span_of_ptr(duct_at(codec->ct_buf), 0u, consumed);
-        if (s_dispatch_one_frame(w, conn, s, cid, frame, span, nullptr) == exec_defer)
-            return exec_defer; /* ct_parse_off not advanced: replayed next pass */
-        codec->ct_parse_off += (uint32_t)consumed;
     }
 }
 
@@ -3812,16 +3912,17 @@ static void s_inter_pkt(duct_conn_handle_t handle,
             .reserve = s_redirect_reserve,
             .commit = s_redirect_commit,
             .tx_append = s_unseal_tx_append_dgram,
+            .opening_ceiling = codec->opening_ceiling,
         };
         s_rekey_take(conn, codec, &redirect.base);
         auto urc = conn->wire->unseal(conn->wire, codec, frame.payload, &redirect.base);
         if (urc != rc_ok) {
             if (shared)
                 s_shared_peer_settle(conn, b, false);
+            duct_rtstat_obj_inc(s_this_worker, rtstats.unseal_refused, 1u);
             s_fire_error(s, cfg, urc);
             return;
         }
-        if (!s_peer_auth_fire(s, cfg, cid, codec))
         if (!s_peer_auth_fire(s, cfg, cid, codec)) {
             if (shared)
                 s_shared_peer_settle(conn, b, false);
@@ -3845,6 +3946,7 @@ static void s_inter_pkt(duct_conn_handle_t handle,
             if (!whole) {
                 if (shared)
                     s_shared_peer_settle(conn, b, false);
+                duct_rtstat_obj_inc(s_this_worker, rtstats.unseal_refused, 1u);
                 s_fire_error(s, cfg, rc_invalid_arg);
                 return;
             }
@@ -3988,6 +4090,10 @@ static bool s_inter_msg_take(duct_vmq_hdr_t *hdr, void *arg)
         return false;
     }
     auto h = (duct_conn_handle_t){ .word = b->conn };
+    duct_conn_t *rconn;
+    duct_session_t *rsess;
+    if (s_dispatch_resolve(h, &rconn, &rsess) == res_unbound)
+        return false;
     auto pkts = duct_msg_inter_pkts(b);
     auto held = duct_msg_inter_holds(b);
     w->hold_into = hold;
@@ -4572,10 +4678,14 @@ static_assert(span_mat == 0u, "the parked substrate kind keeps the none slot");
  *  skipped the discard empties the node in place instead of faulting.
  */
 typedef struct retry_node {
-    struct retry_node *next;
-    retry_kind_t       kind;
-    uint32_t             attempt_epoch; /* s_retry_lap of the epoch of its last
+    struct retry_node  *next;
+    retry_kind_t        kind;
+    uint32_t            attempt_epoch; /* s_retry_lap of the epoch of its last
                                          * attempt, 0 before the first. */
+    duct_conn_handle_t  handle;        /* The ticket-owning routed leg every
+                                         * conn-owned class parks against; a
+                                         * zero word marks the two session-owned
+                                         * classes. */
     union {
         /* A copy-mode payload is the node's own copy; a static or owned one
          * keeps pointing where it did. hctx's pin stays live until this node
@@ -4585,35 +4695,40 @@ typedef struct retry_node {
          * safely across teardown for ticket pass and slot drop. The ticket
          * stays for the drain to resolve at its turn.
          * See s_retry_emit_save. */
-        struct { duct_stream_ctx_t *hctx;
-                 duct_handle_t     tok;
-                 duct_response_t out;
-                 uint32_t ticket; } emit;
+        struct { duct_stream_ctx_t  *hctx;
+                 duct_handle_t       tok;
+                 const duct_proto_t *proto;
+                 duct_response_t     out;
+                 uint32_t            ticket; } emit;
         /* pin: the inbound buffer the payload, uncopied, points into, for an
          * answer carrying its frame's ack or one s_retry_copy_own left in
          * place. ack_len is a carried ack's length, 0 for none; ack_end is its
          * ring end under span_rx, ct_block the pinned buffer under span_ptr.
          * A slot-pinned answer (span_mat, the response's release hook set)
          * carries its RX slot claim in slot_pool/slot_idx — the node is the pin
-         * record, the claim outliving no node that holds it. handle is the
-         * ticket-owning routed leg, re-resolve target and TX-wait
-         * owner; rx_handle is the inbound leg the payload was read from,
-         * meaningful only while pinned or carrying an ack. hold_of is the conn
-         * whose dispatch parked the node, 0 for none. */
-        struct { duct_conn_handle_t handle, rx_handle, hold_of; duct_stream_id_t sid;
-                 duct_frame_flags_t flags; duct_response_t out; alias_t pin;
-                 uint32_t ack_len,
-                          ticket;
+         * record, the claim outliving no node that holds it. rx_handle is the
+         * inbound leg the payload was read from, meaningful only while pinned
+         * or carrying an ack; hold_of is the conn whose dispatch parked the
+         * node, 0 for none. The ticket-owning routed leg — re-resolve target
+         * and TX-wait owner — is the head's @c handle. */
+        struct { duct_response_t           out;
+                 const duct_proto_t       *proto;
+                 duct_conn_handle_t        rx_handle, hold_of;
+                 struct duct_x_slot_pool  *slot_pool;
                  union { uint32_t ack_end; void *ct_block; };
-                 struct duct_x_slot_pool *slot_pool; uint32_t slot_idx; } frame;
+                 duct_stream_id_t          sid;
+                 uint32_t                  ack_len,
+                                           ticket,
+                                           slot_idx;
+                 duct_frame_flags_t        flags;
+                 alias_t                   pin; } frame;
         struct { duct_handle_t tok; uint64_t token; duct_timer_handle_t self; uint32_t key; } timer;
         /* Bare control frame: no payload, so no ring pin and no ownership
          * to settle. Carries a handle and re-resolves like frame does, for
          * the same reason — no per-stream owner discards it on teardown —
          * and a hold_of as frame's. */
-        struct { duct_conn_handle_t handle, hold_of; duct_stream_id_t sid;
-                 duct_frame_flags_t flags; duct_stream_error_t err;
-                 uint32_t ticket; } fin;
+        struct { duct_conn_handle_t hold_of; duct_stream_id_t sid;
+                 duct_stream_error_t err; uint32_t ticket; duct_frame_flags_t flags; } fin;
         /* The parked datagram's own descriptor — the entry's span taken over
          * whole, pin and inline header included (§2.1): the payload stays
          * where its author built it and the node holds its reference until
@@ -4621,18 +4736,22 @@ typedef struct retry_node {
          * re-resolution. No subsequent worker datagram leaves ahead of a
          * parked one; dgram_parked gates flush and commits while any is
          * parked. */
-        struct { duct_conn_handle_t handle; duct_listener_t *listener;
-                 duct_peer_t peer; duct_peer_t local; duct_span_t span;
-                 uint8_t hdr[wire_tx_hdr_max]; uint8_t hdr_len;
-                 bool send_done; } dgram_tx;
+        struct { duct_listener_t    *listener;
+                 const duct_proto_t *proto;
+                 duct_span_t         span;
+                 duct_peer_t         peer;
+                 duct_peer_t         local;
+                 uint8_t             hdr[wire_tx_hdr_max];
+                 uint8_t             hdr_len;
+                 bool                send_done; } dgram_tx;
         /* The conn whose codec's engine park holds bytes, and the wire
          * binding they were staged under: a rebind since drops the node. */
-        struct { duct_conn_handle_t handle; uint8_t wire_epoch; } engine;
+        struct { uint8_t wire_epoch; } engine;
         /* A close of the leg that follows its output, its ticket taken behind
          * the leg's parked output: posted with its reason in that ticket's
          * turn, once the engine park flushed and the ring has room for the
          * close_notify the reason stages. */
-        struct { duct_conn_handle_t handle; uint32_t ticket; duct_close_reason_t reason; } close;
+        struct { uint32_t ticket; duct_close_reason_t reason; } close;
     };
 } retry_node_t;
 
@@ -4644,22 +4763,14 @@ static void s_retry_enqueue(duct_worker_t *w, retry_node_t *node);
 static_assert(sizeof(retry_node_t) == conn_retry_tx_node_span,
               "the TX retry node slot must carry a retry_node_t whole");
 
-/** @brief The conn whose block a parked node's storage belongs to, by its
- *  handle word: the leg the node leaves on, for every conn-owned class.
- *  @return null for the two session-owned classes (emit, timer — heap nodes)
- *  and for a handle that no longer resolves. */
+/** @brief The conn whose block a parked node's storage belongs to, by the
+ *  head's handle word: the leg the node leaves on, for every conn-owned class.
+ *  @return null for the two session-owned classes (emit, timer — a zero
+ *  handle word) and for a handle that no longer resolves. */
 static duct_conn_t *s_retry_node_owner(const retry_node_t *node)
 {
-    switch (node->kind) {
-    case retry_frame:    return duct_conn_by_handle(node->frame.handle);
-    case retry_fin:      return duct_conn_by_handle(node->fin.handle);
-    case retry_engine:   return duct_conn_by_handle(node->engine.handle);
-    case retry_close:    return duct_conn_by_handle(node->close.handle);
-    case retry_dgram_tx: return duct_conn_by_handle(node->dgram_tx.handle);
-    case retry_emit:
-    case retry_timer:    return nullptr;
-    }
-    return nullptr;
+    duct_do_if(!node->handle.word, return nullptr);
+    return duct_conn_by_handle(node->handle);
 }
 
 /** @brief Mask of the valid bits of bitmap word @p w over @p n slots. */
@@ -4681,6 +4792,8 @@ static inline uint64_t s_retry_word_mask(size_t w, uint32_t n)
  */
 static retry_node_t *s_retry_node_take(duct_conn_t *conn)
 {
+    bool tail_ok = duct_conn_ensure_tail(conn);
+    duct_do_if(!tail_ok, return nullptr);
     auto maps = duct_conn_tx_retry_maps(conn);
     for (size_t w = 0u; w < sizeof maps->nodes / sizeof maps->nodes[0]; ++w) {
         uint64_t free_bits = ~maps->nodes[w] & s_retry_word_mask(w, duct_conn_retry_tx_nodes);
@@ -4763,27 +4876,48 @@ static retry_node_t *s_retry_sess_node_take(duct_session_t *s, retry_kind_t kind
  *  dropped every such node off this list ahead of the block's release, so a
  *  straggler here means the block is already past reuse — its maps were
  *  zeroed at the next acquire, and the stale slot dies with the block. */
+static void s_retry_conn_node_release(retry_node_t *node)
+{
+    auto conn = s_retry_node_owner(node);
+    if (conn)
+        s_retry_node_release(conn, node);
+}
+
 static void s_retry_node_drop(retry_node_t *node)
 {
+    const duct_proto_t *proto = nullptr;
     switch (node->kind) {
-    case retry_emit: {
-        auto h = (duct_session_handle_t){ .word = node->emit.tok };
-        auto s = duct_session_by_handle(h);
-        if (s)
-            s_retry_sess_node_release(s, node);
-        return;
-    }
+    case retry_emit:
+        duct_conn_lane_unfence_at(node->emit.out.payload.data, node->emit.out.payload.size);
+        proto = node->emit.proto;
+        node->emit.proto = nullptr;
+        auto eh = (duct_session_handle_t){ .word = node->emit.tok };
+        auto es = duct_session_by_handle(eh);
+        if (es)
+            s_retry_sess_node_release(es, node);
+        break;
     case retry_timer:
-        auto h = (duct_session_handle_t){ .word = node->timer.tok };
-        if (duct_session_block_live(h.id))
-            s_retry_sess_node_release(duct_session_block_at(h.id), node);
-        return;
-    default:
-        auto conn = s_retry_node_owner(node);
-        if (conn)
-            s_retry_node_release(conn, node);
-        return;
+        auto th = (duct_session_handle_t){ .word = node->timer.tok };
+        if (duct_session_block_live(th.id))
+            s_retry_sess_node_release(duct_session_block_at(th.id), node);
+        break;
+    case retry_frame:
+        proto = node->frame.proto;
+        node->frame.proto = nullptr;
+        s_retry_conn_node_release(node);
+        break;
+    case retry_dgram_tx:
+        proto = node->dgram_tx.proto;
+        node->dgram_tx.proto = nullptr;
+        s_retry_conn_node_release(node);
+        break;
+    case retry_fin:
+    case retry_engine:
+    case retry_close:
+        s_retry_conn_node_release(node);
+        break;
     }
+    duct_proto_release(proto);
 }
 
 static uint32_t s_retry_copy_units(size_t len)
@@ -4802,6 +4936,8 @@ static uint8_t *s_retry_copy_take(duct_conn_t *conn, size_t len)
 {
     uint32_t units = s_retry_copy_units(len);
     duct_do_if(units == 0u || units > duct_conn_retry_tx_copies, return nullptr);
+    bool tail_ok = duct_conn_ensure_tail(conn);
+    duct_do_if(!tail_ok, return nullptr);
     auto maps = duct_conn_tx_retry_maps(conn);
     uint32_t run = 0u;
     for (uint32_t i = 0u; i < duct_conn_retry_tx_copies; ++i) {
@@ -4882,11 +5018,11 @@ static bool s_hold_adopt(const duct_session_t *s, duct_tx_hold_t *h, const duct_
         switch (n->kind) {
         case retry_frame:
             if (n->frame.hold_of.word == of.word)
-                waits = (duct_tx_hold_t){ n->frame.handle.word, n->frame.ticket };
+                waits = (duct_tx_hold_t){ n->handle.word, n->frame.ticket };
             break;
         case retry_fin:
             if (n->fin.hold_of.word == of.word)
-                waits = (duct_tx_hold_t){ n->fin.handle.word, n->fin.ticket };
+                waits = (duct_tx_hold_t){ n->handle.word, n->fin.ticket };
             break;
         case retry_emit:
             if (!n->emit.hctx || n->emit.hctx->s != s)
@@ -4933,6 +5069,24 @@ static bool s_engine_park_flush(duct_conn_t *conn)
     return true;
 }
 
+static void s_engine_retry_ensure(duct_conn_t *conn, duct_wire_codec_t *codec)
+{
+    if (!codec || codec->tx_resume)
+        return;
+    bool tail_ok = duct_conn_ensure_tail(conn);
+    duct_do_if(!tail_ok, return);
+    auto node = s_retry_node_take(conn);
+    duct_do_if(!node, return);
+    *node = (retry_node_t){
+        .kind = retry_engine,
+        .handle = duct_conn_handle_get(conn),
+        .engine = { .wire_epoch = conn->wire_epoch },
+    };
+    codec->tx_resume = true;
+    s_retry_enqueue(s_this_worker, node);
+    s_tx_wait_arm(conn, 0u);
+}
+
 /** @brief Reserve @p len bytes at the end of @p conn's engine park region.
  *  Bytes into an empty park queue a @c retry_engine node that flushes them
  *  once the ring frees; the conn's TX-room wake is armed.
@@ -4945,15 +5099,9 @@ static uint8_t *s_engine_park_span(duct_conn_t *conn, duct_wire_codec_t *codec, 
      * budget the smallest TX ring cannot take whole. */
     assert(2u * s_hs_need(conn, codec) <= duct_conn_park_cap);
     duct_do_if(len > duct_conn_park_cap - codec->engine_park_len, return nullptr);
-    if (!codec->engine_park_len) {
-        auto node = s_retry_node_take(conn);
-        if (!node)
-            return nullptr;
-        *node = (retry_node_t){
-            .kind = retry_engine,
-            .engine = { .handle = duct_conn_handle_get(conn), .wire_epoch = conn->wire_epoch },
-        };
-        s_retry_enqueue(s_this_worker, node);
+    if (!codec->tx_resume) {
+        s_engine_retry_ensure(conn, codec);
+        duct_do_if(!codec->tx_resume, return nullptr);
     }
     auto span = duct_conn_engine_park(conn) + codec->engine_park_len;
     codec->engine_park_len += (uint32_t)len;
@@ -4972,6 +5120,7 @@ static uint8_t *s_engine_park_span(duct_conn_t *conn, duct_wire_codec_t *codec, 
  */
 static void s_retry_frame_pins_release(retry_node_t *node)
 {
+    duct_conn_lane_unfence_at(node->frame.out.payload.data, node->frame.out.payload.size);
     switch (node->frame.pin) {
     case span_rx: {
         auto rx_conn = duct_conn_by_handle(node->frame.rx_handle);
@@ -5026,7 +5175,7 @@ static void s_response_void_payload(duct_response_t *out)
 static void s_retry_frame_void(retry_node_t *node)
 {
     if (duct_has(node->frame.out.flags, fl_send_done)) {
-        auto conn = duct_conn_by_handle(node->frame.handle);
+        auto conn = duct_conn_by_handle(node->handle);
         if (conn)
             s_tx_done_skip(conn);
     }
@@ -5082,7 +5231,11 @@ static bool s_retry_dgram_tx_save(duct_worker_t *w, const duct_worker_dgram_batc
     auto node = s_retry_node_take(conn);
     duct_do_if(!node, return false);
     node->kind = retry_dgram_tx;
-    node->dgram_tx.handle = e->handle;
+    node->handle = e->handle;
+    auto dgram_proto = duct_atomic_load(&duct_conn_ctx(conn)->proto, acquire);
+    if (dgram_proto)
+        duct_proto_hold(dgram_proto);
+    node->dgram_tx.proto = dgram_proto;
     node->dgram_tx.listener = listener;
     node->dgram_tx.peer = e->peer;
     node->dgram_tx.local = e->local;
@@ -5256,8 +5409,13 @@ static bool s_retry_emit_save(duct_worker_t *w, duct_stream_ctx_t *hctx, uint32_
     *node = (retry_node_t){
         .kind = retry_emit,
         .emit = { .hctx = hctx, .tok = duct_session_handle_from_live(s).word,
-                  .out = hctx->out, .ticket = ticket },
+                  .proto = nullptr, .out = hctx->out, .ticket = ticket },
     };
+    if ((hctx->out.release || duct_has(hctx->out.flags, fl_send_done)) && s->proto) {
+        duct_proto_hold(s->proto);
+        node->emit.proto = s->proto;
+    }
+    duct_conn_lane_fence_view(hctx->out.payload);
     s_retry_enqueue(w, node);
     auto rx_conn = duct_conn_by_handle(duct_session_conn_at(s, hctx->conn_id));
     if (rx_conn)
@@ -5416,14 +5574,24 @@ static bool s_retry_frame_save(duct_worker_t *w, duct_session_t *s, duct_conn_id
                                  duct_conn_tx_seq(conn)->done_reported, rc_again);
         return false;
     }
+    duct_conn_lane_fence_view(out->payload);
     alias_t pin = owned == own_copied ? span_mat : alias;
     *node = (retry_node_t){
         .kind = retry_frame,
-        .frame = { .handle = handle, .rx_handle = duct_conn_handle_get(rx_conn),
+        .handle = handle,
+        .frame = { .out = *out, .proto = nullptr,
+                   .rx_handle = duct_conn_handle_get(rx_conn),
                    .hold_of = w->hold_conn ? duct_conn_handle_get(w->hold_conn) : conn_handle_null,
-                   .sid = stream_id, .flags = frame_flags,
-                   .out = *out, .pin = pin, .ticket = ticket },
+                   .sid = stream_id, .ticket = ticket, .flags = frame_flags, .pin = pin },
     };
+    if (out->release || duct_has(out->flags, fl_send_done)) {
+        auto hold_p = s && s->proto ? s->proto
+                    : duct_atomic_load(&duct_conn_ctx(conn)->proto, acquire);
+        if (hold_p) {
+            duct_proto_hold(hold_p);
+            node->frame.proto = hold_p;
+        }
+    }
     if (slot_pinned) {
         node->frame.slot_pool = pin_pool;
         node->frame.slot_idx = pin_idx;
@@ -5482,13 +5650,13 @@ static bool s_retry_fin_save(duct_worker_t *w, duct_conn_t *conn,
         return false;
     *node = (retry_node_t){
         .kind = retry_fin,
-        .fin = { .handle = duct_conn_handle_get(conn),
-                 .hold_of = w->hold_conn ? duct_conn_handle_get(w->hold_conn) : conn_handle_null,
+        .handle = duct_conn_handle_get(conn),
+        .fin = { .hold_of = w->hold_conn ? duct_conn_handle_get(w->hold_conn) : conn_handle_null,
                  .sid = stream_id, .flags = flags, .err = err, .ticket = ticket },
     };
     s_retry_enqueue(w, node);
     if (w->hold_into)
-        *w->hold_into = (duct_tx_hold_t){ node->fin.handle.word, ticket };
+        *w->hold_into = (duct_tx_hold_t){ node->handle.word, ticket };
     duct_rtstat_obj_inc(w, rtstats.retry_saved, 1);
     return true;
 }
@@ -5546,7 +5714,8 @@ static bool s_retry_close_save(duct_worker_t *w, duct_conn_t *conn, duct_close_r
     duct_discard s_tx_ticket_take(s_tx_seq_of(conn), &ticket);
     *node = (retry_node_t){
         .kind = retry_close,
-        .close = { .handle = duct_conn_handle_get(conn), .ticket = ticket, .reason = reason },
+        .handle = duct_conn_handle_get(conn),
+        .close = { .ticket = ticket, .reason = reason },
     };
     s_retry_enqueue(w, node);
     duct_rtstat_obj_inc(w, rtstats.retry_saved, 1);
@@ -5606,7 +5775,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
         bool keep = false;
         switch (node->kind) {
         case retry_engine: {
-            auto conn = duct_conn_by_handle(node->engine.handle);
+            auto conn = duct_conn_by_handle(node->handle);
             auto session = conn ? duct_session_by_conn(conn) : nullptr;
             if (conn && conn->wire_epoch != node->engine.wire_epoch)
                 conn = nullptr;
@@ -5614,6 +5783,39 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 keep = true;
                 break;
             }
+            auto rsc = conn ? duct_conn_sealed_ctx(conn) : nullptr;
+            auto rcodec = rsc ? rsc->codec : nullptr;
+            if (conn && rcodec && rcodec->engine->vtbl->tx_flush) {
+                if (!s_hs_fits(conn, rcodec)) {
+                    s_tx_wait_arm(conn, s_hs_need(conn, rcodec));
+                    if (!s_hs_fits(conn, rcodec)) {
+                        keep = true;
+                        break;
+                    }
+                }
+                duct_wire_tx_t rtx;
+                auto rctx = s_engine_ctx(conn, rcodec, &rtx);
+                uint32_t tx_was = rcodec->engine_park_len;
+                auto frc = rcodec->engine->vtbl->tx_flush(rcodec->engine, &rctx);
+                if (frc == rc_again || rctx.tx_more || rcodec->engine_park_len) {
+                    s_tx_wait_arm(conn, 0u);
+                    if (rcodec->engine_park_len == tx_was)
+                        progress = true;
+                    keep = true;
+                    break;
+                }
+                if (frc != rc_ok && session) {
+                    rcodec->tx_resume = false;
+                    s_retry_node_drop(node);
+                    auto rproto = session->proto;
+                    if (rproto)
+                        s_sealed_fatal(node->handle, session, duct_proto_cfg_of(rproto), frc);
+                    progress = true;
+                    break;
+                }
+            }
+            if (rcodec)
+                rcodec->tx_resume = false;
             s_retry_node_drop(node);
             /* This engine output may have been the switch's last barrier. */
             if (session)
@@ -5622,7 +5824,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
             break;
         }
         case retry_close:
-            auto close_conn = duct_conn_by_handle(node->close.handle);
+            auto close_conn = duct_conn_by_handle(node->handle);
             if (close_conn) {
                 auto cseq = s_tx_seq_of(close_conn);
                 if (*cseq.serve != node->close.ticket || !s_close_ready(close_conn, node->close.reason)) {
@@ -5631,7 +5833,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 }
                 s_close_notify(close_conn, node->close.reason);
                 s_tx_ticket_resolve(cseq);
-                duct_io_post_close_request(&node->close.handle, node->close.reason);
+                duct_io_post_close_request(&node->handle, node->close.reason);
             }
             auto close_s = close_conn ? duct_session_by_conn(close_conn) : nullptr;
             progress = true;
@@ -5686,6 +5888,8 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 auto drop_conn = duct_conn_by_handle(duct_session_conn_at(s, node->emit.out.conn_id));
                 if (drop_conn && duct_has(node->emit.out.flags, fl_send_done))
                     s_tx_done_skip(drop_conn);
+                duct_conn_lane_unfence_at(node->emit.out.payload.data,
+                                          node->emit.out.payload.size);
                 s_response_void_payload(&node->emit.out);
                 node->emit.hctx = nullptr;
             }
@@ -5703,7 +5907,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
         case retry_frame: {
             duct_conn_t *conn;
             duct_session_t *s;
-            bool live = s_dispatch_resolve(node->frame.handle, &conn, &s) == res_ok;
+            bool live = s_dispatch_resolve(node->handle, &conn, &s) == res_ok;
             if (!live)
                 s_retry_frame_void(node);
             if (!live || node->frame.out.payload.size == 0u) {
@@ -5719,7 +5923,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 s_retry_node_drop(node);
                 break;
             }
-            auto cid = duct_session_conn_id_by_handle(s, node->frame.handle);
+            auto cid = duct_session_conn_id_by_handle(s, node->handle);
             auto frame_ticket = node->frame.ticket;
             s_tx_wait_arm(conn, 0u);
             auto c_rc = s_response_retry(s, &node->frame.out, cid, node->frame.sid,
@@ -5739,7 +5943,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
         case retry_fin: {
             duct_conn_t *fin_conn;
             duct_session_t *s;
-            if (s_dispatch_resolve(node->fin.handle, &fin_conn, &s) != res_ok) {
+            if (s_dispatch_resolve(node->handle, &fin_conn, &s) != res_ok) {
                 if (!s_tx_ticket_pass(fin_conn, node->fin.ticket)) {
                     keep = true;
                     break;
@@ -5784,7 +5988,7 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
             break;
         }
         case retry_dgram_tx: {
-            auto dconn = duct_conn_by_handle(node->dgram_tx.handle);
+            auto dconn = duct_conn_by_handle(node->handle);
             if (!dconn) {
                 /* Conn/session closed while parked -- same silent-drop
                  * discipline as the flush's own dead-handle case. */
@@ -5798,15 +6002,21 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 keep = true;
                 break;
             }
+            auto ds = duct_session_by_conn(dconn);
+            bool gated = ds && duct_io_dgram_shared_needs_lane_tx(node->dgram_tx.listener);
+            if (gated && !s_dgram_tx_gate_open(ds)) {
+                /* Hold only this session's entry while its unsettled send is out;
+                 * other sessions in the retry queue still drain freely. */
+                keep = true;
+                break;
+            }
             /* Pre-arm ahead of the reserve below; the post-write kick
              * after publish stays the race backstop. */
             duct_io_post_dgram_tx(node->dgram_tx.listener);
-            size_t parked = (size_t)node->dgram_tx.hdr_len
-                          + duct_span_len(&node->dgram_tx.span);
             duct_vmq_push_rc_t drc;
             dgram_out_t dout;
             bool staged = s_dgram_out_open(node->dgram_tx.listener, &node->dgram_tx.peer,
-                                           &node->dgram_tx.local, parked, &dout, &drc);
+                                           &node->dgram_tx.local, &dout, &drc);
             if (!staged && drc == vmq_push_too_large) {
                 /* Terminal: this entry can never fit the lane at all --
                  * unreachable for any datagram a commit already staged
@@ -5815,9 +6025,8 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 duct_rtstat_obj_inc(w, rtstats.dgram_shared_tx_drop, 1);
                 if (node->dgram_tx.send_done) {
                     s_tx_done_skip(dconn);
-                    auto ds = duct_session_by_conn(dconn);
                     if (ds) {
-                        auto cid = duct_session_conn_id_by_handle(ds, node->dgram_tx.handle);
+                        auto cid = duct_session_conn_id_by_handle(ds, node->handle);
                         s_fire_send_done_raw(ds, duct_proto_cfg_of(ds->proto), cid,
                                              duct_conn_tx_seq(dconn)->done_reported,
                                              rc_no_memory);
@@ -5835,34 +6044,16 @@ static duct_nonnull(1) bool s_retry_drain(duct_worker_t *w)
                 break;
             }
             uint32_t dd = node->dgram_tx.send_done ? s_tx_done_take_delta(dconn) : 0u;
-            dout.entry->handle = node->dgram_tx.handle.word;
-            bool moved = false;
-            if (dout.pools) {
-                if (node->dgram_tx.hdr_len)
-                    memcpy(dout.span.data, node->dgram_tx.hdr, node->dgram_tx.hdr_len);
-                auto body = s_dgram_span_body(&node->dgram_tx.span);
-                memcpy(dout.span.data + node->dgram_tx.hdr_len, body.data, body.size);
-                dout.entry->staged.done_delta = dd;
-                s_dgram_out_publish(&dout, parked);
-            } else {
-                /* The node's descriptor moves into the lane record whole:
-                 * from the publish on, the io thread's send owns the span's
-                 * pin and drops it at delivery. */
-                if (dd)
-                    duct_span_done_set(&node->dgram_tx.span, dd);
-                memcpy(dout.entry->desc, node->dgram_tx.hdr, wire_tx_hdr_max);
-                memcpy(dout.entry->desc + dgram_tx_desc_half,
-                       &node->dgram_tx.span, sizeof(duct_span_t));
-                s_dgram_out_publish(&dout, parked);
-                moved = true;
-            }
+            dout.entry->handle = node->handle.word;
+            if (dd)
+                duct_span_done_set(&node->dgram_tx.span, dd);
+            /* Descriptor ownership transfers to the IO drain upon publish; do not drop here. */
+            s_dgram_out_desc(&dout, node->dgram_tx.hdr, &node->dgram_tx.span);
+            if (gated)
+                s_dgram_tx_gate_arm(ds);
+            s_dgram_out_publish(&dout);
             duct_rtstat_obj_inc(w, rtstats.dgram_lane_staged, 1);
             duct_io_post_dgram_tx(node->dgram_tx.listener);
-            /* A moved span released here would drop a pin the lane record
-             * now owns — only a copied one (the slot path) still belongs to
-             * the node. */
-            if (!moved)
-                s_retry_dgram_block_release(node);
             s_retry_node_drop(node);
             --w->dgram_parked;
             progress = true;
@@ -5946,6 +6137,8 @@ static void s_retry_emit_discard(duct_worker_t *w, duct_stream_ctx_t *target)
         auto conn = duct_conn_by_handle(duct_session_conn_at(target->s, node->emit.out.conn_id));
         if (conn && duct_has(node->emit.out.flags, fl_send_done))
             s_tx_done_skip(conn);
+        duct_conn_lane_unfence_at(node->emit.out.payload.data,
+                                  node->emit.out.payload.size);
         s_response_void_payload(&node->emit.out);
         if (!conn || s_tx_ticket_pass(conn, node->emit.ticket)) {
             if (prev)
@@ -5983,7 +6176,7 @@ static void s_retry_frame_void_stream(duct_worker_t *w, duct_conn_handle_t handl
 {
     for (auto node = w->retry_head; node; node = node->next) {
         if (node->kind != retry_frame || node->frame.out.stream_id != sid
-            || node->frame.handle.word != handle.word)
+            || node->handle.word != handle.word)
             continue;
         s_retry_frame_void(node);
     }
@@ -6021,7 +6214,7 @@ void duct_worker_conn_retry_discard(const duct_conn_handle_t *conn)
         bool drop = false;
         switch (node->kind) {
         case retry_frame:
-            if (node->frame.handle.word == h.word) {
+            if (node->handle.word == h.word) {
                 s_retry_frame_done(node);
                 s_retry_frame_out_release(node);
                 drop = true;
@@ -6029,7 +6222,7 @@ void duct_worker_conn_retry_discard(const duct_conn_handle_t *conn)
                 /* The inbound leg is going and the payload still aliases its
                  * buffer: copy it onto the node's own conn's region — the
                  * target leg, alive while its node stays parked. */
-                auto owner = duct_conn_by_handle(node->frame.handle);
+                auto owner = duct_conn_by_handle(node->handle);
                 if (owner && s_retry_copy_own(owner, &node->frame.out) == own_copied)
                     s_retry_frame_done(node);
                 else
@@ -6037,16 +6230,12 @@ void duct_worker_conn_retry_discard(const duct_conn_handle_t *conn)
             }
             break;
         case retry_fin:
-            drop = node->fin.handle.word == h.word;
-            break;
         case retry_engine:
-            drop = node->engine.handle.word == h.word;
-            break;
         case retry_close:
-            drop = node->close.handle.word == h.word;
+            drop = node->handle.word == h.word;
             break;
         case retry_dgram_tx:
-            drop = node->dgram_tx.handle.word == h.word;
+            drop = node->handle.word == h.word;
             if (drop) {
                 s_retry_dgram_block_release(node);
                 --w->dgram_parked;
@@ -6163,7 +6352,7 @@ s_worker_dgram_flush(void)
     pass->listener = nullptr;
     auto ln = duct_mpsc_lane(duct_io_dgram_shared_outbox(listener), w->worker_id);
     uint32_t resolved = 0u;
-    if (!w->dgram_parked && !duct_io_dgram_shared_rio_tx(listener)
+    if (!w->dgram_parked && !duct_io_dgram_shared_needs_lane_tx(listener)
         && duct_vmq_room(&ln) == ln.capacity) {
         if (n >= 3u) {
             for (uint32_t i = 0u; i + 2u < n; ++i) {
@@ -6200,6 +6389,10 @@ s_worker_dgram_flush(void)
         duct_rtstat_obj_max(w, rtstats.dgram_batch_max, (uint64_t)n);
         duct_rtstat_obj_inc(w, rtstats.dgram_tx_gso_writes, tally.writes);
         duct_rtstat_obj_inc(w, rtstats.dgram_tx_gso_dgrams, tally.dgrams);
+        for (uint32_t i = 0u; i < resolved; ++i) {
+            auto body = s_dgram_entry_body(&pass->entries[i]);
+            duct_conn_lane_unfence_at(body.data, body.size);
+        }
     }
     if (resolved < n)
         /* Pre-arm ahead of the fallback loop below, which may reserve
@@ -6217,30 +6410,17 @@ s_worker_dgram_flush(void)
         if (!ok) {
             duct_vmq_push_rc_t push_rc;
             dgram_out_t o;
-            size_t bytes = (size_t)e->hdr_len + duct_span_len(&e->span);
             bool staged = !w->dgram_parked
-                       && s_dgram_out_open(listener, &e->peer, &e->local, bytes, &o, &push_rc);
+                       && s_dgram_out_open(listener, &e->peer, &e->local, &o, &push_rc);
             if (staged) {
                 auto c = duct_conn_by_handle(e->handle);
                 uint32_t dd = e->send_done && c ? s_tx_done_take_delta(c) : 0u;
                 o.entry->handle = e->handle.word;
-                if (o.pools) {
-                    if (e->hdr_len)
-                        memcpy(o.span.data, e->hdr, e->hdr_len);
-                    auto body = s_dgram_entry_body(e);
-                    memcpy(o.span.data + e->hdr_len, body.data, body.size);
-                    o.entry->staged.done_delta = dd;
-                    s_dgram_out_publish(&o, bytes);
-                } else {
-                    if (dd)
-                        duct_span_done_set(&e->span, dd);
-                    s_dgram_out_desc(&o, e);
-                    s_dgram_out_publish(&o, bytes);
-                    /* The descriptor carries the span's pin: from here the
-                     * io thread's send owns and drops the reference, and
-                     * this entry holds nothing. */
-                    moved = true;
-                }
+                if (dd)
+                    duct_span_done_set(&e->span, dd);
+                s_dgram_out_desc(&o, e->hdr, &e->span);
+                s_dgram_out_publish(&o);
+                moved = true;
                 duct_rtstat_obj_inc(w, rtstats.dgram_lane_staged, 1);
                 need_kick = true;
                 ok = true;
@@ -6438,10 +6618,25 @@ s_commit_inter(const commit_ctx_t *ctx)
     return commit_ok;
 }
 
+static duct_olb_tx_result_t
+s_dgram_vmq_stage_copy(duct_conn_t *conn, duct_session_t *s, const duct_frame_t *wf,
+                       duct_wire_codec_t *codec, size_t need, duct_span_t *out_span)
+{
+    duct_auto_del auto copy = duct_at(duct_new(uint8_t, need));
+    duct_do_if(!copy, return olb_tx_full);
+    auto view = (duct_vmq_tx_view_t){ .data = copy, .stage = 0u, .capacity = need };
+    auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_vmq_view, .vmq_view = view };
+    auto prc = s_wire_pack_into(conn->wire, s, wf, &tx_stage, codec);
+    if (prc != olb_tx_ok)
+        return prc;
+    *out_span = duct_span_of_ptr(duct_move(copy), 0u, (uint32_t)tx_stage.vmq_view.stage);
+    return olb_tx_ok;
+}
+
 /** @brief Commit an @c x_udp_shared response using listener-configured TX dispatch.
- *  For reactive backends without RIO, queues entries into the worker batch
- *  array for transmission by @ref s_worker_dgram_flush. On IOCP or RIO
- *  backends, reserves slots in the listener @c dgram_tx_outbox.
+ *  For reactive backends without async outbox, queues entries into the worker
+ *  batch array for transmission by @ref s_worker_dgram_flush. On IOCP or
+ *  async-outbox backends, reserves slots in the listener @c dgram_tx_outbox.
  */
 static duct_commit_rc_t
 s_commit_dgram_shared(const commit_ctx_t *ctx)
@@ -6496,6 +6691,7 @@ s_commit_dgram_shared(const commit_ctx_t *ctx)
             duct_span_t span;
             if (!s_dgram_span_take(out, ctx->redirect, &span))
                 return s_commit_ctx_fail(ctx, rc_again, commit_internal);
+            duct_span_meta_set(&span, entry->hdr_len, false);
             entry->span = span;
         } else {
             duct_auto_del auto staged = s_dgram_stage_or_flush(need);
@@ -6512,6 +6708,7 @@ s_commit_dgram_shared(const commit_ctx_t *ctx)
             entry->hdr_len = 0u;
             entry->span = duct_span_of_ptr(duct_move(staged), 0u, (uint32_t)stage.vmq_view.stage);
         }
+        duct_conn_lane_fence_view(duct_span_body(&entry->span));
         pass->listener = listener;
         /* Each branch takes its slot past its own last chance to flush --
          * nothing reaches the pass from on_pack, while s_dgram_stage_or_flush
@@ -6527,6 +6724,12 @@ s_commit_dgram_shared(const commit_ctx_t *ctx)
         return commit_ok;
     }
 #endif
+    /* Session 1-in-flight fairness gate on async outbox listeners: while an unsettled
+     * entry is still out, hold subsequent records in the session's own retry queue
+     * instead of occupying shared worker lanes. */
+    if (!s_dgram_tx_gate_open(s))
+        return s_commit_ctx_fail(ctx, rc_again, commit_internal);
+
     size_t need = 0u;
     duct_do_if(!s_tx_wire_need(conn, out->payload.size, &need),
                return s_commit_ctx_fail(ctx, rc_invalid_arg, commit_invalid));
@@ -6534,29 +6737,41 @@ s_commit_dgram_shared(const commit_ctx_t *ctx)
     duct_frame_t frame = {
         .stream_id = out_stream, .payload = out->payload, .flags = out->frame_flags,
     };
-    /* Pre-arm ahead of the reserve below; the post-write kick after publish
-     * is the race backstop. */
+    /* Pre-arm ahead of reserve; post-publish kick remains the race backstop. */
     duct_io_post_dgram_tx(listener);
     dgram_out_t dout;
     duct_vmq_push_rc_t push_rc;
-    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, need, &dout, &push_rc)) {
+    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, &dout, &push_rc)) {
         duct_rtstat_obj_inc(s_this_worker, rtstats.dgram_shared_tx_drop, 1);
         return push_rc == vmq_push_too_large
              ? s_commit_ctx_fail(ctx, rc_invalid_arg, commit_invalid)
              : s_commit_ctx_fail(ctx, rc_again, commit_internal);
     }
-    duct_rtstat_obj_inc(s_this_worker, rtstats.dgram_lane_staged, 1);
-    auto view = (duct_vmq_tx_view_t){ .data = dout.span.data, .stage = 0u, .capacity = need };
-    auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_vmq_view, .vmq_view = view };
-    auto prc = s_wire_pack_into(conn->wire, s, &frame, &tx_stage, codec);
-    if (prc != olb_tx_ok) {
-        s_dgram_out_abort(&dout);
-        return s_commit_stage_result(ctx, prc);
+    uint8_t hdr[wire_tx_hdr_max] = {};
+    duct_span_t span;
+    if (duct_has(conn->wire->flags, fl_wire_gather) && !codec) {
+        duct_view_u8 bufs[2] = { { .data = hdr } };
+        auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_gather, .gather = bufs };
+        auto prc = s_wire_pack_into(conn->wire, s, &frame, &tx_stage, nullptr);
+        if (prc != olb_tx_ok)
+            return s_commit_stage_result(ctx, prc);
+        duct_do_if(!s_dgram_span_take(out, ctx->redirect, &span),
+                   return s_commit_ctx_fail(ctx, rc_again, commit_internal));
+        duct_span_meta_set(&span, (uint32_t)bufs[0].size, false);
+    } else {
+        auto prc = s_dgram_vmq_stage_copy(conn, s, &frame, codec, need, &span);
+        if (prc != olb_tx_ok)
+            return s_commit_stage_result(ctx, prc);
     }
+    duct_conn_lane_fence_view(duct_span_body(&span));
+    uint32_t dd = duct_has(out->flags, fl_send_done) ? s_tx_done_take_delta(conn) : 0u;
+    if (dd)
+        duct_span_done_set(&span, dd);
     dout.entry->handle = ctx->handle.word;
-    dout.entry->staged.done_delta = duct_has(out->flags, fl_send_done)
-                                  ? s_tx_done_take_delta(conn) : 0u;
-    s_dgram_out_publish(&dout, tx_stage.vmq_view.stage);
+    s_dgram_out_desc(&dout, hdr, &span);
+    s_dgram_tx_gate_arm(s);
+    duct_rtstat_obj_inc(s_this_worker, rtstats.dgram_lane_staged, 1);
+    s_dgram_out_publish(&dout);
     duct_io_post_dgram_tx(listener);
     return commit_ok;
 }
@@ -7190,14 +7405,14 @@ static void s_ctl_apply_now(duct_session_t *s, const duct_response_t *out)
         rc = duct_conn_attach_connect(
             s, leg->conn_id, leg->connect_addr,
             leg->kind == leg_kind_connect_dgram ? x_udp_peer : x_tcp,
-            leg->tx_prefix, leg->tcp_congestion, leg->egress_if);
+            leg->tx_prefix, leg->tcp_congestion, leg->egress_if, leg->leg_wire);
     else if (leg->kind == leg_kind_join) {
         uint8_t lead[duct_join_lead_size];
         rc = duct_join_lead(s, leg->conn_id, lead)
            ? duct_conn_attach_connect(
                  s, leg->conn_id, leg->connect_addr, x_tcp,
                  (duct_view_u8)(duct_view_u8){ .size = sizeof lead, .data = lead }, leg->tcp_congestion,
-                 leg->egress_if)
+                 leg->egress_if, leg->leg_wire)
            : rc_invalid_order;
     }
     s_leg_refused(out, rc);
@@ -7223,7 +7438,8 @@ static void s_ctl_apply_now(duct_session_t *s, const duct_response_t *out)
         duct_timer_ctx_t ctx = { .session_tok = duct_session_handle_from_live(s).word,
                                  .token = tm->arg, .key = tm->key };
         duct_timer_handle_t h = of ? timer_handle_null
-                                   : s_timer_arm(w, ctx, delay_us, interval_us, s_timer_fire);
+                                   : s_timer_arm(w, ctx, delay_us, interval_us, s_timer_fire,
+                                                 nullptr);
         if (tm->id_out)
             *tm->id_out = h != timer_handle_null ? duct_timer_handle_id(h) : 0u;
         if (tm->key && h != timer_handle_null)
@@ -7315,16 +7531,10 @@ bool duct_worker_session_tx_parked(const duct_session_t *s)
                 return true;
             continue;
         case retry_frame:
-            leg = n->frame.handle;
-            break;
         case retry_engine:
-            leg = n->engine.handle;
-            break;
         case retry_fin:
-            leg = n->fin.handle;
-            break;
         case retry_close:
-            leg = n->close.handle;
+            leg = n->handle;
             break;
         case retry_timer:
         case retry_dgram_tx:
@@ -7461,42 +7671,16 @@ s_ctl_fin_stage_dgram(duct_conn_t *conn, duct_session_t *s, const duct_frame_t *
     s_worker_dgram_flush();
     dgram_out_t dout;
     duct_vmq_push_rc_t push_rc;
-    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, need, &dout, &push_rc)) {
+    if (!s_dgram_out_open(listener, &dctx->peer, &dctx->local, &dout, &push_rc)) {
         duct_rtstat_obj_inc(w, rtstats.dgram_shared_tx_drop, 1);
         return push_rc == vmq_push_too_large ? olb_tx_too_large : olb_tx_full;
     }
-    if (dout.pools) {
-        auto view = (duct_vmq_tx_view_t){ .data = dout.span.data, .stage = 0u, .capacity = need };
-        auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_vmq_view, .vmq_view = view };
-        auto prc = s_wire_pack_into(conn->wire, s, wf, &tx_stage, s_tls_codec(conn));
-        if (prc != olb_tx_ok) {
-            s_dgram_out_abort(&dout);
-            return prc;
-        }
-        duct_rtstat_obj_inc(w, rtstats.dgram_lane_staged, 1);
-        s_dgram_out_publish(&dout, tx_stage.vmq_view.stage);
-        duct_io_post_dgram_tx(listener);
-        return olb_tx_ok;
-    }
-    /* The descriptor form: a control frame is sub-threshold, §2.1's copy
-     * class — one block holds the packed record and the entry's span names
-     * it, no inline header. */
-    duct_auto_del auto copy = duct_at(duct_new(uint8_t, need));
-    if (!copy) {
-        s_dgram_out_abort(&dout);
-        return olb_tx_full;
-    }
-    auto view = (duct_vmq_tx_view_t){ .data = copy, .stage = 0u, .capacity = need };
-    auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_vmq_view, .vmq_view = view };
-    auto prc = s_wire_pack_into(conn->wire, s, wf, &tx_stage, s_tls_codec(conn));
-    if (prc != olb_tx_ok) {
-        s_dgram_out_abort(&dout);
-        return prc;
-    }
-    *(duct_span_t *)(void *)(dout.entry->desc + dgram_tx_desc_half)
-        = duct_span_of_ptr(duct_move(copy), 0u, tx_stage.vmq_view.stage);
+    duct_span_t span;
+    auto prc = s_dgram_vmq_stage_copy(conn, s, wf, s_tls_codec(conn), need, &span);
+    duct_do_if(prc != olb_tx_ok, return prc);
+    s_dgram_out_desc(&dout, (const uint8_t[wire_tx_hdr_max]){}, &span);
     duct_rtstat_obj_inc(w, rtstats.dgram_lane_staged, 1);
-    s_dgram_out_publish(&dout, tx_stage.vmq_view.stage);
+    s_dgram_out_publish(&dout);
     duct_io_post_dgram_tx(listener);
     return olb_tx_ok;
 }
@@ -7682,18 +7866,24 @@ static duct_exec_rc_t s_timer_fire(void *arg)
     return exec_done;
 }
 
-void duct_worker_session_timers_cancel(const duct_session_handle_t *h)
+typedef bool (*timer_pred_fn)(const duct_timer_t *t, const void *key);
+
+static bool s_timer_is_session(const duct_timer_t *t, const void *key)
 {
-    auto w = s_this_worker;
-    if (!w)
-        return;
+    return t->exec != s_timer_fire_free
+        && t->ctx.session_tok == ((const duct_session_handle_t *)key)->word;
+}
+
+static bool s_timer_is_proto_free(const duct_timer_t *t, const void *key)
+{
+    return t->exec == s_timer_fire_free && t->ctx.proto == (const duct_proto_t *)key;
+}
+
+static void s_timers_cancel_where(duct_worker_t *w, timer_pred_fn pred, const void *key)
+{
     auto sen = &w->timers.sentinel;
     for (auto t = sen->next; t != sen; t = t->next) {
-        /* A free timer holds no session handle to match; a cancelled node has
-         * already released its hash link. */
-        if (!t->arg || t->exec == s_timer_fire_free)
-            continue;
-        if (t->ctx.session_tok != h->word)
+        if (!t->arg || !pred(t, key))
             continue;
         if (t->arg_free)
             t->arg_free(t->arg);
@@ -7701,7 +7891,20 @@ void duct_worker_session_timers_cancel(const duct_session_handle_t *h)
         t->arg_free = nullptr;
         duct_hash_remove(&t->hh);
     }
+}
+
+void duct_worker_session_timers_cancel(const duct_session_handle_t *h)
+{
+    auto w = s_this_worker;
+    if (!w)
+        return;
+    s_timers_cancel_where(w, s_timer_is_session, h);
     s_retry_timer_discard(w, h->word);
+}
+
+static void s_worker_proto_timers_cancel(duct_worker_t *w, const duct_proto_t *proto)
+{
+    s_timers_cancel_where(w, s_timer_is_proto_free, proto);
 }
 
 /** @brief Push the freshly dead @p s onto this worker's reclaim list, its
@@ -7822,6 +8025,7 @@ static duct_nonnull(1) void s_shutdown_drain(duct_worker_t *w)
      * refill them. */
     s_defer_clear(&w->defer_q);
     s_retry_clear(w);
+    duct_block_pool_release_commit(&s_wmod.log_blocks);
 }
 
 /** @brief Run one worker sub-pass over every source of worker work.
@@ -7850,6 +8054,8 @@ static size_t s_run_pass(duct_worker_t *w, unsigned hi_lane, unsigned norm_lane,
      * host messages, timers, the coop cycle, the retry drain. */
     s_worker_dgram_flush();
     s_vnet_train_flush(w);
+    duct_log_flush();
+    duct_block_pool_release_commit(&s_wmod.log_blocks);
     assert(!w->tx_train.frames);
     return drained ? drained : progress;
 }
@@ -7918,6 +8124,8 @@ static void s_run_loop(duct_worker_t *w)
          * producer's exchange sees the pre-clear 1 and skips the wake while the
          * rerun sees nothing: lost wakeup, park forever. */
         duct_atomic_store(&w->wake_latch, 0u, release);
+        if (w->worker_id < 64u)
+            duct_atomic_fetch(and, &s_wmod.warm, ~(1ull << w->worker_id), relaxed);
         atomic_thread_fence(memory_order_seq_cst);
         drained = s_run_pass(w, hi_lane, norm_lane, lo_lane, now);
         if (drained != 0u) {
@@ -7973,6 +8181,18 @@ bool duct_worker_module_init(unsigned n_workers,
                              uint64_t seal_key_lifetime_ms)
 {
     duct_do_if(s_wmod.workers, return false);
+#if DUCT_BUILD_WITH_LOG_POOL
+    /* One page per block, page0 the whole block, floor the whole pool: the
+     * handoff keeps one mebibyte of lines in flight and hands the overflow to
+     * the heap. The init orders the pool ahead of the worker array so a later
+     * failure leaves nothing posted into it. */
+    auto log_pool_bytes = kbytes(1024u);
+    duct_do_if(!duct_block_pool_init(&s_wmod.log_blocks,
+                                     (uint32_t)(log_pool_bytes / duct_page_size()),
+                                     (uint32_t)duct_page_size(), (uint32_t)duct_page_size(),
+                                     log_pool_bytes),
+               return false);
+#endif
     s_wmod.seal_key_lifetime_ms = seal_key_lifetime_ms;
 
     s_wmod.workers = duct_at(duct_new(duct_worker_t, n_workers));
@@ -7980,6 +8200,7 @@ bool duct_worker_module_init(unsigned n_workers,
         return false;
     /* After the array: duct_worker_module_cleanup walks n_workers entries of it. */
     s_wmod.n_workers = n_workers;
+    atomic_init(&s_wmod.warm, 0u);
     s_wmod.threads = duct_at(duct_new(pthread_t, n_workers));
     if (!s_wmod.threads)
         return false;
@@ -8033,13 +8254,15 @@ void duct_worker_thread_entry(unsigned worker_id)
     if (duct_thread_pinning && w->cpu < 0)
         duct_rtstat_obj_inc(w, rtstats.pin_fail, 1);
     s_this_worker = w;
+    duct_log_way(duct_log_way_cell);
     /* The statistics shards number the I/O threads first, then the workers. */
     duct_stats_bind(w->n_io + worker_id);
     /* Stackful coro pools use mmap guard pages; TSAN cannot instrument mmap
      * regions ("unexpected memory mapping"). Under TSAN, disable the stackful
-     * pool — stackless coros (calloc-backed) remain available. */
+     * pool — stackless coros (calloc-backed) remain available. GCC spells
+     * the build __SANITIZE_THREAD__; a clang build answers __has_feature. */
     unsigned stack_slots = duct_coro_stack_slots;
-#ifdef __SANITIZE_THREAD__
+#if defined(__SANITIZE_THREAD__) || duct_has_feature(thread_sanitizer)
     stack_slots = 0u;
 #endif
     if (stack_slots != 0u || duct_coro_sl_slots != 0u)
@@ -8049,6 +8272,7 @@ void duct_worker_thread_entry(unsigned worker_id)
     duct_atomic_store(&w->started, 1u, release);
     duct_futex_wake(&w->started, 1);
     s_run_loop(w);
+    duct_log_way(duct_log_way_now);
     duct_coop_fini(&w->coop);
     s_this_worker = nullptr;
     duct_stats_unbind();
@@ -8112,7 +8336,12 @@ void duct_worker_module_join(void)
 
 void duct_worker_module_cleanup(void)
 {
-    duct_do_if(!s_wmod.workers, return);
+    if (!s_wmod.workers) {
+        /* A module_init that failed before the worker array: give the pool
+         * back so a retry does not inherit the reserve. */
+        duct_do_if(s_wmod.log_blocks.vm.base, duct_block_pool_shutdown(&s_wmod.log_blocks));
+        return;
+    }
     for (unsigned i = 0u; i < s_wmod.n_workers; ++i) {
         duct_timers_destroy(&s_wmod.workers[i].timers);
         s_defer_clear(&s_wmod.workers[i].defer_q);
@@ -8121,12 +8350,13 @@ void duct_worker_module_cleanup(void)
          * executed — sessions are being torn down, so conn-lost and open
          * callbacks have no observable sink — but a stranded invoke or dialed
          * open still reports rc_closed to its completion, then the node is
-         * freed. */
+         * freed; a pooled log line only gives its block back. */
         auto head = duct_msg_stack_detach(&s_wmod.workers[i].ctrl_stack);
         while (head) {
             auto next = duct_msg_next(head);
             s_ctrl_msg_abandon(head);
-            duct_msg_done(head);
+            if ((uintptr_t)head->arg != msg_kind_log_line)
+                duct_msg_done(head);
             head = next;
         }
         if (s_wmod.workers[i].host_egress) {
@@ -8143,6 +8373,7 @@ void duct_worker_module_cleanup(void)
     s_wmod.n_workers = 0u;
     duct_del(s_wmod.workers);
     duct_del(s_wmod.threads);
+    duct_block_pool_shutdown(&s_wmod.log_blocks);
 }
 
 bool duct_worker_post_ctrl_msg(unsigned worker_id, duct_msg_t *msg)
@@ -8172,20 +8403,31 @@ static duct_exec_rc_t s_msg_exec_connect_error(void *self)
 {
     auto m = (duct_msg_connect_error *)self;
     duct_session_dial_lost(duct_proto_cfg_of(m->proto), m->user_ctx, m->err);
+    duct_proto_release(m->proto);
     return duct_msg_done(m);
+}
+
+static void s_ctrl_abandon_connect_error(duct_msg_connect_error *m)
+{
+    duct_session_dial_lost(duct_proto_cfg_of(m->proto), m->user_ctx, rc_closed);
+    duct_proto_release(m->proto);
 }
 
 void duct_worker_post_connect_error(unsigned worker_id, const duct_proto_t *proto,
                                     void *user_ctx, duct_result_t err)
 {
-    auto m = duct_msg_new(duct_msg_connect_error, s_msg_exec_connect_error, nullptr);
-    if (!m)
+    auto m = duct_msg_new_kind(connect_error, s_msg_exec_connect_error);
+    if (!m) {
+        duct_proto_release(proto);
         return;
+    }
     m->proto = proto;
     m->user_ctx = user_ctx;
     m->err = err;
-    if (!duct_worker_post_ctrl(worker_id, m))
+    if (!duct_worker_post_ctrl(worker_id, m)) {
+        duct_proto_release(proto);
         duct_msg_done(m);
+    }
 }
 
 /** @brief Live-session leg error payload: a leg dial's failure, or a standing
@@ -8233,21 +8475,36 @@ duct_msg_chain_decl(duct_msg_timer_start,
     uintptr_t           arg;
 );
 
-/** @brief Arm the timer a start message carries on this worker.
- *  A start that finds no memory for its timer is dropped without a report.
- */
+static void s_free_timer_arg_free(void *arg)
+{
+    auto t = (const duct_timer_t *)arg;
+    duct_proto_release(t->ctx.proto);
+}
+
 static duct_exec_rc_t s_msg_exec_timer_start(void *self)
 {
     auto m = (duct_msg_timer_start *)self;
+    if (duct_proto_state_of(m->proto) >= proto_closing) {
+        duct_proto_release(m->proto);
+        return duct_msg_done(m);
+    }
     duct_timer_ctx_t ctx = { .proto = m->proto, .user_ctx = m->user_ctx, .arg = m->arg };
-    duct_discard s_timer_arm(s_this_worker, ctx, m->delay_us, 0u, s_timer_fire_free);
+    auto h = s_timer_arm(s_this_worker, ctx, m->delay_us, 0u, s_timer_fire_free,
+                         s_free_timer_arg_free);
+    if (h == timer_handle_null)
+        duct_proto_release(m->proto);
     return duct_msg_done(m);
+}
+
+static void s_ctrl_abandon_timer_start(duct_msg_timer_start *m)
+{
+    duct_proto_release(m->proto);
 }
 
 duct_result_t duct_worker_post_timer_start(unsigned worker_id, const duct_proto_t *proto,
                                            void *user_ctx, uint64_t delay_us, uintptr_t arg)
 {
-    auto m = duct_msg_new(duct_msg_timer_start, s_msg_exec_timer_start, nullptr);
+    auto m = duct_msg_new_kind(timer_start, s_msg_exec_timer_start);
     duct_do_if(!m, return rc_no_memory);
     m->proto = proto;
     m->user_ctx = user_ctx;
@@ -8308,6 +8565,91 @@ static void s_ctrl_abandon_proto_post(duct_msg_proto_post *m)
     duct_proto_release(m->proto);
 }
 
+typedef struct proto_disable_ctx {
+    duct_worker_t      *w;
+    duct_close_reason_t reason;
+    bool                wait_runnable;
+} proto_disable_ctx_t;
+
+static bool s_session_has_runnable_coro(duct_session_t *s)
+{
+    bool runnable = false;
+    if (!duct_has(s->flags, fl_session_multiplexed))
+        return false;
+    auto streams = duct_session_streams(s);
+    for (uint32_t i = 0u; i < duct_session_max_streams; ++i) {
+        auto h = streams[i].handler_ctx;
+        if (h && !s_hctx_parked(h)) {
+            runnable = true;
+            break;
+        }
+    }
+    return runnable;
+}
+
+static void s_proto_disable_session(duct_session_t *s, void *ctx)
+{
+    auto d = (proto_disable_ctx_t *)ctx;
+    auto cfg = s->proto ? duct_proto_cfg_of(s->proto) : nullptr;
+    if (cfg && cfg->on_shutdown && !duct_has(s->flags, fl_session_shutdown_sent)) {
+        s->flags = duct_or(s->flags, fl_session_shutdown_sent);
+        duct_response_t out;
+        duct_response_reset(&out);
+        cfg->on_shutdown(s, &out, s->proto_state);
+        duct_response_commit(s, duct_conn_id_primary, duct_stream_id_default, &out);
+    }
+    auto st = duct_atomic_load(&s->state, acquire);
+    if (st > sess_closing || (st == sess_closing && d->reason != close_timeout))
+        return;
+    if (d->reason != close_timeout
+        && !duct_atomic_load(&d->w->shutdown, acquire)
+        && s_session_has_runnable_coro(s)) {
+        d->wait_runnable = true;
+        return;
+    }
+    duct_session_close_walk(s, d->reason);
+}
+
+duct_msg_chain_decl(duct_msg_proto_disable,
+    const duct_proto_t *proto;
+    duct_close_reason_t reason;
+);
+
+static duct_exec_rc_t s_msg_exec_proto_disable(void *self)
+{
+    auto m = (duct_msg_proto_disable *)self;
+    auto w = s_this_worker;
+    s_worker_proto_timers_cancel(w, m->proto);
+    proto_disable_ctx_t d = { .w = w, .reason = m->reason };
+    duct_sessions_for_each_worker_proto(w->worker_id, m->proto,
+                                        m->reason == close_timeout ? sess_closing : sess_attached,
+                                        s_proto_disable_session, &d);
+    if (d.wait_runnable && !duct_atomic_load(&w->shutdown, acquire)) {
+        duct_discard duct_worker_post_ctrl(w->worker_id, m);
+        return exec_done;
+    }
+    duct_proto_release(m->proto);
+    return duct_msg_done(m);
+}
+
+static void s_ctrl_abandon_proto_disable(duct_msg_proto_disable *m)
+{
+    duct_proto_release(m->proto);
+}
+
+duct_result_t duct_worker_post_proto_disable(unsigned worker_id, const duct_proto_t *proto,
+                                             duct_close_reason_t reason)
+{
+    auto m = duct_msg_new_kind(proto_disable, s_msg_exec_proto_disable);
+    duct_do_if(!m, return rc_no_memory);
+    m->proto = proto;
+    m->reason = reason;
+    if (duct_worker_post_ctrl(worker_id, m))
+        return rc_ok;
+    duct_msg_done(m);
+    return rc_invalid_order;
+}
+
 duct_result_t duct_worker_post_proto(unsigned worker_id, duct_engine_t *e,
                                      duct_proto_t *proto, void *user_ctx, uintptr_t arg)
 {
@@ -8357,6 +8699,7 @@ static void s_ctrl_abandon_session_open(duct_msg_session_open *m)
 {
     if (m->dialed)
         duct_session_dial_lost(duct_proto_cfg_of(m->proto), m->user_ctx, rc_closed);
+    duct_proto_release(m->proto);
 }
 
 /** @brief Complete an invoke that never ran with @c rc_closed. */
@@ -8366,18 +8709,24 @@ static void s_ctrl_abandon_session_invoke(duct_msg_session_invoke *m)
         m->on_done(rc_closed, m->done_ctx);
 }
 
+/** @brief Give a stranded log line's node back: the pool block, or the heap. */
+static void s_ctrl_abandon_log_line(duct_msg_log_line *m)
+{
+    if (m->blk == duct_blk_none)
+        duct_msg_done(m);
+    else
+        duct_block_pool_release(&s_wmod.log_blocks, m->blk, 0u);
+}
+
 /* One case per kind of the ctrl list, calling its handler on the message cast to the kind's type; the
  * kinds of the io list stand as bare cases with nothing to give back. */
 #define s_ctrl_abandon_case(name) \
     case msg_kind_##name: s_ctrl_abandon_##name((duct_msg_##name *)msg); break;
 #define s_ctrl_abandon_other(name) case msg_kind_##name:
 
-/** @brief Complete what a ctrl message that will never run still owes, by its kind.
- *  A dialed open reaches its protocol's @c on_error and an invoke its @c on_done,
- *  both with @c rc_closed, without running the author's @c fn or opening a
- *  session. The io kinds owe nothing here: the io threads are joined before any
- *  worker shuts down, so none is posted after a worker's last harvest.
- */
+/* The io kinds stay bare because s_engine_halt_threads joins io threads before workers finish
+ * draining ctrl_stack; pre_parse holds fd, box->inflight, listener pre_conn_refs, and possibly
+ * proto, so it must drain before duct_listener_destroy_chain runs ahead of worker cleanup. */
 static void s_ctrl_msg_abandon(duct_msg_t *msg)
 {
     duct_fatal((uintptr_t)msg->arg >= msg_kind_count);
@@ -8564,6 +8913,7 @@ duct_result_t duct_conn_path_mtu(duct_session_t *s, duct_conn_id_t conn_id, uint
     duct_do_if(!conn, return rc_invalid_order);
     if (conn->xport_type != x_tcp && conn->xport_type != x_udp_peer)
         return rc_not_supported;
+    duct_do_if(duct_has(duct_conn_state(conn), fl_conn_hopping), return rc_again);
     return duct_io_path_mtu(conn, out) ? rc_ok : rc_invalid_order;
 }
 
@@ -8576,6 +8926,7 @@ duct_result_t duct_conn_addrs(duct_session_t *s, duct_conn_id_t conn_id,
     if (conn->xport_type != x_tcp && conn->xport_type != x_udp_peer
         && conn->xport_type != x_udp_shared)
         return rc_not_supported;
+    duct_do_if(duct_has(duct_conn_state(conn), fl_conn_hopping), return rc_again);
     return duct_io_addrs(conn, local, remote);
 }
 
@@ -8585,11 +8936,6 @@ duct_result_t duct_conn_hop_dgram(duct_session_t *s, duct_conn_id_t conn_id,
     duct_do_if(conn_id >= duct_session_max_legs, return rc_invalid_arg);
     auto w = s_this_worker;
     duct_do_if(!w || s->worker_id != w->worker_id, return rc_invalid_order);
-#if DUCT_EVENTS_MODEL_IOCP
-    (void)addr;
-    (void)egress_if;
-    return rc_not_supported;
-#else
     auto h = duct_session_conn_at(s, conn_id);
     auto conn = duct_conn_by_handle(h);
     duct_do_if(!conn || duct_conn_phase(conn) >= conn_quiesced, return rc_invalid_order);
@@ -8607,13 +8953,14 @@ duct_result_t duct_conn_hop_dgram(duct_session_t *s, duct_conn_id_t conn_id,
         if (!peer.family && duct_io_addrs(conn, nullptr, &peer) != rc_ok)
             return rc_invalid_order;
     }
+#if !DUCT_EVENTS_MODEL_IOCP
     if (w->tx_train.frames && w->tx_train.conn.word == h.word) {
         s_tx_train_flush(w);
         duct_do_if(!s->proto || duct_conn_phase(conn) >= conn_quiesced,
                    return rc_invalid_order);
     }
-    return duct_io_dgram_hop_start(conn, h, &peer, egress_if);
 #endif
+    return duct_io_dgram_hop_start(conn, h, &peer, egress_if);
 }
 
 bool duct_conn_hopping(const duct_session_t *s, duct_conn_id_t conn_id)
@@ -8830,16 +9177,18 @@ duct_result_t duct_conn_attach_device(duct_session_t *s, duct_conn_id_t conn_id,
 duct_result_t duct_conn_attach_connect(duct_session_t *s, duct_conn_id_t conn_id,
                                         const char *addr, duct_xport_t xport,
                                         duct_view_u8 tx_prefix, const char *tcp_congestion,
-                                        uint32_t egress_if)
+                                        uint32_t egress_if, const duct_wire_t *leg_wire)
 {
     duct_do_if(conn_id >= duct_session_max_legs || !addr, return rc_invalid_arg);
+    duct_do_if(leg_wire && !duct_wire_framing_fits_xport(leg_wire, xport), return rc_invalid_arg);
     bool occupied = duct_session_conn_at(s, conn_id).word != 0u;
     duct_do_if(occupied, return rc_invalid_order);
     auto io_id = s_session_io_id(s);
     duct_do_if(io_id == conn_io_none, return rc_invalid_order);
     auto live = duct_session_handle_from_live(s);
     auto seed = (duct_conn_intent_t){
-        .kind = intent_leg, .proto = s->proto, .xport = xport, .egress_if = egress_if,
+        .kind = intent_leg, .proto = s->proto, .leg_wire = leg_wire,
+        .xport = xport, .egress_if = egress_if,
         .worker = conn_worker_none,
         .leg = { .hsession = live.word, .conn_id = conn_id },
     };

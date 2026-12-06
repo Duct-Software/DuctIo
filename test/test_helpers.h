@@ -116,6 +116,7 @@
     #include <fcntl.h>
     #include <netinet/in.h>
     #include <poll.h>
+    #include <sys/ioctl.h>
     #include <sys/socket.h>
     #include <sys/uio.h>
     #include <sys/un.h>
@@ -442,6 +443,31 @@ static inline duct_sock_t th_accept(duct_sock_t lfd, int timeout_ms)
     if (poll(&pfd, 1, timeout_ms) <= 0)
         return duct_sock_bad;
     return (duct_sock_t)accept(lfd, nullptr, nullptr);
+}
+
+/** @brief Bytes @p fd already holds unread, for a stall assert. */
+static inline unsigned long th_rx_queued(duct_sock_t fd)
+{
+#ifdef _WIN32
+    u_long queued = 0u;
+    duct_discard ioctlsocket(fd, FIONREAD, &queued);
+#else
+    int queued = 0;
+    duct_discard ioctl(fd, FIONREAD, &queued);
+#endif
+    return queued;
+}
+
+/** @brief Spin until @p p reaches @p target, 10 ms steps within @p timeout_ms.
+ *  Counters only climb, so the answer is a threshold, not an equality. */
+static inline bool th_wait_at_least(atomic_int *p, int target, unsigned timeout_ms)
+{
+    for (unsigned waited = 0u; waited < timeout_ms; waited += 10u) {
+        if (duct_atomic_load(p, acquire) >= target)
+            return true;
+        th_sleep_ms(10u);
+    }
+    return duct_atomic_load(p, acquire) >= target;
 }
 
 #endif /* DUCT_TEST_HELPERS_H */

@@ -45,6 +45,7 @@
  */
 
 #include "duct_noise.h"
+#include "noise_test_suites.h"
 #include "duct_seal_engine.h"
 
 #include <stdio.h>
@@ -123,7 +124,7 @@ static void s_ctx_reset(fake_ctx_t *f)
 }
 
 static size_t s_framed_len(const duct_seal_engine_vtbl_t *vt, size_t avail,
-                           const uint8_t buf[static avail])
+                           const uint8_t *buf)
 {
     if (avail < vt->pdu_hdr_size)
         return 0u;
@@ -163,7 +164,7 @@ static const char *s_chunk_cuts(const duct_seal_engine_vtbl_t *vt, duct_seal_eng
         size_t need = vt->seal_size(from, total);
         if (need == 0u || need > sizeof sealed)
             return "seal_size answered an unusable byte count for a cleartext of more than one PDU";
-        vt->seal(from, spans, 3u, sealed);
+        vt->seal(from, spans, 3u, (duct_view_u8){ sealed, need });
         s_ctx_reset(ctx);
         size_t off = 0u,
                pdu = s_framed_len(vt, need, sealed);
@@ -176,22 +177,35 @@ static const char *s_chunk_cuts(const duct_seal_engine_vtbl_t *vt, duct_seal_eng
     return nullptr;
 }
 
-static const char *s_run(duct_noise_pattern_t pattern)
+static const char *s_run(t_noise_handshake_t pattern)
 {
     auto vt = duct_noise_vtbl();
     if (!vt || !vt->pdu_len || vt->pdu_hdr_size == 0u)
         return "vtbl is missing its framing half";
 
-    duct_noise_keypair_t srv_kp, cli_kp;
-    if (!duct_noise_keypair_generate(&srv_kp)
-        || !duct_noise_keypair_generate(&cli_kp))
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){}))
         return "keypair generation failed";
 
-    duct_noise_cfg_t srv_cfg = {}, cli_cfg = {};
-    srv_cfg.local_static = srv_kp;
-    cli_cfg.local_static = cli_kp;
-    srv_cfg.suite.pattern = cli_cfg.suite.pattern = pattern;
-    memcpy(cli_cfg.remote_static_pub, srv_kp.pub, duct_noise_key_size);
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = &srv_slot,
+                                 .suite = t_noise_suite(pattern, false), .psk = t_noise_psk() },
+                     cli_cfg = { .n_static_slots = 1u, .static_slots = &cli_slot,
+                                 .suite = t_noise_suite(pattern, false), .psk = t_noise_psk() };
 
     auto srv = vt->create(vt,&srv_cfg, seal_role_responder);
     auto cli = vt->create(vt,&cli_cfg, seal_role_initiator);
@@ -339,7 +353,7 @@ static const char *s_run(duct_noise_pattern_t pattern)
         goto done;
     }
     vt->seal(cli, &((duct_view_u8){ (void *)payload, pt_len }), 1u,
-             sealed);
+             (duct_view_u8){ sealed, need });
     if (s_framed_len(vt, need, sealed) != need) {
         err = "seal wrote a length prefix that disagrees with seal_size";
         goto done;
@@ -379,9 +393,9 @@ static const char *s_run(duct_noise_pattern_t pattern)
     bool sealed_first = first != 0u && first <= sizeof sealed;
     if (sealed_first)
         vt->seal(dialer, &((duct_view_u8){ (void *)payload, pt_len }), 1u,
-                 sealed);
+                 (duct_view_u8){ sealed, first });
     duct_view_u8 data_pdu = { .data = sealed, .size = first };
-    bool xk = pattern == noise_pattern_xkpsk3;
+    bool xk = pattern == t_noise_xkpsk3;
     bool unsized = sealed_first && vt->unseal_size(lost, data_pdu) == 0u;
     s_ctx_reset(&lctx);
     bool carried = unsized
@@ -421,7 +435,7 @@ static const char *s_run(duct_noise_pattern_t pattern)
         err = "seal_size answered an unusable byte count for two spans";
         goto done;
     }
-    vt->seal(cli, two, 2u, sealed);
+    vt->seal(cli, two, 2u, (duct_view_u8){ sealed, need });
     s_ctx_reset(&sctx);
     if (vt->unseal(srv, duct_view(duct_view_u8, sealed, need), &sctx.base)
         != rc_ok
@@ -438,7 +452,7 @@ static const char *s_run(duct_noise_pattern_t pattern)
 
     need = vt->seal_size(srv, pt_len);
     vt->seal(srv, &((duct_view_u8){ (void *)payload, pt_len }), 1u,
-             sealed);
+             (duct_view_u8){ sealed, need });
     s_ctx_reset(&cctx);
     if (vt->unseal(cli, duct_view(duct_view_u8, sealed, need), &cctx.base)
         != rc_ok
@@ -471,7 +485,7 @@ static const char *s_run(duct_noise_pattern_t pattern)
 
     need = vt->seal_size(cli, pt_len);
     vt->seal(cli, &((duct_view_u8){ (void *)payload, pt_len }), 1u,
-             sealed);
+             (duct_view_u8){ sealed, need });
     s_ctx_reset(&sctx);
     if (vt->unseal(srv, duct_view(duct_view_u8, sealed, need),
                    &sctx.base) != rc_ok) {
@@ -516,7 +530,7 @@ static const char *s_run(duct_noise_pattern_t pattern)
     size_t decoy_len = sizeof msg2_sized - 1u;
     need = vt->seal_size(srv, decoy_len);
     vt->seal(srv, &((duct_view_u8){ (void *)msg2_sized, decoy_len }),
-             1u, sealed);
+             1u, (duct_view_u8){ sealed, need });
     s_ctx_reset(&cctx);
     if (vt->unseal(cli, duct_view(duct_view_u8, sealed, need), &cctx.base)
         != rc_ok
@@ -559,7 +573,7 @@ static const char *s_run(duct_noise_pattern_t pattern)
 
     need = vt->seal_size(srv, pt_len);
     vt->seal(srv, &((duct_view_u8){ (void *)payload, pt_len }), 1u,
-             sealed);
+             (duct_view_u8){ sealed, need });
     s_ctx_reset(&cctx);
     if (vt->unseal(cli, duct_view(duct_view_u8, sealed, need), &cctx.base)
         != rc_ok
@@ -570,7 +584,7 @@ static const char *s_run(duct_noise_pattern_t pattern)
 
     need = vt->seal_size(cli, pt_len);
     vt->seal(cli, &((duct_view_u8){ (void *)payload, pt_len }), 1u,
-             sealed);
+             (duct_view_u8){ sealed, need });
     s_ctx_reset(&sctx);
     if (vt->unseal(srv, duct_view(duct_view_u8, sealed, need), &sctx.base)
         != rc_ok
@@ -582,7 +596,7 @@ static const char *s_run(duct_noise_pattern_t pattern)
      * it replaced reads only through the responder's prev window, which the
      * first message closed — the second one must refuse for it. */
     vt->seal(cli, &((duct_view_u8){ (void *)payload, pt_len }), 1u,
-             sealed);
+             (duct_view_u8){ sealed, need });
     s_ctx_reset(&sctx);
     if (vt->unseal(srv, duct_view(duct_view_u8, sealed, need), &sctx.base)
         != rc_ok
@@ -593,7 +607,7 @@ static const char *s_run(duct_noise_pattern_t pattern)
 
     need = vt->seal_size(srv, pt_len);
     vt->seal(srv, &((duct_view_u8){ (void *)payload, pt_len }), 1u,
-             sealed);
+             (duct_view_u8){ sealed, need });
     s_ctx_reset(&cctx);
     if (vt->unseal(cli, duct_view(duct_view_u8, sealed, need), &cctx.base)
         != rc_ok
@@ -611,14 +625,24 @@ static const char *s_run(duct_noise_pattern_t pattern)
         goto done;
     }
 
-    duct_noise_keypair_t evil_kp;
-    if (!duct_noise_keypair_generate(&evil_kp)) {
+    uint8_t evil_priv[duct_noise_key_size], evil_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ evil_priv, sizeof evil_priv },
+            (duct_view_u8){ evil_pub, sizeof evil_pub }, (duct_view_u8){})) {
         err = "keypair generation failed";
         goto done;
     }
-    duct_noise_cfg_t evil_cfg = {};
-    evil_cfg.local_static = evil_kp;
-    memcpy(evil_cfg.remote_static_pub, srv_kp.pub, duct_noise_key_size);
+    const duct_noise_static_slot_t evil_slot = {
+        .priv       = { evil_priv, sizeof evil_priv },
+        .pub        = { evil_pub, sizeof evil_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
+    duct_noise_cfg_t evil_cfg = {
+        .n_static_slots = 1u,
+        .static_slots   = &evil_slot,
+        .suite          = t_noise_suite(pattern, false),
+        .psk            = t_noise_psk(),
+    };
     auto evil = vt->create(vt,&evil_cfg, seal_role_initiator);
     if (!evil) {
         err = "engine create failed";
@@ -640,7 +664,7 @@ static const char *s_run(duct_noise_pattern_t pattern)
 
     need = vt->seal_size(cli, pt_len);
     vt->seal(cli, &((duct_view_u8){ (void *)payload, pt_len }), 1u,
-             sealed);
+             (duct_view_u8){ sealed, need });
     s_ctx_reset(&sctx);
     if (vt->unseal(srv, duct_view(duct_view_u8, sealed, need), &sctx.base)
         != rc_ok
@@ -738,17 +762,17 @@ static open_src_t s_src;
 
 /** @brief The @c opening_next under test: a fixed length table, bytes from
  *  @c s_open_byte, and for a packet longer than @p cap its length alone. */
-static size_t s_open_next(void *ctx, unsigned idx, uint8_t *out, size_t cap)
+static size_t s_open_next(void *ctx, unsigned idx, duct_view_u8 out)
 {
     auto src = (open_src_t *)ctx;
     src->skew += idx != src->calls;
     ++src->calls;
-    src->room = cap;
+    src->room = out.size;
     if (idx >= src->count)
         return 0u;
     size_t n = s_open_len[idx % open_lens];
-    for (size_t j = 0u; j < n && n <= cap; ++j)
-        out[j] = s_open_byte(src->tag, idx, j);
+    for (size_t j = 0u; j < n && n <= out.size; ++j)
+        out.data[j] = s_open_byte(src->tag, idx, j);
     return n;
 }
 
@@ -834,17 +858,27 @@ static const char *s_open_case(const duct_seal_engine_vtbl_t *vt, const duct_noi
 
 /** @brief Run every opening case under two seeds, which two starts of one config
  *  differ by. */
-static const char *s_opening(duct_noise_pattern_t pattern)
+static const char *s_opening(t_noise_handshake_t pattern)
 {
     auto vt = duct_noise_vtbl();
-    duct_noise_keypair_t srv_kp, cli_kp;
-    if (!duct_noise_keypair_generate(&srv_kp) || !duct_noise_keypair_generate(&cli_kp))
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){}))
         return "keypair generation failed";
-    duct_noise_cfg_t cfg = { .local_static = cli_kp,
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
+    duct_noise_cfg_t cfg = { .n_static_slots = 1u, .static_slots = &cli_slot,
                              .opening_next = s_open_next,
                              .opening_ctx = &s_src,
-                             .suite.pattern = pattern };
-    memcpy(cfg.remote_static_pub, srv_kp.pub, duct_noise_key_size);
+                             .suite = t_noise_suite(pattern, false), .psk = t_noise_psk() };
     static const uint8_t tags[] = { 0x11u, 0x77u };
     for (unsigned t = 0u; t < sizeof tags; ++t)
         for (unsigned i = 0u; i < sizeof s_open_cases / sizeof *s_open_cases; ++i) {
@@ -872,7 +906,7 @@ typedef struct {
 } verify_state_t;
 
 /** @brief The @c verify_peer under test: count the ask, answer as the state says. */
-static bool s_verify_counting(void *ctx, [[maybe_unused]] const uint8_t peer[duct_noise_key_size])
+static bool s_verify_counting(void *ctx, [[maybe_unused]] duct_view_cu8 peer)
 {
     auto state = (verify_state_t *)ctx;
     ++state->asked;
@@ -905,19 +939,21 @@ static const allowed_case_t s_allowed_cases[] = {
  *  message 1 is answered whatever the peer is, and message 3 is what the case decides.
  *  @return nullptr when the offer was answered or refused as the case says and
  *          @c verify_peer was asked as often, else what failed. */
-static const char *s_allowed_case(const duct_seal_engine_vtbl_t *vt, duct_noise_pattern_t pattern,
-                                  const allowed_case_t *c, const duct_noise_keypair_t *srv_kp,
-                                  const duct_noise_keypair_t *cli_kp, const uint8_t *keys)
+static const char *s_allowed_case(const duct_seal_engine_vtbl_t *vt, t_noise_handshake_t pattern,
+                                  const allowed_case_t *c,
+                                  const duct_noise_static_slot_t *srv_slot,
+                                  const duct_noise_static_slot_t *cli_slot,
+                                  const uint8_t *keys)
 {
     verify_state_t state = { .admits = c->verify == verify_admits };
-    duct_noise_cfg_t srv_cfg = { .local_static = *srv_kp,
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot,
                                  .allowed = c->n ? keys + c->first * duct_noise_key_size : nullptr,
                                  .n_allowed = c->n,
                                  .verify_peer = c->verify != verify_none ? s_verify_counting : nullptr,
                                  .verify_ctx = &state,
-                                 .suite.pattern = pattern },
-                     cli_cfg = { .local_static = *cli_kp, .suite.pattern = pattern };
-    memcpy(cli_cfg.remote_static_pub, srv_kp->pub, duct_noise_key_size);
+                                 .suite = t_noise_suite(pattern, false), .psk = t_noise_psk() },
+                     cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot,
+                                 .suite = t_noise_suite(pattern, false), .psk = t_noise_psk() };
     auto srv = vt->create(vt,&srv_cfg, seal_role_responder);
     auto cli = vt->create(vt,&cli_cfg, seal_role_initiator);
     if (!srv || !cli) {
@@ -932,7 +968,7 @@ static const char *s_allowed_case(const duct_seal_engine_vtbl_t *vt, duct_noise_
     s_ctx_reset(&sctx);
     vt->start(cli, &cctx.base);
     duct_result_t rc = vt->unseal(srv, duct_view(duct_view_u8, cctx.tx, cctx.tx_len), &sctx.base);
-    bool xk = pattern == noise_pattern_xkpsk3;
+    bool xk = pattern == t_noise_xkpsk3;
     const char *err = nullptr;
     if (xk && (rc != rc_ok || sctx.tx_len == 0u)) {
         err = "message 1 was not answered";
@@ -962,22 +998,38 @@ static const char *s_allowed_case(const duct_seal_engine_vtbl_t *vt, duct_noise_
 
 /** @brief Run every allowed-list case over one key table.
  *  @return nullptr when all hold, else what failed. */
-static const char *s_allowed(duct_noise_pattern_t pattern)
+static const char *s_allowed(t_noise_handshake_t pattern)
 {
     auto vt = duct_noise_vtbl();
-    duct_noise_keypair_t srv_kp,
-                         cli_kp,
-                         other_kp;
-    if (!duct_noise_keypair_generate(&srv_kp) || !duct_noise_keypair_generate(&cli_kp)
-        || !duct_noise_keypair_generate(&other_kp))
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size],
+            other_priv[duct_noise_key_size], other_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ other_priv, sizeof other_priv },
+            (duct_view_u8){ other_pub, sizeof other_pub }, (duct_view_u8){}))
         return "keypair generation failed";
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
     uint8_t keys[3u * duct_noise_key_size];
-    memcpy(keys, other_kp.pub, duct_noise_key_size);
-    memcpy(keys + duct_noise_key_size, cli_kp.pub, duct_noise_key_size);
-    memcpy(keys + 2u * duct_noise_key_size, cli_kp.pub, duct_noise_key_size);
+    memcpy(keys, other_pub, duct_noise_key_size);
+    memcpy(keys + duct_noise_key_size, cli_pub, duct_noise_key_size);
+    memcpy(keys + 2u * duct_noise_key_size, cli_pub, duct_noise_key_size);
     keys[sizeof keys - 1u] ^= 1u;
     for (unsigned i = 0u; i < sizeof s_allowed_cases / sizeof *s_allowed_cases; ++i) {
-        auto err = s_allowed_case(vt, pattern, &s_allowed_cases[i], &srv_kp, &cli_kp, keys);
+        auto err = s_allowed_case(vt, pattern, &s_allowed_cases[i], &srv_slot, &cli_slot, keys);
         if (err) {
             fprintf(stderr, "noise_engine: allowed case \"%s\"\n", s_allowed_cases[i].name);
             return err;
@@ -989,9 +1041,10 @@ static const char *s_allowed(duct_noise_pattern_t pattern)
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    static const struct { duct_noise_pattern_t pattern; const char *name; } patterns[] = {
-        { noise_pattern_ikpsk2, "IKpsk2" },
-        { noise_pattern_xkpsk3, "XKpsk3" },
+    t_noise_suites_init();
+    static const struct { t_noise_handshake_t pattern; const char *name; } patterns[] = {
+        { t_noise_ikpsk2, "IKpsk2" },
+        { t_noise_xkpsk3, "XKpsk3" },
     };
     for (size_t p = 0u; p < sizeof patterns / sizeof patterns[0]; ++p) {
         auto err = s_run(patterns[p].pattern);

@@ -39,6 +39,7 @@
    (duct_olb_rx_threshold_set) clears a full datagram without relying on
    the olb_rx_th_div cap to shrink it first. */
 [[maybe_unused]] constexpr size_t   duct_conn_rx_olb_cap       = @DUCT_CONN_RX_OLB_CAP@u;
+[[maybe_unused]] constexpr size_t   duct_frame_ceiling         = @DUCT_CONN_FRAME_MAX@u;
 /* Per-worker lane capacity for a listener's dgram_tx_outbox. Under
    sustained load this lane fills and every worker's commit hits
    commit_internal, so its size gates achievable throughput directly,
@@ -110,6 +111,11 @@
 [[maybe_unused]] constexpr size_t   duct_wfq_byte_quota_norm   = @DUCT_WFQ_BYTE_QUOTA_NORM@u;
 
 [[maybe_unused]] constexpr bool     duct_handshake_mask        = @DUCT_HANDSHAKE_MASK@ != 0;
+
+/* Build option probes. */
+#define DUCT_BUILD_WITH_LOG_POOL     @DUCT_BUILD_WITH_LOG_POOL@
+#define DUCT_BUILD_WITH_NOISE        @DUCT_BUILD_WITH_NOISE@
+#define DUCT_BUILD_WITH_OPENSSL      @DUCT_BUILD_WITH_OPENSSL@
 
 /* Compiler capability probes. */
 #define DUCT_HAS_PTR_COUNTED_BY      @DUCT_PTR_COUNTED_BY@

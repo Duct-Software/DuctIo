@@ -239,7 +239,10 @@ static bool sc_zero_byte_established(void)
     duct_engine_stop(io);
     pthread_join(th, nullptr);
 
-    ok = ok && duct_atomic_load(&g_frames, acquire) == 3;
+    unsigned frames = duct_atomic_load(&g_frames, acquire);
+    if (ok && frames != 3u)
+        fprintf(stderr, "dgram_edge: zero_byte_established frame count %u\n", frames);
+    ok = ok && frames == 3u;
     duct_engine_destroy(io);
     duct_proto_destroy(proto);
     return ok;

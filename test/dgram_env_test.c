@@ -213,17 +213,17 @@ static const duct_codel_law_t g_law = {
     .at_once = 20'000'000ull,
 };
 
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 s_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-           [[maybe_unused]] duct_view_u8 peek, duct_handle_t *out_tok,
-           duct_conn_id_t *out_conn_id, [[maybe_unused]] void **out_user_ctx,
-           [[maybe_unused]] size_t *out_lead)
+           [[maybe_unused]] duct_view_u8 peek)
 {
     if (!duct_atomic_load(&g_srv_open, acquire))
-        return resolve_new;
-    *out_tok = duct_atomic_load(&g_srv_tok, acquire);
-    *out_conn_id = duct_conn_id_primary;
-    return resolve_join;
+        return (duct_preparse_answer_t){ .disp = resolve_new };
+    return (duct_preparse_answer_t){
+        .disp = resolve_join,
+        .tok = duct_atomic_load(&g_srv_tok, acquire),
+        .conn_id = duct_conn_id_primary,
+    };
 }
 
 static duct_result_t s_on_open(duct_session_t *s, duct_handle_t tok,

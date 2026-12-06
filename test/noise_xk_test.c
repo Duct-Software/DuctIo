@@ -27,7 +27,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "noise_test_suites.h"
+
 static constexpr size_t k_cap = 256u;
+static constexpr size_t k_xk_msg1_fixed = duct_noise_key_size + duct_noise_tag_size;
+static constexpr size_t k_xk_msg2_fixed = duct_noise_key_size + duct_noise_tag_size;
+static constexpr size_t k_xk_msg3_fixed = duct_noise_key_size + 2u * duct_noise_tag_size;
 
 static const char k_hello[] = "hello of the first message.";
 static const char k_pad2[]  = "pad 2";
@@ -40,24 +45,41 @@ typedef struct {
     uint8_t        peer[duct_noise_key_size];
 } resolver_t;
 
-static bool resolve(void *ctx, const uint8_t remote[duct_noise_key_size], uint8_t out[duct_noise_key_size])
+static bool resolve(void *ctx, [[maybe_unused]] uint8_t psk_slot,
+                    duct_view_cu8 remote, duct_view_u8 out)
 {
     auto res = (resolver_t *)ctx;
     ++res->asked;
-    memcpy(res->peer, remote, sizeof res->peer);
+    if (remote.size != sizeof res->peer || !out.data || out.size < duct_noise_key_size)
+        return false;
+    memcpy(res->peer, remote.data, sizeof res->peer);
     if (!res->psk)
         return false;
-    memcpy(out, res->psk, duct_noise_key_size);
+    memcpy(out.data, res->psk, duct_noise_key_size);
     return true;
+}
+
+typedef struct {
+    uint8_t priv[duct_noise_key_size];
+    uint8_t pub[duct_noise_key_size];
+} xk_keypair_t;
+
+static duct_noise_static_slot_t s_slot(const xk_keypair_t *local, const uint8_t *remote_pub)
+{
+    return (duct_noise_static_slot_t){
+        .priv       = { local->priv, sizeof local->priv },
+        .pub        = { local->pub, sizeof local->pub },
+        .remote_pub = { remote_pub, remote_pub ? duct_noise_key_size : 0u },
+    };
 }
 
 /** @brief One exchange: both ends, the bytes between them and what the reads returned. */
 typedef struct {
-    duct_noise_keypair_t    ki,
+    xk_keypair_t            ki,
                             kr;
     uint8_t                 psk[duct_noise_key_size];
     resolver_t              res;
-    duct_view_u8              p1,
+    duct_view_cu8           p1,
                             p2,
                             p3;
     duct_noise_hs_t        *hi,
@@ -75,26 +97,35 @@ typedef struct {
                             gn3;
 } run_t;
 
-static duct_view_u8 s_bytes(const void *p, size_t n)
+static duct_view_cu8 s_bytes(const void *p, size_t n)
 {
-    return duct_view(duct_view_u8, (void *)p, n);
+    return (duct_view_cu8){ p, n };
 }
 
-static duct_view_u8 s_text(const char *s)
+static duct_view_cu8 s_text(const char *s)
 {
     return s_bytes(s, strlen(s));
 }
 
 /** @brief Fresh keys, a fresh password and an XKpsk3 state for each end, under @p prologue. */
-static bool run_open(run_t *r, duct_view_u8 prologue)
+static bool run_open(run_t *r, duct_view_cu8 prologue)
 {
     *r = (run_t){ .p1 = s_text(k_hello), .p2 = s_text(k_pad2), .p3 = s_text(k_pad3) };
-    if (!duct_noise_keypair_generate(&r->ki) || !duct_noise_keypair_generate(&r->kr)
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ r->ki.priv, sizeof r->ki.priv },
+            (duct_view_u8){ r->ki.pub, sizeof r->ki.pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ r->kr.priv, sizeof r->kr.priv },
+            (duct_view_u8){ r->kr.pub, sizeof r->kr.pub }, (duct_view_u8){})
         || !duct_random_bytes(r->psk, sizeof r->psk))
         return false;
     r->res.psk = r->psk;
-    r->hi = duct_noise_hs_create_for(noise_pattern_xkpsk3, &r->ki, r->kr.pub, r->psk, true, prologue);
-    r->hr = duct_noise_hs_create_for(noise_pattern_xkpsk3, &r->kr, nullptr, r->psk, false, prologue);
+    const duct_noise_static_slot_t si = s_slot(&r->ki, r->kr.pub);
+    const duct_noise_static_slot_t sr = s_slot(&r->kr, nullptr);
+    const duct_view_cu8 psk = { r->psk, sizeof r->psk };
+    const duct_noise_suite_t xk_suite = t_noise_suite(t_noise_xkpsk3, false);
+    r->hi = duct_noise_hs_create(&xk_suite, seal_framing_stream, 1u, &si, 1u, &psk, (duct_view_cu8){}, true, prologue);
+    r->hr = duct_noise_hs_create(&xk_suite, seal_framing_stream, 1u, &sr, 1u, &psk, (duct_view_cu8){}, false, prologue);
     return r->hi && r->hr;
 }
 
@@ -104,8 +135,12 @@ static bool run_twin(run_t *r, const run_t *like)
     *r = (run_t){ .ki = like->ki, .kr = like->kr, .p1 = s_text(k_hello), .p2 = s_text(k_pad2), .p3 = s_text(k_pad3) };
     memcpy(r->psk, like->psk, sizeof r->psk);
     r->res.psk = r->psk;
-    r->hi = duct_noise_hs_create_for(noise_pattern_xkpsk3, &r->ki, r->kr.pub, r->psk, true, (duct_view_u8){});
-    r->hr = duct_noise_hs_create_for(noise_pattern_xkpsk3, &r->kr, nullptr, r->psk, false, (duct_view_u8){});
+    const duct_noise_static_slot_t si = s_slot(&r->ki, r->kr.pub);
+    const duct_noise_static_slot_t sr = s_slot(&r->kr, nullptr);
+    const duct_view_cu8 psk = { r->psk, sizeof r->psk };
+    const duct_noise_suite_t xk_suite = t_noise_suite(t_noise_xkpsk3, false);
+    r->hi = duct_noise_hs_create(&xk_suite, seal_framing_stream, 1u, &si, 1u, &psk, (duct_view_cu8){}, true, (duct_view_cu8){});
+    r->hr = duct_noise_hs_create(&xk_suite, seal_framing_stream, 1u, &sr, 1u, &psk, (duct_view_cu8){}, false, (duct_view_cu8){});
     return r->hi && r->hr;
 }
 
@@ -117,33 +152,39 @@ static void run_close(run_t *r)
 
 static bool w1(run_t *r)
 {
-    return duct_noise_hs_write_msg1_xk(r->hi, r->p1, sizeof r->m1, r->m1, &r->n1);
+    return duct_noise_hs_write_step(r->hi, r->p1, (duct_view_u8){ r->m1, sizeof r->m1 }, &r->n1);
 }
 
 static bool r1(run_t *r, const uint8_t *msg, size_t n)
 {
-    return duct_noise_hs_read_msg1_xk(r->hr, s_bytes(msg, n), sizeof r->got1, r->got1, &r->gn1);
+    return duct_noise_hs_read_step(r->hr, s_bytes(msg, n), nullptr, (duct_view_u8){}, nullptr,
+                                   (duct_view_u8){ r->got1, sizeof r->got1 }, &r->gn1);
 }
 
 static bool w2(run_t *r)
 {
-    return duct_noise_hs_write_msg2_xk(r->hr, r->p2, sizeof r->m2, r->m2, &r->n2);
+    return duct_noise_hs_write_step(r->hr, r->p2, (duct_view_u8){ r->m2, sizeof r->m2 }, &r->n2);
 }
 
 static bool r2(run_t *r, const uint8_t *msg, size_t n)
 {
-    return duct_noise_hs_read_msg2_xk(r->hi, s_bytes(msg, n));
+    uint8_t got2[k_cap];
+    size_t gn2 = 0u;
+    return duct_noise_hs_read_step(r->hi, s_bytes(msg, n), nullptr, (duct_view_u8){}, nullptr,
+                                   (duct_view_u8){ got2, sizeof got2 }, &gn2);
 }
 
 static bool w3(run_t *r)
 {
-    return duct_noise_hs_write_msg3_xk(r->hi, r->p3, sizeof r->m3, r->m3, &r->n3);
+    return duct_noise_hs_write_step(r->hi, r->p3, (duct_view_u8){ r->m3, sizeof r->m3 }, &r->n3);
 }
 
 static bool r3(run_t *r, const uint8_t *msg, size_t n)
 {
-    return duct_noise_hs_read_msg3_xk(r->hr, s_bytes(msg, n), resolve, &r->res, r->learned,
-                                      sizeof r->got3, r->got3, &r->gn3);
+    const duct_noise_read_policy_t pol = { .ctx = &r->res, .psk_for = resolve };
+    return duct_noise_hs_read_step(r->hr, s_bytes(msg, n), &pol,
+                                   (duct_view_u8){ r->learned, sizeof r->learned }, nullptr,
+                                   (duct_view_u8){ r->got3, sizeof r->got3 }, &r->gn3);
 }
 
 typedef enum { st_w1, st_r1, st_w2, st_r2, st_w3, st_r3, st_count } step_t;
@@ -178,18 +219,18 @@ static const char *drive(run_t *r, unsigned steps)
 static const char *sc_roundtrip(void)
 {
     run_t r;
-    if (!run_open(&r, (duct_view_u8){}))
+    if (!run_open(&r, (duct_view_cu8){}))
         return "the exchange did not open";
     const char *err = drive(&r, 6u);
-    duct_noise_transport_t ti = {},
-                           tr = {};
+    duct_noise_transport_t *ti = nullptr,
+                           *tr = nullptr;
     uint8_t exporter_i[duct_noise_key_size],
             exporter_r[duct_noise_key_size],
             sealed[64],
             opened[64];
     size_t opened_len = 0u;
-    if (!err && (r.n1 != duct_noise_xk_msg1_size(r.p1.size) || r.n2 != duct_noise_msg2_size + r.p2.size
-                 || r.n3 != duct_noise_xk_msg3_size(r.p3.size)))
+    if (!err && (r.n1 != k_xk_msg1_fixed + r.p1.size || r.n2 != k_xk_msg2_fixed + r.p2.size
+                 || r.n3 != k_xk_msg3_fixed + r.p3.size))
         err = "a message costs other than its size says";
     else if (!err && (r.gn1 != r.p1.size || memcmp(r.got1, r.p1.data, r.gn1) != 0))
         err = "the hello of message 1 did not arrive whole";
@@ -200,23 +241,30 @@ static const char *sc_roundtrip(void)
     else if (!err && (r.res.asked != 1u || memcmp(r.res.peer, r.ki.pub, sizeof r.res.peer) != 0))
         err = "the password was not asked once, for the initiator's key";
     else if (!err && (!duct_noise_hs_split(r.hi, &ti) || !duct_noise_hs_split(r.hr, &tr)
-                      || !duct_noise_hs_exporter(r.hi, exporter_i) || !duct_noise_hs_exporter(r.hr, exporter_r)))
+                      || !duct_noise_hs_exporter(r.hi, (duct_view_u8){ exporter_i, sizeof exporter_i })
+                      || !duct_noise_hs_exporter(r.hr, (duct_view_u8){ exporter_r, sizeof exporter_r })))
         err = "the ends did not split";
     else if (!err && (memcmp(exporter_i, exporter_r, sizeof exporter_i) != 0
-                      || memcmp(ti.send_key, tr.recv_key, sizeof ti.send_key) != 0
-                      || memcmp(ti.recv_key, tr.send_key, sizeof ti.recv_key) != 0))
+                      || memcmp(duct_noise_transport_send_key(ti),
+                                duct_noise_transport_recv_key(tr), duct_noise_key_size) != 0
+                      || memcmp(duct_noise_transport_recv_key(ti),
+                                duct_noise_transport_send_key(tr), duct_noise_key_size) != 0))
         err = "the ends did not agree";
     else if (!err) {
-        size_t n = duct_noise_transport_seal(&ti, (duct_view_u8[]){ s_text(k_hello) }, 1u, sizeof sealed, sealed);
-        if (!n || !duct_noise_transport_unseal(&tr, s_bytes(sealed, n), sizeof opened, opened, &opened_len)
+        size_t n = duct_noise_transport_seal(ti, (duct_view_u8[]){ { (void *)k_hello, strlen(k_hello) } },
+                                             1u, (duct_view_u8){ sealed, sizeof sealed });
+        if (!n || !duct_noise_transport_unseal(tr, s_bytes(sealed, n),
+                                               (duct_view_u8){ opened, sizeof opened }, &opened_len)
             || opened_len != strlen(k_hello) || memcmp(opened, k_hello, opened_len) != 0)
             err = "the transport did not carry a message to the responder";
-        n = duct_noise_transport_seal(&tr, (duct_view_u8[]){ s_text(k_hello) }, 1u, sizeof sealed, sealed);
-        if (!err && (!n || !duct_noise_transport_unseal(&ti, s_bytes(sealed, n), sizeof opened, opened, &opened_len)))
+        n = duct_noise_transport_seal(tr, (duct_view_u8[]){ { (void *)k_hello, strlen(k_hello) } },
+                                      1u, (duct_view_u8){ sealed, sizeof sealed });
+        if (!err && (!n || !duct_noise_transport_unseal(ti, s_bytes(sealed, n),
+                                                        (duct_view_u8){ opened, sizeof opened }, &opened_len)))
             err = "the transport did not carry a message to the initiator";
     }
-    duct_noise_transport_destroy(&ti);
-    duct_noise_transport_destroy(&tr);
+    duct_noise_transport_destroy(ti);
+    duct_noise_transport_destroy(tr);
     run_close(&r);
     return err;
 }
@@ -224,10 +272,11 @@ static const char *sc_roundtrip(void)
 static const char *sc_sizes(void)
 {
     run_t r;
-    if (!run_open(&r, (duct_view_u8){}))
+    if (!run_open(&r, (duct_view_cu8){}))
         return "the exchange did not open";
     const char *err = drive(&r, 1u);
-    if (!err && duct_noise_hs_read_msg1_xk(r.hr, s_bytes(r.m1, r.n1), r.p1.size - 1u, r.got1, &r.gn1))
+    if (!err && duct_noise_hs_read_step(r.hr, s_bytes(r.m1, r.n1), nullptr, (duct_view_u8){}, nullptr,
+                                        (duct_view_u8){ r.got1, r.p1.size - 1u }, &r.gn1))
         err = "a payload was read into a buffer a byte short";
     if (!err && !r1(&r, r.m1, r.n1))
         err = "message 1 was refused after the short buffer";
@@ -235,38 +284,40 @@ static const char *sc_sizes(void)
     if (err)
         return err;
 
-    if (!run_open(&r, (duct_view_u8){}))
+    if (!run_open(&r, (duct_view_cu8){}))
         return "the exchange did not open";
-    r.p1 = r.p2 = r.p3 = (duct_view_u8){};
+    r.p1 = r.p2 = r.p3 = (duct_view_cu8){};
     uint8_t out[k_cap];
     size_t n = 0u;
-    if (duct_noise_hs_write_msg1_xk(r.hi, r.p1, duct_noise_xk_msg1_size(0u) - 1u, out, &n))
+    if (duct_noise_hs_write_step(r.hi, r.p1, (duct_view_u8){ out, k_xk_msg1_fixed - 1u }, &n))
         err = "message 1 was written into a buffer a byte short";
     else if (!w1(&r) || r.n1 != 48u)
         err = "an empty message 1 does not cost 48 bytes";
-    for (size_t cut = 0u; !err && cut < duct_noise_xk_msg1_fixed_size; ++cut)
+    for (size_t cut = 0u; !err && cut < k_xk_msg1_fixed; ++cut)
         if (r1(&r, r.m1, cut))
             err = "a message 1 shorter than a key and a tag was read";
     if (!err && !r1(&r, r.m1, r.n1))
         err = "message 1 was refused after the short ones";
-    if (!err && duct_noise_hs_write_msg2_xk(r.hr, r.p2, duct_noise_msg2_size - 1u, out, &n))
+    if (!err && duct_noise_hs_write_step(r.hr, r.p2, (duct_view_u8){ out, k_xk_msg2_fixed - 1u }, &n))
         err = "message 2 was written into a buffer a byte short";
     else if (!err && (!w2(&r) || r.n2 != 48u))
         err = "an empty message 2 does not cost 48 bytes";
-    for (size_t cut = 0u; !err && cut < duct_noise_msg2_size; ++cut)
+    for (size_t cut = 0u; !err && cut < k_xk_msg2_fixed; ++cut)
         if (r2(&r, r.m2, cut))
             err = "a message 2 shorter than a key and a tag was read";
     uint8_t long2[k_cap] = {};
     memcpy(long2, r.m2, r.n2);
-    if (!err && r2(&r, long2, duct_noise_msg2_size + duct_noise_hs_pad_max + 1u))
-        err = "a message 2 padded past the most the engine sends was read";
+    if (!err && duct_noise_hs_read_step(r.hi, s_bytes(long2, k_xk_msg2_fixed + duct_noise_hs_pad_max + 1u),
+                                        nullptr, (duct_view_u8){}, nullptr,
+                                        (duct_view_u8){ out, duct_noise_hs_pad_max }, &n))
+        err = "a message 2 padded past the caller payload room was read";
     if (!err && !r2(&r, r.m2, r.n2))
         err = "message 2 was refused after the short ones";
-    if (!err && duct_noise_hs_write_msg3_xk(r.hi, r.p3, duct_noise_xk_msg3_size(0u) - 1u, out, &n))
+    if (!err && duct_noise_hs_write_step(r.hi, r.p3, (duct_view_u8){ out, k_xk_msg3_fixed - 1u }, &n))
         err = "message 3 was written into a buffer a byte short";
     else if (!err && (!w3(&r) || r.n3 != 64u))
         err = "an empty message 3 does not cost 64 bytes";
-    for (size_t cut = 0u; !err && cut < duct_noise_xk_msg3_fixed_size; ++cut)
+    for (size_t cut = 0u; !err && cut < k_xk_msg3_fixed; ++cut)
         if (r3(&r, r.m3, cut))
             err = "a message 3 shorter than a key and two tags was read";
     if (!err && r.res.asked != 0u)
@@ -296,7 +347,7 @@ static const char *tamper(run_t *r, bool (*read)(run_t *, const uint8_t *, size_
 static const char *sc_tamper(void)
 {
     run_t r;
-    if (!run_open(&r, (duct_view_u8){}))
+    if (!run_open(&r, (duct_view_cu8){}))
         return "the exchange did not open";
     const char *err = drive(&r, 1u);
     if (!err)
@@ -328,7 +379,7 @@ static const char *sc_tamper(void)
 static const char *sc_password(void)
 {
     run_t r;
-    if (!run_open(&r, (duct_view_u8){}))
+    if (!run_open(&r, (duct_view_cu8){}))
         return "the exchange did not open";
     const char *err = drive(&r, 5u);
     uint8_t other[duct_noise_key_size];
@@ -357,11 +408,11 @@ static const char *sc_password(void)
     if (err)
         return err;
 
-    if (!run_open(&r, (duct_view_u8){}))
+    if (!run_open(&r, (duct_view_cu8){}))
         return "the exchange did not open";
     err = drive(&r, 4u);
     if (!err) {
-        duct_noise_hs_set_psk(r.hi, other);
+        duct_noise_hs_set_psk(r.hi, 0u, (duct_view_cu8){ other, sizeof other });
         if (!w3(&r))
             err = "message 3 was not written under another password";
         else if (r3(&r, r.m3, r.n3))
@@ -374,10 +425,14 @@ static const char *sc_password(void)
 static const char *sc_foreign(void)
 {
     run_t a, b;
-    if (!run_open(&a, (duct_view_u8){}) || !run_open(&b, (duct_view_u8){}))
+    if (!run_open(&a, (duct_view_cu8){}) || !run_open(&b, (duct_view_cu8){}))
         return "the exchange did not open";
     duct_noise_hs_destroy(b.hi);
-    b.hi = duct_noise_hs_create_for(noise_pattern_xkpsk3, &b.ki, b.kr.pub, a.psk, true, (duct_view_u8){});
+    const duct_noise_static_slot_t b_si = s_slot(&b.ki, b.kr.pub);
+    const duct_noise_suite_t xk_s = t_noise_suite(t_noise_xkpsk3, false);
+    const duct_view_cu8 psk_a = { a.psk, sizeof a.psk };
+    b.hi = duct_noise_hs_create(&xk_s, seal_framing_stream, 1u, &b_si,
+                                1u, &psk_a, (duct_view_cu8){}, true, (duct_view_cu8){});
     const char *err = nullptr;
     if (!b.hi || !w1(&b))
         err = "the initiator of another server did not write";
@@ -390,7 +445,7 @@ static const char *sc_foreign(void)
     if (err)
         return err;
 
-    if (!run_open(&a, (duct_view_u8){}) || !run_twin(&b, &a))
+    if (!run_open(&a, (duct_view_cu8){}) || !run_twin(&b, &a))
         return "the exchange did not open";
     err = drive(&a, 5u);
     if (!err)
@@ -407,7 +462,7 @@ static const char *sc_foreign(void)
 static const char *sc_replay(void)
 {
     run_t r;
-    if (!run_open(&r, (duct_view_u8){}))
+    if (!run_open(&r, (duct_view_cu8){}))
         return "the exchange did not open";
     const char *err = drive(&r, 2u);
     if (!err && r1(&r, r.m1, r.n1))
@@ -427,60 +482,61 @@ static const char *sc_replay(void)
 static const char *sc_order(void)
 {
     run_t r;
-    if (!run_open(&r, (duct_view_u8){}))
+    if (!run_open(&r, (duct_view_cu8){}))
         return "the exchange did not open";
     const char *err = nullptr;
     uint8_t out[k_cap],
             junk[k_cap] = {};
     size_t n = 0u;
-    duct_noise_transport_t t = {};
-    if (w2(&r) || w3(&r) || r2(&r, junk, 64u) || r3(&r, junk, 80u))
+    duct_noise_transport_t *t = nullptr;
+    if (w2(&r) || r2(&r, junk, 64u))
         err = "a call was taken ahead of its turn";
-    else if (duct_noise_hs_write_msg1_xk(r.hr, r.p1, sizeof out, out, &n)
-             || duct_noise_hs_read_msg1_xk(r.hi, s_bytes(junk, 64u), sizeof out, out, &n))
+    else if (duct_noise_hs_write_step(r.hr, r.p1, (duct_view_u8){ out, sizeof out }, &n)
+             || duct_noise_hs_read_step(r.hi, s_bytes(junk, 64u), nullptr, (duct_view_u8){}, nullptr,
+                                        (duct_view_u8){ out, sizeof out }, &n))
         err = "a message 1 call was taken by the wrong role";
-    else if (duct_noise_hs_write_msg1(r.hi, r.p1, sizeof out, out, &n)
-             || duct_noise_hs_read_msg1(r.hr, s_bytes(junk, 112u), r.learned, sizeof out, out, &n)
-             || duct_noise_hs_write_msg2(r.hr, r.p2, sizeof out, out, &n)
-             || duct_noise_hs_read_msg2(r.hi, s_bytes(junk, 64u)))
-        err = "a call of the other pattern was taken";
     else if (duct_noise_hs_split(r.hi, &t) || duct_noise_hs_split(r.hr, &t)
-             || duct_noise_hs_exporter(r.hi, out) || duct_noise_hs_exporter(r.hr, out))
+             || duct_noise_hs_exporter(r.hi, (duct_view_u8){ out, duct_noise_key_size })
+             || duct_noise_hs_exporter(r.hr, (duct_view_u8){ out, duct_noise_key_size }))
         err = "the keys were taken before the exchange ended";
     if (!err && !w1(&r))
         err = "message 1 was not written after the refused calls";
-    if (!err && w1(&r))
+    if (!err && w3(&r))
         err = "message 1 was written twice";
     if (!err && (!r1(&r, r.m1, r.n1) || !w2(&r) || !r2(&r, r.m2, r.n2)))
         err = "the exchange did not go on after the refused calls";
-    if (!err && (duct_noise_hs_split(r.hi, &t) || duct_noise_hs_exporter(r.hi, out)))
+    if (!err && (duct_noise_hs_split(r.hi, &t)
+                 || duct_noise_hs_exporter(r.hi, (duct_view_u8){ out, duct_noise_key_size })))
         err = "the initiator split before message 3";
     if (!err && (!w3(&r) || !r3(&r, r.m3, r.n3)))
         err = "message 3 did not complete the exchange";
-    if (!err && (!duct_noise_hs_split(r.hi, &t) || !duct_noise_hs_exporter(r.hr, out)))
+    if (!err && (!duct_noise_hs_split(r.hi, &t)
+                 || !duct_noise_hs_exporter(r.hr, (duct_view_u8){ out, duct_noise_key_size })))
         err = "the ends did not split after message 3";
-    duct_noise_transport_destroy(&t);
+    duct_noise_transport_destroy(t);
     run_close(&r);
     if (err)
         return err;
 
     uint8_t psk[duct_noise_key_size] = {};
-    duct_noise_keypair_t ki,
-                         kr;
-    if (!duct_noise_keypair_generate(&ki) || !duct_noise_keypair_generate(&kr))
+    xk_keypair_t ki,
+                 kr;
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ ki.priv, sizeof ki.priv },
+            (duct_view_u8){ ki.pub, sizeof ki.pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ kr.priv, sizeof kr.priv },
+            (duct_view_u8){ kr.pub, sizeof kr.pub }, (duct_view_u8){}))
         return "the keys did not generate";
-    auto hi = duct_noise_hs_create(&ki, kr.pub, psk, true);
-    if (!hi)
-        return "the IK state did not open";
-    if (duct_noise_hs_write_msg1_xk(hi, s_text(k_hello), sizeof out, out, &n))
-        err = "a message of XKpsk3 was taken by an IKpsk2 state";
-    duct_noise_hs_destroy(hi);
-    if (err)
-        return err;
-
-    if (duct_noise_hs_create_for(noise_pattern_count, &ki, kr.pub, psk, true, (duct_view_u8){})
-        || duct_noise_hs_create_for(noise_pattern_xkpsk3, &ki, nullptr, psk, true, (duct_view_u8){}))
-        return "a state was made with a pattern past the last or an initiator knowing no server";
+    const duct_noise_static_slot_t si = s_slot(&ki, kr.pub);
+    const duct_noise_static_slot_t si_no_rs = s_slot(&ki, nullptr);
+    const duct_view_cu8 psk_view = { psk, sizeof psk };
+    const duct_noise_suite_t xk_s = t_noise_suite(t_noise_xkpsk3, false);
+    duct_noise_suite_t bad_suite = xk_s;
+    bad_suite.rekey_prog = nullptr;
+    if (duct_noise_hs_create(&bad_suite, seal_framing_stream, 1u, &si, 1u, &psk_view, (duct_view_cu8){}, true, (duct_view_cu8){})
+        || duct_noise_hs_create(&xk_s, seal_framing_stream, 1u, &si_no_rs, 1u, &psk_view, (duct_view_cu8){}, true, (duct_view_cu8){}))
+        return "a state was made with a suite naming no rekey or an initiator knowing no server";
     return nullptr;
 }
 
@@ -493,11 +549,14 @@ static const char *sc_prologue(void)
         return "the exchange did not open";
     const char *err = drive(&r, 1u);
     duct_noise_hs_destroy(r.hr);
-    r.hr = duct_noise_hs_create_for(noise_pattern_xkpsk3, &r.kr, nullptr, r.psk, false, s_text(b));
+    const duct_noise_static_slot_t sr = s_slot(&r.kr, nullptr);
+    const duct_view_cu8 psk = { r.psk, sizeof r.psk };
+    const duct_noise_suite_t xk_s = t_noise_suite(t_noise_xkpsk3, false);
+    r.hr = duct_noise_hs_create(&xk_s, seal_framing_stream, 1u, &sr, 1u, &psk, (duct_view_cu8){}, false, s_text(b));
     if (!err && (!r.hr || r1(&r, r.m1, r.n1)))
         err = "a message 1 was read under another prologue";
     duct_noise_hs_destroy(r.hr);
-    r.hr = duct_noise_hs_create_for(noise_pattern_xkpsk3, &r.kr, nullptr, r.psk, false, s_text(a));
+    r.hr = duct_noise_hs_create(&xk_s, seal_framing_stream, 1u, &sr, 1u, &psk, (duct_view_cu8){}, false, s_text(a));
     if (!err && (!r.hr || !r1(&r, r.m1, r.n1)))
         err = "a message 1 was refused under the same prologue";
     run_close(&r);
@@ -507,14 +566,18 @@ static const char *sc_prologue(void)
 static const char *sc_mask(void)
 {
     run_t r;
-    if (!run_open(&r, (duct_view_u8){}))
+    if (!run_open(&r, (duct_view_cu8){}))
         return "the exchange did not open";
     const char *err = drive(&r, 1u);
     uint8_t other[duct_noise_key_size];
     memcpy(other, r.psk, sizeof other);
     other[0] ^= 0x01u;
     duct_noise_hs_destroy(r.hr);
-    r.hr = duct_noise_hs_create_for(noise_pattern_xkpsk3, &r.kr, nullptr, other, false, (duct_view_u8){});
+    const duct_noise_static_slot_t sr = s_slot(&r.kr, nullptr);
+    const duct_noise_suite_t xk_s = t_noise_suite(t_noise_xkpsk3, false);
+    const duct_view_cu8 psk_other = { other, sizeof other };
+    r.hr = duct_noise_hs_create(&xk_s, seal_framing_stream, 1u, &sr, 1u, &psk_other,
+                                (duct_view_cu8){}, false, (duct_view_cu8){});
     if (!err && !r.hr)
         err = "the responder did not open";
     else if (!err && r1(&r, r.m1, r.n1) == duct_handshake_mask)
@@ -527,6 +590,7 @@ static const char *sc_mask(void)
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
     static const struct { const char *name; const char *(*fn)(void); } cases[] = {
         { "roundtrip", sc_roundtrip },
         { "sizes",     sc_sizes },

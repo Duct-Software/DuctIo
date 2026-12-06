@@ -51,16 +51,16 @@ typedef struct {
 /** @brief The stand-in derive: for the label "duct join", a key from
  *  @c key_seed and the name behind it, filling @p len bytes.
  *  @return false for any other label or fewer than two bytes. */
-static bool s_fake_derive(duct_seal_engine_t *e, const char *label, void *out, size_t len)
+static bool s_fake_derive(duct_seal_engine_t *e, const char *label, duct_view_u8 out)
 {
     auto f = (const fake_engine_t *)e;
-    auto bytes = (uint8_t *)out;
-    if (strcmp(label, "duct join") != 0 || len < 2u)
+    auto bytes = out.data;
+    if (strcmp(label, "duct join") != 0 || !bytes || out.size < 2u)
         return false;
-    for (size_t i = 0u; i + 2u < len; ++i)
+    for (size_t i = 0u; i + 2u < out.size; ++i)
         bytes[i] = (uint8_t)(f->key_seed ^ (uint8_t)(i * 29u));
-    bytes[len - 2u] = (uint8_t)(f->name >> 8u);
-    bytes[len - 1u] = (uint8_t)f->name;
+    bytes[out.size - 2u] = (uint8_t)(f->name >> 8u);
+    bytes[out.size - 1u] = (uint8_t)f->name;
     return true;
 }
 
@@ -69,10 +69,16 @@ static const duct_seal_engine_vtbl_t s_vt      = { .derive = s_fake_derive };
 static const duct_seal_engine_vtbl_t s_vt_none = {};
 
 /** @brief The two protocols' wires, each under a cover key of its own. */
-static duct_wire_t s_wire_a = { .cover_key = { 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8,
-                                               0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xa0 } };
-static duct_wire_t s_wire_b = { .cover_key = { 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8,
-                                               0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xb0 } };
+static duct_wire_t s_wire_a = {
+    .flags = fl_wire_join_lead,
+    .cover_key = { 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8,
+                   0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xa0 },
+};
+static duct_wire_t s_wire_b = {
+    .flags = fl_wire_join_lead,
+    .cover_key = { 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8,
+                   0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xb0 },
+};
 static const duct_proto_t s_proto_a = { .cfg = { .wire = &s_wire_a } };
 static const duct_proto_t s_proto_b = { .cfg = { .wire = &s_wire_b } };
 
@@ -349,23 +355,24 @@ static bool s_dgram_resolves_under(const uint8_t *dgram, size_t len, size_t off,
                                    const uint8_t cover[duct_siphash_key_size])
 {
     s_wires_set(off, cover);
-    return duct_join_dgram_match(len, dgram, s->proto).word
-        == duct_session_handle_from_live(s).word;
+    const duct_proto_t *matched = nullptr;
+    return duct_join_dgram_match(len, dgram, &s->proto, 1u, &matched).word
+        == duct_session_handle_from_live(s).word
+        && matched == s->proto;
 }
 
-/** @brief True when @p dgram resolves to session @p s under the cover key it
- *  was led with. */
 static bool s_dgram_resolves(const uint8_t *dgram, size_t len, size_t off,
                              const duct_session_t *s)
 {
     return s_dgram_resolves_under(dgram, len, off, s, s_cover);
 }
 
-/** @brief True when @p dgram resolves to no session of @p proto. */
 static bool s_dgram_refused(const uint8_t *dgram, size_t len, size_t off, const void *proto)
 {
     s_wires_set(off, s_cover);
-    return duct_join_dgram_match(len, dgram, (const duct_proto_t *)proto).word == handle_null;
+    auto p = (const duct_proto_t *)proto;
+    const duct_proto_t *matched = nullptr;
+    return duct_join_dgram_match(len, dgram, &p, 1u, &matched).word == handle_null;
 }
 
 /** @brief Build a datagram of @p len bytes led under the key of engine @p e.

@@ -386,23 +386,28 @@ static constexpr unsigned duct_rio_tx_depth = 64u;
  *  module. */
 typedef struct duct_rio_tx_op duct_rio_tx_op_t;
 
-/** @brief Make @p listener's RIO send state over its TX slot pools.
- *  Stores the state in @c listener->dgram_tx_rio on success. A send posts from the slot a worker
- *  staged, so @ref duct_rio_tx_drain commits an outbox entry as soon as it posts the send, never on
- *  completion.
- *
- *  @param rio  The backend's resolved table, kept in the state for the sends it posts.
- *  @param rq   The listener's request queue, kept in the state.
- *  @return false with nothing allocated when the listener has no TX slot pools, when the pools lack
- *          the registering hooks or a lead that holds a peer address, or on an allocation failure.
+/** @brief Whether @p protos (and therefore a listener carrying them) qualifies for RIO RX/TX.
+ *  Every proto must carry an unsealed wire with an empty header for plain frames.
  */
-duct_nonnull(1, 3) bool
-duct_rio_tx_create(const RIO_EXTENSION_FUNCTION_TABLE *rio, RIO_RQ rq, duct_listener_t *listener);
+bool duct_rio_protos_ok(const struct duct_proto *const *protos, unsigned n);
+
+/** @brief Whether @p listener qualifies for RIO RX/TX. */
+duct_nonnull(1) bool
+duct_rio_listener_ok(const duct_listener_t *listener);
+
+/** @brief Make @p listener's RIO send state (`addrs` + compact 64-slot cold staging pool).
+ *  Stores the state in @c listener->dgram_tx_reg on success; @ref duct_rio_tx_arm binds its RQ.
+ */
+duct_nonnull(1, 2) bool
+duct_rio_tx_create(const RIO_EXTENSION_FUNCTION_TABLE *rio, duct_listener_t *listener);
+
+/** @brief Bind @p rq to @p listener's created RIO send state. */
+duct_nonnull(1) void
+duct_rio_tx_arm(duct_listener_t *listener, RIO_RQ rq);
 
 /** @brief Give up @p listener's claim on its RIO send state.
- *  Frees the state with the TX slot pools outright when no send is in flight, otherwise marks it
- *  closing and leaves the last completion to free it. Clears @c dgram_tx_rio and @c tx_slots
- *  either way. Takes a @p listener whose @c dgram_tx_rio holds a state.
+ *  Frees the state outright when no send is in flight, otherwise clears
+ *  @c listener and leaves the last completion to free it.
  */
 duct_nonnull(1) void
 duct_rio_tx_free(duct_listener_t *listener);
@@ -479,16 +484,22 @@ duct_rio_cq_ensure(const RIO_EXTENSION_FUNCTION_TABLE *rio, RIO_CQ cq,
  *  Resolved once at process start; the same answer for the whole
  *  process's life. Defined by whichever Windows event backend is linked,
  *  and absent from the portable events contract, since the readiness
- *  backends have no use for it. */
-bool duct_events_rio_available(void);
+ *  backends have no use for it.
+ *
+ *  @return @c rc_ok when RIO stands resolved for this backend;
+ *  @c rc_not_supported otherwise. */
+duct_result_t duct_events_rio_available(void);
 
 /** @brief Whether the linked backend actually posts @c x_udp_shared RX/TX
  *  through RIO. Distinct from @ref duct_events_rio_available's plain
  *  resolve-succeeded answer — @c iocp and @c wsaevent both define this as
- *  the same value; @c poll returns false unconditionally, since it never
- *  wires RIO into this xport's dgram socket even when RIO itself
- *  resolves. */
-bool duct_events_dgram_shared_rio_capable(void);
+ *  the same value; @c poll answers @c rc_not_supported unconditionally, since
+ *  it never wires RIO into this xport's dgram socket even when RIO itself
+ *  resolves.
+ *
+ *  @return @c rc_ok when this backend posts the shared dgram socket through
+ *  RIO; @c rc_not_supported otherwise. */
+duct_result_t duct_events_dgram_shared_rio_capable(void);
 
 /** @brief Whether this specific env's completion queue was created.
  *  Per-@p env state — each @ref duct_events_init call configures a separate queue,

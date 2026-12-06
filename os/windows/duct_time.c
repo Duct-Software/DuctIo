@@ -1,6 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
+/** @file duct_time.c
+ *  @brief Windows 1 ms timer period.
+ *
+ *  @c duct_timer_hires_on and @c duct_timer_hires_off call @c timeBeginPeriod
+ *  and @c timeEndPeriod. Callers use the reference counted wrappers in
+ *  @c duct_timer.h.
+ */
+
 #include "duct_time.h"
 #include "duct_core.h"
 

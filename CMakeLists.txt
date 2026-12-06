@@ -3,7 +3,7 @@
 
 cmake_minimum_required(VERSION 3.21)
 
-set(DUCTIO_VERSION 0.1.1)
+set(DUCTIO_VERSION 0.2.0)
 
 project(DuctIo VERSION "${DUCTIO_VERSION}" LANGUAGES C)
 
@@ -57,13 +57,15 @@ duct_collect_src_sources(
 
 if(NOT DUCT_WITH_OPENSSL)
     list(REMOVE_ITEM DUCTIO_SRC
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/wire/duct_tls_openssl.c")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ossl/duct_tls_openssl.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ossl/duct_crypto_ossl.c")
 endif()
 
 if(NOT DUCT_WITH_NOISE)
     list(REMOVE_ITEM DUCTIO_SRC
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/wire/duct_noise.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/wire/duct_noise_engine.c")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/noise/duct_noise.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/noise/duct_noise_codecs.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/noise/duct_noise_engine.c")
 endif()
 
 if(NOT DUCTIO_SRC_OS)
@@ -122,10 +124,10 @@ else()
     target_compile_definitions(ductio PRIVATE DUCT_RIO_FORCE_DISABLE=0)
 endif()
 
-if(DUCT_WITH_OPENSSL OR DUCT_WITH_NOISE)
+if(DUCT_WITH_OPENSSL)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(ductio PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-endif()    
+endif()
 
 target_include_directories(ductio
     PUBLIC
@@ -149,14 +151,21 @@ if(DUCT_TARGET_ARCH)
     target_compile_options(ductio PRIVATE "-march=${DUCT_TARGET_ARCH}")
 endif()
 
+option(DUCT_BUILD_EXAMPLES "Build DuctIO examples" ${PROJECT_IS_TOP_LEVEL})
+option(DUCT_BUILD_TESTS "Build DuctIO tests" ${PROJECT_IS_TOP_LEVEL})
+
+option(DUCT_BUILD_FFI "Build DuctIo universal C23 FFI layer" ON)
+option(DUCT_BUILD_FFI_SHARED "Build shared DuctIo FFI library for dynamic FFI consumers" ${DUCT_BUILD_TESTS})
+if(DUCT_BUILD_FFI)
+    add_subdirectory(bindings/ffi)
+endif()
+
 include(cmake/Install.cmake)
 
-option(DUCT_BUILD_EXAMPLES "Build DuctIO examples" ${PROJECT_IS_TOP_LEVEL})
 if(DUCT_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()
 
-option(DUCT_BUILD_TESTS "Build DuctIO tests" ${PROJECT_IS_TOP_LEVEL})
 if(DUCT_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/CMakeLists.txt")
     enable_testing()
     add_subdirectory(test)

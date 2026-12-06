@@ -134,7 +134,13 @@ typedef enum duct_conn_flags : uint16_t {
     fl_conn_hopping     = 1u << 8,  /**< An @c x_udp_peer leg mid-5-tuple hop:
                                       *  worker direct writes yield to @c tx_olb
                                       *  until the I/O thread installs the new fd
-                                      *  and drains queued datagrams onto it. */
+                                      *  and drains queued datagrams onto it. The fd
+                                      *  and the ring's peer change under the flag; a
+                                      *  worker read of either waits for the flag to
+                                      *  clear. */
+    fl_conn_vnet_cut    = 1u << 9,  /**< Conn whose rx region holds @c vnet_cut_max;
+                                      *  set once in @ref duct_conn_setup and read by
+                                      *  tail offset helpers until the next acquire. */
 } duct_conn_flags_t;
 
 static_assert(sizeof(duct_conn_flags_t) == sizeof(uint16_t),
@@ -743,6 +749,10 @@ duct_conn_pin(duct_conn_t *conn, uint64_t gen)
 /** @brief Return conn's slot index within the pool. */
 duct_nonnull(1) uint32_t
 duct_conn_idx_get(const duct_conn_t *conn);
+
+/* Return backend memory-registration cookie for @p conn's committed prefix, or 0. */
+duct_nonnull(1) uintptr_t
+duct_conn_mem_cookie(const duct_conn_t *conn);
 
 /** @brief Return conn pointer for pool slot index. */
 duct_conn_t *duct_conn_by_idx(unsigned idx);

@@ -47,7 +47,8 @@ typedef union duct_dial_target {
 /** @brief One pending admission: a raw fd + whatever context its terminal
  *  step needs, linked on the owning @c duct_io_t::pre_conns list.
  *
- *  Heap-allocated, same discipline as @ref duct_msg_pre_parse — transient,
+ *  A record of the owning io thread's slab, one array block: no record is a
+ *  block of its own, so the block tag does not reach it. Transient,
  *  low-volume, admission-time only.
  *  Referenced by raw pointer since a pre-conn is created and resolved only
  *  by the owning io thread.

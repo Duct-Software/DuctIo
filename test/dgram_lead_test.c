@@ -46,6 +46,7 @@
 
 #include "test_helpers.h"
 #include "dgram_test_helpers.h"
+#include "noise_test_suites.h"
 
 static constexpr size_t  dl_lead  = duct_seal_lead_size;
 static constexpr size_t  dl_cap   = 2048u;
@@ -66,8 +67,10 @@ static const uint8_t dl_dial[duct_seal_prefix_max] = {
     0xd1, 0xa1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
 };
 
-static duct_noise_keypair_t g_srv_kp, g_cli_kp;
-static duct_noise_cfg_t     g_srv_cfg, g_cli_cfg;
+static uint8_t g_srv_priv[duct_noise_key_size], g_srv_pub[duct_noise_key_size],
+               g_cli_priv[duct_noise_key_size], g_cli_pub[duct_noise_key_size];
+static duct_noise_static_slot_t g_srv_slot, g_cli_slot;
+static duct_noise_cfg_t         g_srv_cfg, g_cli_cfg;
 
 /** @brief Build a sealed datagram wire of @p role over @p engine: the initiator's
  *  prefix leads its datagrams and takes nothing back, the responder's is the one
@@ -268,7 +271,7 @@ static size_t dl_send(dl_side_t *from, const uint8_t *payload, size_t n, uint8_t
     duct_frame_t f = { .payload = { .data = (void *)payload, .size = n } };
     size_t size = from->wire->tx_bound(from->wire, n);
     auto stage = (duct_wire_tx_t){ .kind = wire_tx_vmq_view,
-        .vmq_view = { .data = (char *)out, .stage = 0u, .capacity = size } };
+        .vmq_view = { .data = out, .stage = 0u, .capacity = size } };
     if (from->wire->on_pack(from->wire, nullptr, &f, &stage, from->codec) != rc_ok)
         return 0u;
     return stage.vmq_view.stage;
@@ -673,13 +676,33 @@ done:
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    if (!duct_noise_keypair_generate(&g_srv_kp) || !duct_noise_keypair_generate(&g_cli_kp)) {
+    t_noise_suites_init();
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ g_srv_priv, sizeof g_srv_priv },
+            (duct_view_u8){ g_srv_pub, sizeof g_srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ g_cli_priv, sizeof g_cli_priv },
+            (duct_view_u8){ g_cli_pub, sizeof g_cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "dgram_lead: keypair generation failed\n");
         return 1;
     }
-    g_srv_cfg.local_static = g_srv_kp;
-    g_cli_cfg.local_static = g_cli_kp;
-    memcpy(g_cli_cfg.remote_static_pub, g_srv_kp.pub, duct_noise_key_size);
+    g_srv_slot = (duct_noise_static_slot_t){
+        .priv = { g_srv_priv, sizeof g_srv_priv },
+        .pub  = { g_srv_pub, sizeof g_srv_pub },
+    };
+    g_cli_slot = (duct_noise_static_slot_t){
+        .priv       = { g_cli_priv, sizeof g_cli_priv },
+        .pub        = { g_cli_pub, sizeof g_cli_pub },
+        .remote_pub = { g_srv_pub, sizeof g_srv_pub },
+    };
+    g_srv_cfg.n_static_slots = 1u;
+    g_srv_cfg.static_slots   = &g_srv_slot;
+    g_srv_cfg.suite          = t_noise_suite(t_noise_ikpsk2, true);
+    g_srv_cfg.psk            = t_noise_psk();
+    g_cli_cfg.n_static_slots = 1u;
+    g_cli_cfg.static_slots   = &g_cli_slot;
+    g_cli_cfg.suite          = t_noise_suite(t_noise_ikpsk2, true);
+    g_cli_cfg.psk            = t_noise_psk();
 
     static constexpr size_t widths[] = { dl_lead, dl_lead + 4u };
     auto err = dl_cfg();

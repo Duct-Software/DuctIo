@@ -159,6 +159,8 @@ void duct_io_accept_resume(void);
  */
 duct_nonnull(1) void duct_io_listener_pre_conn_ref_release(duct_listener_t *listener);
 
+bool duct_io_is_self(void);
+
 #if DUCT_RUNTIME_STATS
 typedef struct duct_io_rt duct_io_rt_t;
 /** @brief Read-only pointer to io-thread telemetry counters; nullptr if bad id or stats off. */

@@ -166,27 +166,24 @@ on_send_done([[maybe_unused]] duct_session_t *s, const duct_send_done_info_t *in
     return rc_ok;
 }
 
-static duct_resolve_disposition_t
-preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-         duct_view_u8 peek, duct_handle_t *out_tok,
-         duct_conn_id_t *out_conn_id, void **out_user_ctx,
-         [[maybe_unused]] size_t *out_lead)
+static duct_preparse_answer_t
+preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer, duct_view_u8 peek)
 {
     if (peek.size < mux_lead + 1u)
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     char tag = ((const char *)peek.data)[mux_lead];
     if (tag != 'A' && tag != 'B')
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     bool have = tag == 'A' ? duct_atomic_load(&g_have_a, acquire)
                            : duct_atomic_load(&g_have_b, acquire);
-    if (!have) {
-        *out_user_ctx = (void *)(intptr_t)tag;
-        return resolve_new;
-    }
-    *out_tok = tag == 'A' ? duct_atomic_load(&g_tok_a, acquire)
-                          : duct_atomic_load(&g_tok_b, acquire);
-    *out_conn_id = duct_conn_id_primary;
-    return resolve_join;
+    if (!have)
+        return (duct_preparse_answer_t){ .disp = resolve_new, .user_ctx = (void *)(intptr_t)tag };
+    return (duct_preparse_answer_t){
+        .disp = resolve_join,
+        .tok = tag == 'A' ? duct_atomic_load(&g_tok_a, acquire)
+                          : duct_atomic_load(&g_tok_b, acquire),
+        .conn_id = duct_conn_id_primary,
+    };
 }
 
 typedef struct {

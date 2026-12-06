@@ -361,8 +361,8 @@ static inline void duct_x_tcp_close_diag(duct_sock_t fd, duct_close_reason_t rea
     int so_err = 0;
     socklen_t so_len = sizeof so_err;
     duct_discard getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len);
-    duct_log(stderr,
-             "duct: tcp close reason %u fd %d so_error %d state %u retrans %u rto %u "
+    duct_log(stderr, "duct", duct_log_lvl_info,
+             "tcp close reason %u fd %d so_error %d state %u retrans %u rto %u "
              "sent_ms %u recv_ms %u cwnd %u",
              (unsigned)reason, fd, so_err, info.tcpi_state, info.tcpi_retransmits,
              info.tcpi_rto, info.tcpi_last_data_sent, info.tcpi_last_data_recv,
@@ -521,7 +521,8 @@ duct_x_sock_rx_follow(duct_x_sock_rx_t *x, int fd, uint64_t consumed)
     if (duct_ckd_mul(&want, bytes, rtt_ns))
         want = UINT64_MAX;
     uint32_t prev = x->window;
-    want = duct_min(duct_max(want / span * 2u, (uint64_t)duct_max(x->floor, prev / 2u)),
+    want = duct_min(duct_max(duct_max(want / span * 2u, (uint64_t)info.tcpi_rcv_space),
+                             (uint64_t)duct_max(x->floor, prev / 2u)),
                     duct_min(2u * (uint64_t)prev, (uint64_t)INT32_MAX / 2u));
     uint32_t buf = duct_max((uint32_t)want, prev);
     x->window = (uint32_t)want;
@@ -582,6 +583,14 @@ duct_x_send_err(int err, duct_xport_t t, [[maybe_unused]] size_t bytes)
     case EMSGSIZE:
         duct_dbg_errf("EMSGSIZE, %zu bytes", bytes);
         return duct_xport_delimited(t) ? rc_drop : rc_fatal;
+    case EINVAL:
+    case EIO:
+        /* A packet device refuses a frame or drops it on a down interface; the device stands. */
+        duct_do_if(t == x_raw_packet, return rc_drop);
+        [[fallthrough]];
+    case ENOMEM:
+        duct_do_if(t == x_raw_packet, return rc_defer);
+        [[fallthrough]];
     default:
         duct_dbg_errf("errno %d", err);
         return rc_fatal;
@@ -655,7 +664,8 @@ duct_xsend_bufs(int fd, const duct_view_u8 *bufs, unsigned n, unsigned *out_sent
  *                  other read; @c nullptr skips the query.
  *  @return @c rc_ok with @p out_read set, 0 for an empty datagram or packet;
  *          @c rc_again on would-block; @c rc_closed for a zero-length read on
- *          any transport but a datagram or packet one; @c rc_drop as above;
+ *          any transport but a datagram or packet one; @c rc_drop as above, and
+ *          for the packet a tun refuses;
  *          @c rc_frame_too_large on queued @c EMSGSIZE on datagram reads;
  *          @c rc_fatal on any other failure; @c rc_invalid_arg for @c x_udp
  *          without @p ctx and for a transport with no descriptor of its own.
@@ -753,6 +763,11 @@ duct_xread(int fd, duct_xport_t t, duct_view_u8 dst, size_t *out_read, void *ctx
             if (t == x_udp || t == x_udp_peer)
                 return rc_frame_too_large;
             [[fallthrough]];
+        case EINVAL:
+            /* A tun frees the packet it refuses; the drive steps over it. */
+            if (t == x_raw_packet)
+                return rc_drop;
+            [[fallthrough]];
         default:
             duct_dbg_errf("errno %d", errno);
             return rc_fatal;
@@ -777,7 +792,8 @@ duct_xread(int fd, duct_xport_t t, duct_view_u8 dst, size_t *out_read, void *ctx
  *  write; @c rc_again on a @ref duct_x_send_retryable code and on a stream
  *  write that moved nothing; @c rc_drop for a message too large for the path
  *  on a transport that delimits its own, @ref duct_xport_delimited deciding
- *  which — that message is unsendable, the conn is not; @c rc_fatal otherwise;
+ *  which, or refused by a packet device — that message is unsendable,
+ *  the conn is not; @c rc_fatal otherwise;
  *  @c rc_invalid_arg for a transport with no descriptor of its own to write.
  *  @p out_written is 0 on every outcome but @c rc_ok.
  */
@@ -835,7 +851,8 @@ duct_xwrite(int fd, duct_xport_t t, duct_view_u8 src, size_t *out_written, void 
  *
  *  @return @c rc_ok with @p out_written set, below the spans' total on a short
  *  write; @c rc_again on would-block; @c rc_drop for a lone span too large for
- *  a delimited transport, which only @ref duct_xwrite reaches; @c rc_fatal on
+ *  a delimited transport, which only @ref duct_xwrite reaches, or refused
+ *  by a packet device; @c rc_fatal on
  *  any other failure; @c rc_invalid_arg for @p n of 0 and for a transport with
  *  no underlying descriptor to write. @p out_written is 0 on every outcome but
  *  @c rc_ok.

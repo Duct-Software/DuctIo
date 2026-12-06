@@ -2,13 +2,14 @@
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
 /** @file duct_crypto.c
- *  @brief Constant-time compare shared by every platform.
+ *  @brief Constant-time memory compare.
+ *
+ *  @c duct_ct_equal reads each byte through a volatile pointer and folds the
+ *  differences with OR. The scan cannot stop at the first mismatch.
  */
 
 #include "duct_crypto.h"
 
-/* The reads are volatile and the result is the OR of every difference, so no
- * compiler ends the scan at the first mismatch. */
 duct_zero_regs bool duct_ct_equal(const void *a, const void *b, size_t n)
 {
     auto x = (const volatile uint8_t *)a;

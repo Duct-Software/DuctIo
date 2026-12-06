@@ -2,17 +2,12 @@
 /* Copyright (c) 2026 Duct Software, authors: Constantin Papizh, Dmitriy Puzyrkov, Olzhas Zharasbayev */
 
 /** @file duct_events.c
- *  @brief @c kqueue reactor — readiness-driven admission.
+ *  @brief kqueue readiness reactor used on Darwin.
  *
- *  Shared kqueue model; selected by the Darwin platform for macOS and iOS.
- *
- *  Registrations carry @c EV_CLEAR, making this backend edge-triggered:
- *  @ref duct_events_rx_stall is a no-op and neither drive reconciles interest.
- *  The three exceptions are the listener read side, a probe-waiting pre_conn
- *  and the dgram TX write filter, which are level-triggered: none
- *  of them drains to would-block.
- *
- *  Round-trips an opaque tag word through @c kevent's @c udata.
+ *  Registrations carry @c EV_CLEAR, so the backend is edge-triggered. The
+ *  listener read side, a probe-waiting pre_conn and the datagram TX write
+ *  filter stay level-triggered: none of them is drained to would-block.
+ *  The tag word is stored in @c kevent @c udata.
  */
 
 #include "duct_events.h"
@@ -30,53 +25,40 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-/** Wait batch capacity.
- *
- *  Must be @>= @ref kq_max_changes: a @c kevent call carrying both a
- *  changelist and an eventlist reports rejected changes as @c EV_ERROR
- *  entries in that eventlist, and an eventlist too small to hold them stops
- *  the changelist short.
+/** @brief Events one @c kevent call can return.
+ *  At least @c kq_max_changes. Rejected changes come back as @c EV_ERROR
+ *  entries in the same event list, and a shorter list stops the changelist early.
  */
 static constexpr unsigned kq_max_events = 128u;
 
-/** Pending-changelist capacity, flushed with the next wait.
- *  @see s_changes_push.
- */
+/** @brief Pending changes, flushed by the next wait or by @c s_changes_flush. */
 static constexpr unsigned kq_max_changes = 64u;
 
 static_assert(kq_max_events >= kq_max_changes,
     "eventlist must absorb a full changelist's worth of EV_ERROR receipts");
 
-/** Waker @c ident. @c EVFILT_USER idents are user-defined values in a
- *  namespace of their own, unrelated to any descriptor, so 0 collides with
- *  nothing.
+/** @brief @c ident of the waker.
+ *  @c EVFILT_USER idents are not descriptors, so 0 does not collide with an fd.
  */
 static constexpr uintptr_t kq_wake_ident = 0u;
 
 /** @name Tag pack/unpack
- *  Bits 0-1 for tag kind; 2-63 for the caller's opaque payload —
- *  a heap pointer with its alignment-low bits zero or a packed word.
- *  Same layout @c os/linux/epoll/ uses for @c epoll_event's @c data.u64.
+ *  Bits 0-1 are the tag kind. Bits 2-63 are the payload, a pointer or a packed word.
  *  @{
  */
 static constexpr uintptr_t kq_tag_mask  = 3u;
 static constexpr uintptr_t kq_ptr_mask  = ~kq_tag_mask;
 
-/** @brief Tag word of a changelist delete: no kind, no payload.
- *
- *  @ref duct_events_unwatch is handed a descriptor alone, so a receipt for its
- *  delete names nothing the engine acts on, and one carrying this word is
- *  dropped unread. It is compared as a word of its own: unpacked, it reads as
- *  the tag kind at enum 0 with a @c nullptr payload.
- *
- *  Every other word is non-zero: a real tag carries a non-null pointer, and the
- *  waker @ref kq_wake_payload.
+/** @brief Tag word of a changelist delete.
+ *  No kind and no payload. @c duct_events_unwatch has only a descriptor, so a
+ *  receipt for its delete is dropped. Unpacked, the word is tag kind 0 and a
+ *  null payload. Every other tag word is non-zero.
  */
 static constexpr uintptr_t kq_tag_none = 0u;
 
-/** @brief Payload packed into the waker's tag. Arbitrary but non-zero:
- *  @ref s_events_dispatch ignores an @c io_tag_wake payload, and the value
- *  exists only to keep the waker's word out of @ref kq_tag_none.
+/** @brief Non-zero payload of the waker tag.
+ *  @c s_events_dispatch ignores an @c io_tag_wake payload. The value sits above
+ *  the kind bits, so the waker word is distinct from @c kq_tag_none.
  */
 static constexpr uintptr_t kq_wake_payload = 1u << 2;
 
@@ -94,33 +76,29 @@ static inline void *s_tag_unpack(uintptr_t word, duct_io_tag_t *kind)
 
 /** @} */
 
-/** @brief Store a packed tag word in @p kevp's @c udata.
- *
- *  NetBSD declares that member as @c intptr_t, everyone else as @c void *.
- *  Casting through the member's type is correct for both without naming
- *  either. Reading it back needs no help: @c (uintptr_t) accepts either
- *  shape. Set after @c EV_SET because the
- *  value's type has to be known at the point of assignment.
+/** @brief Store @p word in @p kevp's @c udata.
+ *  NetBSD declares @c udata as @c intptr_t. Other systems declare it as @c void *.
+ *  The assignment casts through the member's own type. @c EV_SET is called
+ *  first, because the member type is only known at the assignment.
  */
 #define kq_udata_set(kevp, word) \
     ((kevp)->udata = (typeof((kevp)->udata))(uintptr_t)(word))
 
-/** @brief Reactor state of one I/O thread: its @c kqueue descriptor and the
- *  pending changelist.
- *
- *  This backend's body of @ref duct_events_env_t, heap-allocated on the owning
- *  I/O thread, which alone writes @c changes.
- *  @ref duct_events_kick, the one downcall reachable from another thread,
- *  issues a @c kevent of its own and never touches it.
+/** @brief kqueue descriptor, cancel hook and pending changelist of one I/O thread.
+ *  Only the owning thread writes @c changes. @c duct_events_kick posts its own
+ *  @c kevent and does not touch the list.
  */
 typedef struct duct_events_env {
-    void (*cancel_io)(duct_sock_t fd);
+    void (*cancel_io)(duct_events_env_t *env, duct_sock_t fd);
     int           kq;
     unsigned      n_changes;
     struct kevent changes[kq_max_changes];
 } duct_events_env_t;
 
-/** @brief Abort on a receipt that refuses a batched change. */
+/** @brief Abort when a batched change is refused for a reason other than a missing filter.
+ *  Success is @c data 0. A delete of an unregistered filter is @c ENOENT and is
+ *  ignored when the tag word is @c kq_tag_none.
+ */
 static inline void s_receipt_check(const struct kevent *receipt)
 {
     /* A success answers 0, a delete carries kq_tag_none and ENOENT answers
@@ -132,24 +110,13 @@ static inline void s_receipt_check(const struct kevent *receipt)
                && (uintptr_t)receipt->udata != kq_tag_none);
 }
 
-/** @brief Apply every pending change now.
- *
- *  Only @ref s_changes_push's overflow path calls this; the steady state
- *  flushes the changelist as the front half of @ref duct_events_run_loop's
- *  own @c kevent, which is the whole point of batching. It dispatches
- *  nothing, so it may run between the two halves of a watch.
- *
- *  A @c nullptr eventlist is not usable here: @c kevent stops at the first
- *  rejected change and reports it through the return value, and a rejected
- *  change is routine — @ref duct_events_unwatch deletes both filters
- *  whether or not both were registered, so @c ENOENT is expected.
- *  @c EV_RECEIPT forces every change to answer with its own @c EV_ERROR
- *  entry instead, so the whole list is processed and no real event is
- *  drained into a buffer nobody dispatches.
- *
- *  Changes are idempotent — @c EV_ADD on a live registration updates it,
- *  @c EV_DELETE on a missing one is the tolerated @c ENOENT — so an
- *  @c EINTR retry may safely resubmit the whole list.
+/** @brief Submit the pending changelist.
+ *  Each change gets @c EV_RECEIPT, so @c kevent reports every change and does
+ *  not stop at the first refusal. @c ENOENT on a delete of a missing filter
+ *  is expected: @c duct_events_unwatch deletes both filters whether or not
+ *  both were registered. @c EINTR resubmits the list. @c EV_ADD on a live
+ *  registration updates it, and @c EV_DELETE of a missing one is the tolerated
+ *  @c ENOENT.
  */
 static void s_changes_flush(duct_events_env_t *env)
 {
@@ -168,11 +135,10 @@ static void s_changes_flush(duct_events_env_t *env)
         s_receipt_check(&receipts[i]);
 }
 
-/** @brief Queue one change, flushing first if the list is full.
- *
- *  @note No return value: a batched change has not reached the
- *  kernel yet, so nothing truthful can be said about it here; a refusal
- *  comes back as an @c EV_ERROR receipt, which @ref s_receipt_check aborts on.
+/** @brief Append one change. A full list is flushed first.
+ *  @note The kernel has not seen the change yet, so the call cannot report
+ *  acceptance. A refusal comes back as an @c EV_ERROR receipt, and
+ *  @c s_receipt_check aborts on it.
  */
 static inline void s_changes_push(duct_events_env_t *env, uintptr_t ident,
                                   int filter, unsigned flags, unsigned fflags,
@@ -188,14 +154,10 @@ static inline void s_changes_push(duct_events_env_t *env, uintptr_t ident,
     kq_udata_set(slot, word);
 }
 
-/** @brief Drop every pending socket-filter change for @p ident.
- *
- *  Unwatch, promote and a synchronous registration call it ahead of their own
- *  changes, so a retired tag never reaches the kernel: an @c EV_ADD left
- *  pending past unwatch and close comes back @c EBADF, which
- *  @ref s_receipt_check aborts on, and a previous owner's change applied
- *  after a synchronous registration deletes or retags it. The waker's entry
- *  stays: its filter is @c EVFILT_USER.
+/** @brief Drop pending read and write filter changes for @p ident.
+ *  The @c EVFILT_USER waker entry stays. Called before unwatch, promote and a
+ *  synchronous registration, so a retired tag is not submitted. An @c EV_ADD
+ *  left pending past close comes back @c EBADF, and @c s_receipt_check aborts.
  */
 static inline void s_changes_cancel(duct_events_env_t *env, uintptr_t ident)
 {
@@ -210,8 +172,10 @@ static inline void s_changes_cancel(duct_events_env_t *env, uintptr_t ident)
     env->n_changes = w;
 }
 
-/** @brief Register @p ident's read filter through a @c kevent of its own and
- *  answer whether the kernel took it. */
+/** @brief Register the read filter of @p ident with its own @c kevent call.
+ *  Pending changes for @p ident are dropped first.
+ *  @return true when the kernel accepted the filter.
+ */
 static bool s_read_add_now(duct_events_env_t *env, uintptr_t ident,
                            unsigned flags, uintptr_t word)
 {
@@ -226,19 +190,14 @@ static bool s_read_add_now(duct_events_env_t *env, uintptr_t ident,
     return rc == 1 && (receipt.flags & EV_ERROR) && receipt.data == 0;
 }
 
-/** @brief Translate one @c kevent into @c duct_io_ev_flags_t.
- *
- *  kqueue reports readiness per filter, so a descriptor both readable and
- *  writable arrives as two entries, each dispatched on its own.
- *
- *  @c EV_EOF on a conn's read filter is the peer's FIN and reads as
- *  readability alone: the bytes ahead of it are read first, and @c recv's
- *  0-byte end closes the conn. Anywhere else it is a local-end hangup.
- *  @c fflags carries the socket error when there is one, which is how a
- *  failed dial surfaces.
- *
- *  @note An @c EV_ERROR receipt never reaches here: @ref s_events_dispatch
- *  hands it to @ref s_receipt_check first.
+/** @brief Readiness flags of one @c kevent.
+ *  kqueue reports one filter per entry, so a descriptor that is both readable
+ *  and writable arrives as two events.
+ *  @c EV_EOF on a connection's read filter is the peer's FIN and is reported
+ *  as readability alone. On any other filter it is a local hangup.
+ *  @c fflags carries the socket error of a failed dial when one is set.
+ *  @return @c io_ev_read, @c io_ev_write, @c io_ev_error and @c io_ev_hup
+ *          according to the filter and @c EV_EOF.
  */
 static inline duct_io_ev_flags_t s_kev_flags(const struct kevent *kev,
                                              duct_io_tag_t kind)
@@ -285,7 +244,7 @@ duct_events_env_t *duct_events_init(void)
     return duct_move(env);
 }
 
-void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_sock_t fd)
+void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_events_env_t *env, duct_sock_t fd)
 {
     return env->cancel_io;
 }
@@ -473,19 +432,19 @@ void duct_events_listener_rx_interest(duct_events_env_t *env,
                        EV_DELETE, 0, kq_tag_none);
 }
 
-bool duct_events_dgram_tx_pool_alloc([[maybe_unused]] duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_pool_alloc([[maybe_unused]] duct_listener_t *listener)
 {
-    return true;
+    return rc_ok;
 }
 
 void duct_events_dgram_tx_pool_free([[maybe_unused]] duct_listener_t *listener)
 {
 }
 
-bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
-                               [[maybe_unused]] duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
+                                        [[maybe_unused]] duct_listener_t *listener)
 {
-    return false;
+    return rc_not_supported;
 }
 
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
@@ -493,9 +452,21 @@ duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
     return (duct_x_slot_hooks_t){};
 }
 
-/** @brief Accept from @p listener until its queue is empty, an accept fails, a pace holds it or a want of descriptors parks it.
- *  Each accepted descriptor goes to @ref duct_io_on_accept, which starts that pace;
- *  @ref duct_io_accept parks the listener.
+duct_result_t duct_events_dgram_sock_registered([[maybe_unused]] const struct duct_proto *const *protos,
+                                                 [[maybe_unused]] unsigned n)
+{
+    return rc_not_supported;
+}
+
+duct_result_t duct_events_dgram_reply([[maybe_unused]] const duct_listener_t *listener,
+                                      [[maybe_unused]] const duct_peer_t *peer,
+                                      [[maybe_unused]] duct_view_u8 payload)
+{
+    return rc_not_supported;
+}
+
+/** @brief Accept from @p listener while it is not held and @c duct_io_accept returns @c rc_ok.
+ *  Each accepted descriptor is passed to @c duct_io_on_accept.
  */
 static inline void s_handle_accept(duct_listener_t *listener)
 {

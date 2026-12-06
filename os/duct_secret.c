@@ -2,22 +2,23 @@
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
 /** @file duct_secret.c
- *  @brief Secret arena: the locked pages that @c duct_new_secret blocks live in.
+ *  @brief Locked-page arena for @c duct_new_secret blocks.
  *
- *  Seven slot classes, 64 to 4096 bytes, each a pool of the shared slot type over a reservation of
- *  address space of its own, built by the first secret of its class. A page of a class is locked in
- *  RAM, and kept out of core files where the system offers it, when the pool grows into it, and stays
- *  locked to the end of the process: nothing sweeps these pools. A class's free slots are the pool's
- *  free list, whose links sit in an array of their own, since a pop reads the top slot's link while
- *  another thread may already own that slot and write its object over it. A lock the system refuses
- *  ends the growth of its class.
+ *  Seven slot classes, 64 to 4096 bytes, each a pool over its own reservation,
+ *  built by the first secret of its class. A page is locked when the pool
+ *  grows into it, and excluded from core files when the platform can do so,
+ *  until the process ends. Nothing sweeps these pools. The free-list links
+ *  sit in their own array: a pop reads the top slot's link while another
+ *  thread may already own the slot and write its object over it. A lock the
+ *  system refuses ends the growth of its class.
  *
- *  A slot holds the 8-byte @c duct_alloc_hdr_t at its first byte and the object behind it, and
- *  comes out zeroed: a fresh page reads zero, and @c duct_secret_release wipes the header and the
- *  object before the slot goes back. A secret the arena does not take stays on the heap, marked
- *  secret and wiped at its release: a block aligned past 8 or over 4088 bytes, a class whose pages
- *  are spent or whose lock the system refused, a pool whose build failed, any block of an
- *  AddressSanitizer build.
+ *  A slot holds the 8-byte @c duct_alloc_hdr_t at its first byte and the
+ *  object behind it, and comes out zeroed. A fresh page reads zero, and
+ *  @c duct_secret_release wipes the header and the object before the slot
+ *  goes back. A secret the arena does not take stays on the heap, marked
+ *  secret and wiped at its release: a block aligned past 8 or over 4088
+ *  bytes, a class whose pages are spent or whose lock was refused, a pool
+ *  whose build failed, and any block of an AddressSanitizer build.
  */
 
 #include "duct_core.h"
@@ -27,41 +28,51 @@
 enum : unsigned { s_classes = 7u };
 static_assert(s_classes < 1u << alloc_arena_bits, "a class number fits the arena field of the header");
 
-/** @brief Set in a build with AddressSanitizer, which keeps every secret on the heap.
- *  The sanitizer tracks a heap block and reports its use after the release; a slot goes back to
- *  its class at once, inside a mapping the sanitizer does not track.
+/** @brief AddressSanitizer keeps every secret on the heap.
+ *  The sanitizer tracks a heap block and reports its use after the release.
+ *  A slot returns to its class at once, inside a mapping the sanitizer does
+ *  not track. GCC spells the build __SANITIZE_ADDRESS__; a clang build
+ *  answers __has_feature instead.
  */
-#ifdef __SANITIZE_ADDRESS__
+#if defined(__SANITIZE_ADDRESS__) || duct_has_feature(address_sanitizer)
 static constexpr bool s_sanitized = true;
 #else
 static constexpr bool s_sanitized = false;
 #endif
 
-/** @brief Pool of each slot class, nullptr until the first secret of that class builds it.
- *  Index 0 is unused.
+/** @brief Pool of each slot class.
+ *  Index 0 is unused. A class stays null until its first secret builds the pool.
  */
 static duct_x_slot_pool_t *_Atomic s_pools[s_classes + 1u];
 
-/** @brief Bytes of a slot of class @p c, 64 for class 1 to 4096 for class 7. */
+/** @brief Slot size of class @p c.
+ *  @return 64 bytes for class 1, doubling each class up to 4096 for class 7.
+ */
 static size_t s_slot_size(unsigned c)
 {
     return (size_t)1u << (c + 5u);
 }
 
-/** @brief Slots of class @p c on one page. */
+/** @brief Slots of class @p c on one page.
+ *  @return The page size divided by the slot size.
+ */
 static uint32_t s_per_page(unsigned c)
 {
     return (uint32_t)(duct_page_size() / s_slot_size(c));
 }
 
-/** @brief Pages of the run of class @p c: @c duct_runtime_max_conns slots rounded up to a page, and one more. */
+/** @brief Page count of the reservation for class @p c.
+ *  @return Enough pages for @c duct_runtime_max_conns slots, plus one.
+ */
 static uint32_t s_run_pages(unsigned c)
 {
     size_t page = duct_page_size();
     return (uint32_t)(((size_t)duct_runtime_max_conns * s_slot_size(c) + page - 1u) / page + 1u);
 }
 
-/** @brief Smallest class whose slot holds @p total bytes, 0 for more than 4096. */
+/** @brief Smallest class whose slot holds @p total bytes.
+ *  @return The class, 1 through 7. 0 when @p total is above 4096.
+ */
 static unsigned s_class(size_t total)
 {
     unsigned c = 1u;
@@ -70,9 +81,10 @@ static unsigned s_class(size_t total)
     return c <= s_classes ? c : 0u;
 }
 
-/** @brief Up hook of a class pool: lock one page of its reserved range.
- *  Answers what @c duct_vm_lock answers, @c rc_ok for a page now usable, zeroed and locked and
- *  @c rc_no_memory for a refused commit or lock, which ends the growth of the class.
+/** @brief Lock one page of a class pool's reserved range.
+ *  @retval rc_ok         The page is readable, writable and locked.
+ *  @retval rc_no_memory  Commit or lock failed. The class grows no further.
+ *  @see duct_vm_lock
  */
 static duct_result_t
 s_lock([[maybe_unused]] void *ctx, void *base, size_t bytes, [[maybe_unused]] uintptr_t *cookie)
@@ -81,9 +93,9 @@ s_lock([[maybe_unused]] void *ctx, void *base, size_t bytes, [[maybe_unused]] ui
 }
 
 /** @brief Pool of class @p c, built and published by the first caller.
- *  A chunk is one page of @c s_per_page slots, the range @c s_run_pages pages, and the hooks reserve
- *  the range for @c s_lock to open a page at a time.
- *  @return The pool, nullptr where it cannot be built.
+ *  A chunk is one page of @c s_per_page slots. The range is @c s_run_pages
+ *  pages, reserved for @c s_lock to open one page at a time.
+ *  @return The pool. @c nullptr when it cannot be built.
  */
 static duct_x_slot_pool_t *s_pool_of(unsigned c)
 {
@@ -99,8 +111,9 @@ static duct_x_slot_pool_t *s_pool_of(unsigned c)
     return duct_x_slot_pool_publish(&s_pools[c], duct_move(fresh));
 }
 
-/** @brief Pop a free slot of class @p c, the pool growing a page when none is free.
- *  @return The slot, nullptr when the pool or the class has none to give.
+/** @brief Pop a free slot of class @p c.
+ *  The pool grows by one page when none is free.
+ *  @return The slot. @c nullptr when the pool cannot be built or the class has no free slot.
  */
 static unsigned char *s_slot(unsigned c)
 {
@@ -140,7 +153,7 @@ duct_zero_regs bool duct_secret_release(void *obj)
         duct_secure_zero(obj, size);
         return true;
     }
-    /* A slot is wiped whole, header included, so that the next secret finds it zero. */
+    /* A slot is wiped whole, header included. The next secret finds it zero. */
     duct_secure_zero(h, sizeof *h + size);
     auto pool = duct_atomic_load(&s_pools[c], acquire);
     duct_x_slot_release(pool, duct_x_slot_index(pool, h));

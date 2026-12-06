@@ -58,22 +58,19 @@ on_ctrl_frame([[maybe_unused]] duct_session_t *s,
     return rc_ok;
 }
 
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 data_preparse([[maybe_unused]] void *ctx,
               [[maybe_unused]] const duct_peer_t *peer,
-              [[maybe_unused]] duct_view_u8 peek,
-              duct_handle_t *out_tok,
-              duct_conn_id_t *out_conn_id,
-              [[maybe_unused]] void **out_user_ctx,
-              [[maybe_unused]] size_t *out_lead)
+              [[maybe_unused]] duct_view_u8 peek)
 {
     auto tok = duct_atomic_load(&g_ctrl_tok, acquire);
-    if (s_tok_gen(tok) != 0u) {
-        *out_tok = tok;
-        *out_conn_id = 1u;
-        return resolve_join;
-    }
-    return resolve_reject;
+    if (s_tok_gen(tok) != 0u)
+        return (duct_preparse_answer_t){
+            .disp    = resolve_join,
+            .conn_id = 1u,
+            .tok     = tok,
+        };
+    return (duct_preparse_answer_t){ .disp = resolve_reject };
 }
 
 /** @brief The fixed answer a joined leg reads ahead of its first byte. */

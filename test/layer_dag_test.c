@@ -109,14 +109,17 @@ s_tier(const char *path)
     if (s_under(path, "src/session/") || s_base_is(path, "duct_session") ||
         s_base_is(path, "duct_stream") || s_base_is(path, "duct_join"))
         return tier_session;
-    if (s_under(path, "src/wire/") || s_base_is(path, "duct_wire") ||
-        s_base_is(path, "duct_tls") || s_base_is(path, "duct_noise"))
+    if (s_under(path, "src/wire/") || s_under(path, "src/ossl/") ||
+        s_under(path, "src/noise/") ||
+        s_base_is(path, "duct_wire") || s_base_is(path, "duct_tls") ||
+        s_base_is(path, "duct_noise") || s_base_is(path, "duct_dgram_frag"))
         return tier_wire;
     if (s_base_is(path, "duct_io") || s_base_is(path, "duct_frame_rx") ||
         s_base_is(path, "duct_listener") || s_base_is(path, "duct_pre_conn"))
         return tier_io;
     if (s_base_is(path, "duct_worker") || s_base_is(path, "duct_liveness") ||
-        s_base_is(path, "duct_pmtu") || s_base_is(path, "duct_redial"))
+        s_base_is(path, "duct_pmtu") || s_base_is(path, "duct_redial") ||
+        s_base_is(path, "duct_forward"))
         return tier_worker;
     if (s_base_is(path, "duct_timer") || s_base_is(path, "duct_relay") ||
         s_base_is(path, "duct_coro") || s_base_is(path, "duct_coop") ||

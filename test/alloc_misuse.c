@@ -86,8 +86,8 @@ typedef struct {
     /* The elements of a plain pointer. */
     plain = duct_at(plain);
 #elif CASE == 14
-    /* A fourth argument. */
-    words = duct_new(uint32_t, 4, 8, 1);
+    /* A fifth argument. */
+    words = duct_new(uint32_t, 4, 8, 1, 2);
 #elif CASE == 15
     /* The text of a plain pointer. */
     [[maybe_unused]] const char *spelled = duct_hex_text(raw);

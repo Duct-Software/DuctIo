@@ -44,11 +44,12 @@ static void s_sync_wake(void)
     duct_futex_wake(&s_sync_seq, duct_futex_wake_all);
 }
 
-/* ok is written ahead of the release store of done, which the waiter's acquire
- * load of done pairs with; the duct_del goes last, since it may free the block. */
+/* the outcome tag is written ahead of the release store of done, which the
+ * waiter's acquire load of done pairs with; the duct_del goes last, since it
+ * may free the block. */
 void duct_listener_sync_signal(duct_listener_sync_t *sync, bool ok)
 {
-    sync->ok = ok;
+    duct_tag_set(sync, ok ? listener_sync_tag_ok : 0u);
     duct_atomic_store(&sync->done, 1u, release);
     s_sync_wake();
     duct_del(sync);
@@ -77,7 +78,7 @@ static bool s_listener_sync_wait(duct_listener_sync_t *sync)
 static bool s_sync_finish(duct_listener_sync_t *sync, bool *ok)
 {
     bool signaled = s_listener_sync_wait(sync);
-    *ok = signaled && sync->ok;
+    *ok = signaled && (duct_tag_get(sync) & listener_sync_tag_ok);
     return signaled;
 }
 
@@ -104,14 +105,21 @@ void duct_listener_destroy(duct_listener_t *l)
     if (l->dgram_tx_outbox)
         duct_vmq_mpsc_del((duct_vmq_mpsc_t *)l->dgram_tx_outbox);
     duct_events_dgram_tx_pool_free(l);
-    duct_del(l->protos);
+    for (auto b = l->box ? l->box->retired_next : nullptr; b; ) {
+        auto next = b->retired_next;
+        if (b->retire_sync)
+            duct_listener_sync_signal(b->retire_sync, true);
+        duct_del(b);
+        b = next;
+    }
+    duct_del(l->box);
     duct_del(l);
 }
 
 void duct_listener_release_pre_conn_ref(duct_listener_t *listener)
 {
     assert(listener->pre_conn_refs > 0u);
-    if (--listener->pre_conn_refs == 0u && listener->closing)
+    if (--listener->pre_conn_refs == 0u && duct_has(listener->flags, fl_listener_closing))
         duct_listener_destroy(listener); /* closes listen_fd itself if still open */
 }
 
@@ -145,47 +153,60 @@ void duct_local_listener_drop(duct_conn_t *conn)
     duct_listener_release_pre_conn_ref(listener);
 }
 
-/** @brief Claim a free registry slot for @p fd and record @p io_id in it.
- *  @return false with every slot taken. */
-static bool s_reg_add(duct_listener_reg_t *regs, duct_sock_t fd, unsigned io_id)
+/* Non-zero reg->gen is published with release after fd and io_id, so lookups verify gen == g2
+ * around reading fd/io_id and closes retire with a matching CAS before clearing fd. */
+static bool s_reg_add(duct_listener_reg_t *regs, duct_sock_t fd, unsigned io_id, uint64_t gen)
 {
     for (unsigned i = 0u; i < duct_runtime_max_listeners; ++i) {
         duct_sock_t vacant = duct_sock_bad;
         if (duct_atomic_cas(strong, &regs[i].fd, &vacant, fd, acq_rel, relaxed)) {
-            regs[i].io_id = io_id;
+            duct_atomic_store(&regs[i].io_id, io_id, relaxed);
+            duct_atomic_store(&regs[i].gen, gen, release);
             return true;
         }
     }
     return false;
 }
 
-/** @brief Find the registry slot holding @p fd, @c nullptr for none. */
-static duct_listener_reg_t *s_reg_find(duct_listener_reg_t *regs, duct_sock_t fd)
+static duct_listener_reg_t *
+s_reg_find(duct_listener_reg_t *regs, duct_sock_t fd, unsigned *out_io_id, uint64_t *out_gen)
 {
-    for (unsigned i = 0u; i < duct_runtime_max_listeners; ++i)
-        if (duct_atomic_load(&regs[i].fd, acquire) == fd)
-            return &regs[i];
+    for (unsigned i = 0u; i < duct_runtime_max_listeners; ++i) {
+        uint64_t gen = duct_atomic_load(&regs[i].gen, acquire);
+        if (gen == 0u)
+            continue;
+        if (duct_atomic_load(&regs[i].fd, acquire) != fd)
+            continue;
+        unsigned io_id = duct_atomic_load(&regs[i].io_id, relaxed);
+        if (duct_atomic_load(&regs[i].gen, acquire) != gen)
+            continue;
+        *out_io_id = io_id;
+        *out_gen = gen;
+        return &regs[i];
+    }
     return nullptr;
 }
 
-/** @brief Post @p fd's listener close with no wait.
- *  The registry slot is found ahead of the post: once the io thread's close
- *  runs, the OS stays free to hand the same fd number to a concurrent bind,
- *  and a lookup after that finds that bind's slot. The slot is freed once the
- *  post lands, the fd being the io thread's business from then. On an alloc
- *  or post failure the entry stays: the listener remains io-owned and live,
- *  unreachable from here, but never a stale registry hit either.
- */
-static void s_close_fire_and_forget(duct_listener_route_t *route, duct_sock_t fd, unsigned io_id)
+static void s_reg_retire_slot(duct_listener_reg_t *reg, uint64_t gen)
+{
+    uint64_t expected = gen;
+    if (duct_atomic_cas(strong, &reg->gen, &expected, 0ull, acq_rel, acquire))
+        duct_atomic_store(&reg->fd, duct_sock_bad, release);
+}
+
+static void s_close_fire_and_forget(duct_listener_route_t *route, duct_sock_t fd,
+                                    unsigned io_id, uint64_t gen)
 {
     duct_auto_del auto sync = duct_new(duct_listener_sync_t);
     if (!sync)
         return;
-    auto reg = s_reg_find(route->regs, fd);
-    if (!duct_io_post_listener_close(io_id, fd, sync))
+    unsigned reg_io = 0u;
+    uint64_t reg_gen = 0u;
+    auto reg = s_reg_find(route->regs, fd, &reg_io, &reg_gen);
+    if (!duct_io_post_listener_close(io_id, fd, gen, sync))
         return;
-    if (reg)
-        duct_atomic_store(&reg->fd, duct_sock_bad, release);
+    if (reg && reg_gen == gen)
+        s_reg_retire_slot(reg, gen);
 }
 
 /** @brief Build @p l's own RX slot pool, the one its datagram reads and the
@@ -214,77 +235,171 @@ static duct_x_slot_pool_t *s_rx_pool_new(const duct_listener_t *l)
     return duct_move(pool);
 }
 
-/* The counts follow the outbox the slots stand behind. The small class holds the lanes' capacity in
- * path-MTU datagrams, never fewer than one chunk, and grows a send depth of slots at a time; the large
- * class holds each lane's capacity in full UDP payloads, at least one, and grows a slot per lane. The
- * lane capacity is read back from the made outbox, so the build's override and the queue's clamp are
- * both in it. */
-bool duct_listener_tx_slots_new(duct_listener_t *l, uint32_t lead, uint32_t chunk)
-{
-    auto outbox = (duct_vmq_mpsc_t *)l->dgram_tx_outbox;
-    uint32_t lanes = outbox->n_lanes;
-    size_t lane_bytes = duct_mpsc_cap(outbox, 0u);
-    uint32_t slot_bytes[2] = {
-        (uint32_t)duct_align_up(duct_x_slot_span_bytes(lead, 0u, duct_pmtu_path_default),
-                                duct_cacheline_size),
-        (uint32_t)duct_align_up(duct_x_slot_span_bytes(lead, 0u, duct_udp4_payload_max),
-                                duct_cacheline_size),
-    };
-    uint32_t count[2] = {
-        (uint32_t)duct_max((size_t)lanes * lane_bytes / slot_bytes[0], (size_t)chunk),
-        lanes * (uint32_t)duct_max(lane_bytes / slot_bytes[1], (size_t)1u),
-    };
-    uint32_t grain[2] = { chunk, lanes };
-    auto pools = duct_new(duct_x_slot_pool_t, 2);
-    duct_do_if(!pools, return false);
-    for (unsigned c = 0u; c < 2u; ++c) {
-        bool ok = duct_x_slot_pool_init(&duct_at(pools)[c], count[c], slot_bytes[c], lead, 0u,
-                                        grain[c], duct_events_x_slot_hooks());
-        duct_x_slot_pool_engage(&duct_at(pools)[c]);
-        duct_do_if(!ok, duct_listener_tx_slots_free(duct_at(pools)); return false);
-    }
-    l->tx_slots = duct_at(pools);
-    return true;
-}
-
-void duct_listener_tx_slots_free(duct_x_slot_pool_t *pools)
-{
-    for (unsigned c = 0u; c < 2u; ++c)
-        duct_x_slot_pool_free(&pools[c]);
-    duct_del(pools);
-}
-
 /** @brief Build node @p node of one bind and register it on its io thread.
  *  @p node picks both the io thread, node % @c n_io, and the worker,
  *  node % @c n_workers. @p fd, and @p local when set, belong to the node on
  *  every path: on a failure the path is unlinked while @p fd still pins the file's
  *  identity, then @p fd is closed and both are freed.
  */
+bool duct_listener_protos_has_shared(const duct_proto_t *const *protos, unsigned n)
+{
+    for (unsigned i = 0u; i < n; ++i)
+        if (duct_has(protos[i]->cfg.flags, fl_proto_dgram_shared))
+            return true;
+    return false;
+}
+
+static bool s_protos_validate(const duct_proto_t *const *protos, unsigned n, unsigned *out_keyed)
+{
+    unsigned keyed = 0u;
+    for (unsigned i = 0u; i < n; ++i) {
+        if (!protos[i] || !protos[i]->cfg.on_frame)
+            return false;
+        uint64_t rk = protos[i]->cfg.route_key;
+        if (rk != 0u) {
+            ++keyed;
+            for (unsigned j = 0u; j < i; ++j)
+                if (protos[j]->cfg.route_key == rk)
+                    return false;
+        }
+    }
+    if (out_keyed)
+        *out_keyed = keyed;
+    return true;
+}
+
+static bool s_protos_fit_xport_cfg(duct_xport_t xport, const duct_proto_t *const *protos, unsigned n)
+{
+    if (xport != x_udp) {
+        for (unsigned i = 0u; i < n; ++i)
+            if (duct_has(protos[i]->cfg.flags, fl_proto_dgram_shared)
+                || !duct_wire_framing_fits_xport(protos[i]->cfg.wire, xport))
+                return false;
+        return true;
+    }
+    for (unsigned i = 0u; i < n; ++i) {
+        auto pcfg = &protos[i]->cfg;
+        auto wire = pcfg->wire;
+        if (!wire
+            || (wire->unseal && !duct_has(wire->flags, fl_wire_dgram_ok))
+            || !duct_wire_framing_fits_xport(wire, x_udp_shared))
+            return false;
+        if (duct_has(pcfg->flags, fl_proto_dgram_shared)) {
+            size_t need = 0u;
+            if (pcfg->max_response == 0u
+                || duct_ckd_add(&need, pcfg->max_response, wire->header_size)
+                || need > duct_dgram_shared_max_response)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool duct_listener_protos_fit_xport(duct_xport_t xport,
+                                    const duct_proto_t *const *protos, unsigned n)
+{
+    duct_do_if(!protos || n == 0u, return false);
+    bool valid = s_protos_validate(protos, n, nullptr);
+    duct_do_if(!valid, return false);
+    return s_protos_fit_xport_cfg(xport, protos, n);
+}
+
+bool duct_listener_box_fits_xport(duct_xport_t xport, const duct_protos_box_t *box)
+{
+    duct_do_if(!box || box->n == 0u, return false);
+    return s_protos_fit_xport_cfg(xport, box->protos, box->n);
+}
+
+static duct_result_t s_sync_wait_result(duct_listener_sync_t *sync)
+{
+    bool ok = false;
+    bool signaled = s_sync_finish(sync, &ok);
+    return signaled ? (ok ? rc_ok : rc_invalid_arg) : rc_timeout;
+}
+
+static duct_protos_box_t *s_protos_box_build(const duct_proto_t *const *protos, unsigned n,
+                                             unsigned n_keyed)
+{
+    size_t protos_bytes = 0u, route_slots = 0u, bucket_bytes = 0u, node_bytes = 0u, tail = 0u;
+    bool ov = duct_ckd_mul(&protos_bytes, n, sizeof(const duct_proto_t *));
+    duct_do_if(ov, return nullptr);
+    if (n_keyed > 0u) {
+        size_t need_slots = 0u;
+        ov = duct_ckd_mul(&need_slots, n_keyed, 2u);
+        duct_do_if(ov, return nullptr);
+        route_slots = 8u;
+        while (route_slots < need_slots) {
+            duct_do_if(route_slots > SIZE_MAX / 2u, return nullptr);
+            route_slots *= 2u;
+        }
+        ov = duct_ckd_mul(&bucket_bytes, route_slots, sizeof(duct_hash_handle_t *));
+        duct_do_if(ov, return nullptr);
+        ov = duct_ckd_mul(&node_bytes, n_keyed, sizeof(duct_route_node_t));
+        duct_do_if(ov, return nullptr);
+    }
+    ov = duct_ckd_add(&tail, protos_bytes, bucket_bytes)
+      || duct_ckd_add(&tail, tail, node_bytes);
+    duct_do_if(ov, return nullptr);
+
+    auto box = duct_at(duct_new(duct_protos_box_t, 1u, alignof(max_align_t), tail));
+    duct_do_if(!box, return nullptr);
+    box->n = n;
+    box->route_mask = route_slots ? (unsigned)(route_slots - 1u) : 0u;
+    for (unsigned i = 0u; i < n; ++i)
+        box->protos[i] = protos[i];
+
+    if (route_slots) {
+        void *bucket_mem = &box->protos[n];
+        box->route_buckets = bucket_mem;
+        void *node_mem = &box->route_buckets[route_slots];
+        duct_route_node_t *nodes = node_mem;
+        unsigned node_i = 0u;
+        for (unsigned i = 0u; i < n; ++i) {
+            uint64_t key = protos[i]->cfg.route_key;
+            if (key == 0u)
+                continue;
+            nodes[node_i] = (duct_route_node_t){ .key = key, .proto = protos[i] };
+            duct_protos_box_route_hash_insert(box, key, &nodes[node_i].hh);
+            ++node_i;
+        }
+    }
+    return box;
+}
+
+duct_protos_box_t *duct_protos_box_create(const duct_proto_t *const *protos, unsigned n)
+{
+    duct_do_if(!protos || n == 0u, return nullptr);
+    unsigned n_keyed = 0u;
+    bool valid = s_protos_validate(protos, n, &n_keyed);
+    duct_do_if(!valid, return nullptr);
+    return s_protos_box_build(protos, n, n_keyed);
+}
+
+static _Atomic uint64_t s_listener_gen = 0u;
+
 static duct_result_t
 s_listener_make_node(duct_listener_route_t *route, const duct_listener_cfg_t *cfg,
-                     duct_sock_t fd, duct_xport_t xport_type, uint16_t port, unsigned node,
-                     bool shared, duct_local_bind_t *local)
+                     duct_sock_t fd, duct_xport_t xport_type, unsigned node,
+                     bool shared, duct_local_bind_t *local, uint64_t *out_gen)
 {
     unsigned io_id = node % route->n_io;
     duct_result_t rc = rc_no_memory;
-    duct_auto_del auto protos = duct_at(duct_new(const duct_proto_t *, cfg->n_protos));
+    duct_auto_del auto box = duct_protos_box_create(cfg->protos, cfg->n_protos);
     duct_auto_del auto sync = duct_new(duct_listener_sync_t);
-    if (!protos || !sync)
+    if (!box || !sync)
         goto cleanup;
-    for (unsigned i = 0u; i < cfg->n_protos; ++i)
-        protos[i] = cfg->protos[i];
 
+    uint64_t gen = duct_atomic_fetch(add, &s_listener_gen, 1ull, relaxed) + 1ull;
     auto l = duct_new(duct_listener_t);
     if (!l)
         goto cleanup;
     *l = (duct_listener_t){
         .listen_fd = fd,
-        .protos = duct_move(protos),
-        .n_protos = cfg->n_protos,
+        .box = duct_move(box),
         .peek_cap = cfg->peek_cap,
         .probe_wait_ms = cfg->probe_wait_ms,
         .peek_min = cfg->peek_min,
-        .bound_port = port,
+        .gen = gen,
         .io_id = io_id,
         .worker = node % route->n_workers,
         .xport_type = xport_type,
@@ -303,11 +418,6 @@ s_listener_make_node(duct_listener_route_t *route, const duct_listener_cfg_t *cf
         }
     }
     if (shared) {
-        duct_auto_del auto caps = duct_at(duct_new(size_t, route->n_workers));
-        if (!caps) {
-            duct_listener_destroy(l);
-            return rc_no_memory;
-        }
         /* DUCT_DGRAM_TX_LANE_CAP env override, same knob class as
          * DUCT_DGRAM_RCVBUF: the lane is a standing queue invisible to
          * application send flow control (send_done fires at staging),
@@ -320,6 +430,8 @@ s_listener_make_node(duct_listener_route_t *route, const duct_listener_cfg_t *cf
             if (v >= 64 * 1024)
                 lane_cap = (size_t)v;
         }
+        /* Stack buffer bounded by runtime worker ceiling; consumed synchronously below. */
+        size_t caps[duct_runtime_max_workers];
         for (unsigned i = 0u; i < route->n_workers; ++i)
             caps[i] = lane_cap;
         l->dgram_tx_outbox = duct_vmq_mpsc_create(route->n_workers, caps, 0u);
@@ -327,7 +439,7 @@ s_listener_make_node(duct_listener_route_t *route, const duct_listener_cfg_t *cf
             duct_listener_destroy(l);
             return rc_no_memory;
         }
-        if (!duct_events_dgram_tx_pool_alloc(l)) {
+        if (duct_events_dgram_tx_pool_alloc(l) != rc_ok) {
             duct_listener_destroy(l);
             return rc_no_memory;
         }
@@ -344,10 +456,12 @@ s_listener_make_node(duct_listener_route_t *route, const duct_listener_cfg_t *cf
     duct_discard s_sync_finish(sync, &ok);
     if (!ok)
         return rc_fatal;
-    if (!s_reg_add(route->regs, fd, io_id)) {
-        s_close_fire_and_forget(route, fd, io_id);
+    if (!s_reg_add(route->regs, fd, io_id, gen)) {
+        s_close_fire_and_forget(route, fd, io_id, gen);
         return rc_no_memory;
     }
+    if (out_gen)
+        *out_gen = gen;
     return rc_ok;
 
 cleanup:
@@ -364,7 +478,10 @@ s_listener_register(duct_listener_route_t *route, const duct_listener_cfg_t *cfg
                     duct_sock_t fd, duct_xport_t xport_type, uint16_t port,
                     bool shared, duct_listener_out_fds_t *out, duct_local_bind_t *local)
 {
-    duct_sock_t added[duct_runtime_max_workers];
+    struct {
+        duct_sock_t fd;
+        uint64_t    gen;
+    } added[duct_runtime_max_workers];
     unsigned n_fds = 0u;
 
     /* Where the port spreads across sockets, a shared bind takes one socket per
@@ -383,24 +500,30 @@ s_listener_register(duct_listener_route_t *route, const duct_listener_cfg_t *cfg
         break;
     }
 
-    duct_result_t rc = s_listener_make_node(route, cfg, fd, xport_type, port, 0u, shared, local);
+    uint64_t gen = 0u;
+    duct_result_t rc = s_listener_make_node(route, cfg, fd, xport_type, 0u, shared, local, &gen);
     duct_do_if(rc != rc_ok, goto fail);
-    added[n_fds++] = fd;
+    added[n_fds].fd = fd;
+    added[n_fds].gen = gen;
+    ++n_fds;
     if (out->fds && out->cap)
         out->fds[0] = fd;
 
     for (unsigned node = 1u; node < fanout; ++node) {
         uint16_t bound_port = port;
         duct_sock_t extra_fd = xport_type == x_udp
-            ? duct_dgram_socket_open(cfg->addr, &bound_port, shared)
+            ? duct_dgram_listener_socket_open(cfg->addr, &bound_port, shared,
+                                              cfg->protos, cfg->n_protos)
             : duct_listener_open(cfg->addr, &bound_port);
         duct_do_if(extra_fd == duct_sock_bad,
             rc = rc_fatal;
             goto fail;
         );
-        rc = s_listener_make_node(route, cfg, extra_fd, xport_type, bound_port, node, shared, nullptr);
+        rc = s_listener_make_node(route, cfg, extra_fd, xport_type, node, shared, nullptr, &gen);
         duct_do_if(rc != rc_ok, goto fail);
-        added[n_fds++] = extra_fd;
+        added[n_fds].fd = extra_fd;
+        added[n_fds].gen = gen;
+        ++n_fds;
         if (out->fds && n_fds - 1u < out->cap)
             out->fds[n_fds - 1u] = extra_fd;
     }
@@ -410,7 +533,7 @@ s_listener_register(duct_listener_route_t *route, const duct_listener_cfg_t *cfg
 fail:
     /* added[i] is node i's socket, read by io thread i % n_io. */
     for (unsigned i = 0u; i < n_fds; ++i)
-        s_close_fire_and_forget(route, added[i], i % route->n_io);
+        s_close_fire_and_forget(route, added[i].fd, i % route->n_io, added[i].gen);
     out->n = 0u;
     return rc;
 }
@@ -436,60 +559,15 @@ duct_result_t duct_listener_route_bind(duct_listener_route_t *route, const duct_
     duct_do_if(cfg->peek_min && (cfg->peek_min > span || !cfg->probe_wait_ms || cfg->kind == listener_dgram),
                return rc_invalid_arg);
 
-    for (unsigned i = 0u; i < cfg->n_protos; ++i)
-        if (!cfg->protos[i] || !cfg->protos[i]->cfg.on_frame)
-            return rc_invalid_arg;
-
-    /* fl_proto_dgram_shared is meaningless outside
-     * listener_dgram: it says "never open a per-peer connected socket," and
-     * listener_stream has no per-peer socket. A sealed
-     * wire framed for datagrams is refused alongside it: this listener's conns
-     * are x_tcp or x_local, whose ring carries no record for that framing to
-     * strip. */
-    auto stream_xport = local ? x_local : x_tcp;
-    if (cfg->kind != listener_dgram)
-        for (unsigned i = 0u; i < cfg->n_protos; ++i)
-            if (duct_has(cfg->protos[i]->cfg.flags, fl_proto_dgram_shared)
-                || !duct_wire_framing_fits_xport(cfg->protos[i]->cfg.wire, stream_xport))
-                return rc_invalid_arg;
+    auto xport = cfg->kind == listener_dgram ? x_udp : (local ? x_local : x_tcp);
+    if (!duct_listener_protos_fit_xport(xport, cfg->protos, cfg->n_protos))
+        return rc_invalid_arg;
 
     if (cfg->kind == listener_dgram) {
-        /* Every bound proto needs a wire that strips the internal
-         * [len][payload] record framing (duct_proto_create_udp sets one up).
-         * A sealed wire passes on two separate answers: fl_wire_dgram_ok, where
-         * TLS sequences records by position and needs gapless ordered delivery
-         * while Noise numbers every PDU and carries a replay window; and
-         * datagram framing, which consumes the record. One
-         * check here covers all three x_udp conn kinds. */
-        for (unsigned i = 0u; i < cfg->n_protos; ++i) {
-            auto wire = cfg->protos[i]->cfg.wire;
-            if (!wire
-                || (wire->unseal && !duct_has(wire->flags, fl_wire_dgram_ok))
-                || !duct_wire_framing_fits_xport(wire, x_udp_shared))
-                return rc_invalid_arg;
-        }
+        bool shared = duct_listener_protos_has_shared(cfg->protos, cfg->n_protos);
 
-        /* A shared proto's every response reserves whole into a fixed-cap
-         * outbox lane, so an unset or oversized max_response is a guaranteed
-         * vmq_push_too_large on first use — caught once here instead.
-         * wire->header_size is folded in because the lane holds the packed
-         * bytes, and on_pack may add that much on top of max_response. */
-        for (unsigned i = 0u; i < cfg->n_protos; ++i) {
-            auto pcfg = &cfg->protos[i]->cfg;
-            if (!duct_has(pcfg->flags, fl_proto_dgram_shared))
-                continue;
-            size_t need = 0u;
-            if (pcfg->max_response == 0u
-                || duct_ckd_add(&need, pcfg->max_response, pcfg->wire->header_size)
-                || need > duct_dgram_shared_max_response)
-                return rc_invalid_arg;
-        }
-
-        bool shared = false;
-        for (unsigned i = 0u; i < cfg->n_protos && !shared; ++i)
-            shared = duct_has(cfg->protos[i]->cfg.flags, fl_proto_dgram_shared);
-
-        duct_sock_t fd = duct_dgram_socket_open(cfg->addr, port, shared);
+        duct_sock_t fd = duct_dgram_listener_socket_open(cfg->addr, port, shared,
+                                                         cfg->protos, cfg->n_protos);
         if (fd == duct_sock_bad)
             return rc_fatal;
         return s_listener_register(route, cfg, fd, x_udp, *port, shared, out, nullptr);
@@ -515,22 +593,44 @@ duct_result_t duct_listener_route_close(duct_listener_route_t *route, duct_sock_
 {
     duct_do_if(fd == duct_sock_bad, return rc_invalid_arg);
 
-    auto reg = s_reg_find(route->regs, fd);
+    unsigned io_id = 0u;
+    uint64_t gen = 0u;
+    auto reg = s_reg_find(route->regs, fd, &io_id, &gen);
     duct_do_if(!reg, return rc_invalid_arg);
-    auto io_id = reg->io_id;
 
     duct_auto_del auto sync = duct_new(duct_listener_sync_t);
     duct_do_if(!sync, return rc_no_memory);
-    if (!duct_io_post_listener_close(io_id, fd, sync))
+    if (!duct_io_post_listener_close(io_id, fd, gen, sync))
         return rc_fatal;
-    /* Post landed: the fd's fate is now the io thread's business, and the
-     * OS cannot hand this exact fd number to a new socket before that
-     * thread's own close runs — freeing the slot now, not after
-     * confirmation, cannot collide with a later bind, and avoids leaving a
-     * stale entry behind on rc_timeout below. */
-    duct_atomic_store(&reg->fd, duct_sock_bad, release);
+    s_reg_retire_slot(reg, gen);
 
-    bool ok;
-    bool signaled = s_sync_finish(sync, &ok);
-    return signaled ? (ok ? rc_ok : rc_invalid_arg) : rc_timeout;
+    return s_sync_wait_result(sync);
+}
+
+duct_result_t duct_listener_route_protos_set(duct_listener_route_t *route, duct_sock_t fd,
+                                             const duct_proto_t *const *protos, unsigned n)
+{
+    duct_do_if(fd == duct_sock_bad || !protos || n == 0u, return rc_invalid_arg);
+    unsigned n_keyed = 0u;
+    bool valid = s_protos_validate(protos, n, &n_keyed);
+    duct_do_if(!valid, return rc_invalid_arg);
+
+    unsigned io_id = 0u;
+    uint64_t gen = 0u;
+    auto reg = s_reg_find(route->regs, fd, &io_id, &gen);
+    duct_do_if(!reg, return rc_invalid_arg);
+
+    duct_auto_del auto box = s_protos_box_build(protos, n, n_keyed);
+    duct_do_if(!box, return rc_no_memory);
+
+    duct_auto_del auto sync = duct_new(duct_listener_sync_t);
+    duct_do_if(!sync, return rc_no_memory);
+
+    auto posted_box = duct_move(box);
+    if (!duct_io_post_listener_protos(io_id, fd, gen, posted_box, sync)) {
+        duct_del(posted_box);
+        return rc_fatal;
+    }
+
+    return s_sync_wait_result(sync);
 }

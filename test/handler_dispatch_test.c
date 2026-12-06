@@ -404,6 +404,7 @@ static void s_fixture_fini(s_fixture_t *f)
     /* Cancel live handlers while TLS worker is still set so
      * duct_stream_cancel can reach the coro runtime. */
     duct_session_streams_destroy(f->s);
+    s_retry_clear(&f->w);
     duct_timers_destroy(&f->w.timers);
     s_this_worker = nullptr;
     auto cp = (&f->w.coop);
@@ -1160,7 +1161,7 @@ static size_t s_fake_engine_seal_size([[maybe_unused]] duct_seal_engine_t *e, si
 
 static void s_fake_engine_seal([[maybe_unused]] duct_seal_engine_t *e,
                                [[maybe_unused]] const duct_view_u8 *spans,
-                               [[maybe_unused]] size_t n, [[maybe_unused]] void *dst) {}
+                               [[maybe_unused]] size_t n, [[maybe_unused]] duct_view_u8 dst) {}
 
 /** @brief T19 only: records that duct_worker_tls_ensure_started actually
  *  reached the engine, and with which codec — never calls ctx->tx_append
@@ -2371,93 +2372,36 @@ static void test_dgram_out_stages_into_a_send_slot(void)
     duct_listener_t lst = {};
     lst.dgram_tx_outbox = duct_vmq_mpsc_create(1u, caps, 0u);
     assert(lst.dgram_tx_outbox);
-    bool made = duct_listener_tx_slots_new(&lst, 128u, 8u);
-    assert(made);
-    auto pools = lst.tx_slots;
     duct_peer_t peer = { .family = AF_INET, .port = 4242u, .addr.v4 = { 10u, 0u, 0u, 7u } };
     auto ln = duct_mpsc_lane(lst.dgram_tx_outbox, f.w.worker_id);
     dgram_out_t o;
     duct_vmq_push_rc_t rc;
 
-    /* Nothing is in circulation until the first take grows the first chunk. */
-    assert(duct_atomic_load(&pools[0].live, relaxed) == 0u);
-    assert(s_dgram_out_open(&lst, &peer, nullptr, 1000u, &o, &rc));
-    assert(duct_atomic_load(&pools[0].live, relaxed) == 1u);
-    assert(o.pools == pools && o.ref != treiber_empty && !(o.ref & duct_x_slot_ref_large));
-    assert(o.span.size == duct_x_slot_cap(&pools[0]) && o.entry->staged.slot == o.ref);
-    assert(o.span.size >= duct_pmtu_path_default);
-    memset(o.span.data, 0x37, 1000u);
-    s_dgram_out_publish(&o, 1000u);
-    auto pos = duct_vmq_drain_begin(&ln);
-    auto hdr = duct_vmq_drain_peek(&ln, &pos);
-    assert(hdr);
-    auto entry = (const duct_dgram_tx_entry_t *)hdr->payload;
-    assert(entry->staged.len == 1000u && entry->staged.slot == o.ref
-           && entry->peer.port == 4242u);
-    assert(((const uint8_t *)duct_x_slot_span(pools, entry->staged.slot).data)[999] == 0x37u);
-    assert(pos.step <= vmq_msg_aligned(sizeof *entry) + 8u);
-    pos.head += pos.step;
-    duct_vmq_commit_head(&ln, pos.gen, pos.head);
-    duct_x_slot_put(pools, o.ref);
-
-    /* A size past the large class is refused for good; one past the small class
-     * takes the large pool, which is still ungrown and so not yet dry. */
-    assert(!s_dgram_out_open(&lst, &peer, nullptr, duct_x_slot_cap(&pools[1]) + 1u, &o, &rc)
-           && rc == vmq_push_too_large);
-    assert(s_dgram_out_fits(&lst, 9000u));
-    assert(duct_atomic_load(&pools[1].live, relaxed) == 0u);
-
-    /* The small class grows chunk by chunk to its ceiling, then runs dry. */
-    uint32_t n_small = (uint32_t)duct_len(pools[0].slots);
-    auto held = duct_at(duct_new(uint32_t, n_small));
-    assert(held);
-    for (uint32_t i = 0u; i < n_small; ++i) {
-        held[i] = duct_x_slot_take(pools, 100u);
-        assert(held[i] != treiber_empty);
-    }
-    assert(duct_atomic_load(&pools[0].live, relaxed) == pools[0].n_chunks);
-    assert(!s_dgram_out_fits(&lst, 100u));
-    assert(!s_dgram_out_open(&lst, &peer, nullptr, 100u, &o, &rc) && rc == vmq_push_full);
-    assert(duct_vmq_ack_waiter(ln.ctrl));
-    duct_x_slot_put(pools, held[0]);
-    assert(s_dgram_out_open(&lst, &peer, nullptr, 100u, &o, &rc));
-    assert(o.ref == held[0]);
-    s_dgram_out_abort(&o);
-    assert(duct_x_slot_take(pools, 100u) == held[0]);
-    for (uint32_t i = 0u; i < n_small; ++i)
-        duct_x_slot_put(pools, held[i]);
-    duct_del(held);
-
-    lst.tx_slots = nullptr;
-    assert(s_dgram_out_open(&lst, &peer, nullptr, 300u, &o, &rc));
-    assert(!o.pools);
+    assert(s_dgram_out_open(&lst, &peer, nullptr, &o, &rc));
     /* The descriptor form: the entry carries { hdr[16], span } flat and the
      * payload stays where its author built it — no bytes copy into the lane. */
     auto block = duct_at(duct_new(uint8_t, 300u));
     assert(block);
     memset(block, 0x11, 300u);
-    duct_worker_dgram_batch_entry_t de = {
-        .peer = peer,
-        .span = duct_span_of_ptr(block, 0u, 300u),
-    };
-    duct_span_meta_set(&de.span, 4u, false);
-    memcpy(de.hdr, "\x00\x01\x02\x03", 4u);
-    s_dgram_out_desc(&o, &de);
-    s_dgram_out_publish(&o, 300u);
-    pos = duct_vmq_drain_begin(&ln);
-    hdr = duct_vmq_drain_peek(&ln, &pos);
+    uint8_t hdr_bytes[wire_tx_hdr_max] = { 0x00u, 0x01u, 0x02u, 0x03u };
+    duct_span_t dspan = duct_span_of_ptr(block, 0u, 300u);
+    duct_span_meta_set(&dspan, 4u, false);
+    s_dgram_out_desc(&o, hdr_bytes, &dspan);
+    s_dgram_out_publish(&o);
+    auto pos = duct_vmq_drain_begin(&ln);
+    auto hdr = duct_vmq_drain_peek(&ln, &pos);
     assert(hdr);
-    entry = (const duct_dgram_tx_entry_t *)hdr->payload;
-    auto espan = (const duct_span_t *)(const void *)(entry->desc + dgram_tx_desc_half);
+    auto entry = (const duct_dgram_tx_entry_t *)hdr->payload;
+    duct_span_t espan;
+    memcpy(&espan, entry->desc + dgram_tx_desc_half, sizeof espan);
     assert(entry->peer.port == 4242u);
-    assert(duct_span_base(espan) == block && duct_span_len(espan) == 300u
-           && duct_span_hdr_len(espan) == 4u);
-    assert(memcmp(entry->desc, de.hdr, 4u) == 0);
-    assert(((const uint8_t *)duct_span_base(espan))[299] == 0x11u);
-    assert(s_dgram_out_fits(&lst, 300u));
+    assert(duct_span_base(&espan) == block && duct_span_len(&espan) == 300u
+           && duct_span_hdr_len(&espan) == 4u);
+    assert(memcmp(entry->desc, hdr_bytes, 4u) == 0);
+    assert(((const uint8_t *)duct_span_base(&espan))[299] == 0x11u);
+    assert(s_dgram_out_fits(&lst));
     duct_del(block);
 
-    duct_listener_tx_slots_free(pools);
     duct_vmq_mpsc_del((duct_vmq_mpsc_t *)lst.dgram_tx_outbox);
     s_fixture_fini(&f);
     printf("  dgram_out_stages_into_a_send_slot OK\n");
@@ -2761,7 +2705,7 @@ static void test_conn_lost_settles_the_owed_fence(void)
     assert(next);
     auto second = s_join_second_leg(&f);
 
-    f.s->switch_next = next;
+    assert(duct_proto_switch(f.s, next, nullptr) == rc_ok);
     f.s->switch_stage = switch_fencing;
     f.s->switch_pending = 2u;
     duct_atomic_store(&f.conn->wire_rebind_next, next, relaxed);
@@ -2800,7 +2744,7 @@ static void test_conn_lost_settles_only_an_owed_fence(void)
     assert(next);
     auto second = s_join_second_leg(&f);
 
-    f.s->switch_next = next;
+    assert(duct_proto_switch(f.s, next, nullptr) == rc_ok);
     f.s->switch_stage = switch_fencing;
     f.s->switch_pending = 2u;
     assert(!duct_atomic_load(&f.conn->wire_rebind_next, relaxed));
@@ -2812,6 +2756,7 @@ static void test_conn_lost_settles_only_an_owed_fence(void)
     f.s->switch_next = nullptr;
     f.s->switch_stage = switch_none;
     f.s->switch_pending = 0u;
+    duct_proto_release(next);
     s_drop_second_leg(&f, second);
     s_fixture_fini(&f);
     duct_proto_destroy(next);
@@ -2835,6 +2780,7 @@ static void test_wire_rebind_posts_no_fence_once_closing(void)
     duct_wfq_route_t route = { .wfq = wfq, .n_workers = 1u, .n_io = 1u, .thread_id = 0u };
     auto ln = duct_mpsc_lane(wfq, duct_wfq_pri_lane(wfq_pri_norm, 0u, 1u, 0u, 1u));
 
+    assert(duct_proto_hold_root(next));
     duct_atomic_store(&f.conn->wire_rebind_next, next, relaxed);
     duct_conn_phase_t pre;
     duct_discard duct_conn_close_claim(f.conn, &pre);
@@ -2853,6 +2799,8 @@ static void test_wire_rebind_posts_no_fence_once_closing(void)
     assert(!duct_atomic_load(&f.conn->wire_rebind_next, relaxed));
 
     duct_vmq_mpsc_del(wfq);
+    duct_conn_discard(f.conn);
+    duct_proto_release(next);
     s_fixture_fini(&f);
     duct_proto_destroy(next);
     printf("  wire_rebind_posts_no_fence_once_closing OK\n");
@@ -3535,7 +3483,7 @@ static void test_engine_egress_park_is_bounded_and_ordered(void)
     auto next = s_make_proto_sl();
     assert(next);
     f.proto->cfg.wire = next->cfg.wire = wire;
-    f.s->switch_next = next;
+    assert(duct_proto_switch(f.s, next, nullptr) == rc_ok);
     s_response_switch(f.s);
     assert(f.s->proto == f.proto && f.s->switch_next == next
            && f.s->switch_stage == switch_parked_tx);

@@ -10,7 +10,7 @@
  *  thread's whole wait set shared by listeners, pre_conns and conns; slot 0
  *  is the cross-thread wake event, slot 1 the RIO completion queue's notify
  *  event once RIO resolves available; @ref duct_events_watch fails past the
- *  cap. Low-fanout deployments only (e.g. client-side apps).
+ *  cap.
  *
  *  A RIO-active @c x_udp_shared listener never reaches this reactor's
  *  WSAEventSelect path at all: its RX and TX complete through the RIO
@@ -30,18 +30,19 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
-/** @brief I/O thread's whole wait set — a hard OS ceiling on
- *  @c WaitForMultipleObjects's handle count, not tunable;
- *  independent of @c duct_runtime_max_conns.
+/** @brief Capacity of one thread's wait set.
+ *  @c WaitForMultipleObjects accepts at most @c WSA_MAXIMUM_WAIT_EVENTS handles.
+ *  The cap does not follow @c duct_runtime_max_conns.
  */
 static constexpr unsigned events_max_handles = WSA_MAXIMUM_WAIT_EVENTS;
 
-/** @brief Slots the wait set never hands to watches: the wake event's own
- *  slot, the RIO completion's, and the headroom the wait's other consumers
- *  keep. Registrations guard against the ceiling less this reserve. */
+/** @brief Slots kept out of @c duct_events_watch.
+ *  Slot 0 is the wake event. One slot is the RIO completion queue. The rest
+ *  of the reserve is headroom. A watch stops at @c events_watch_ceiling.
+ */
 static constexpr unsigned events_wsa_reserve = 8u;
 
-/** @brief The highest slot index a watch or a promote may take. */
+/** @brief Highest slot index @c duct_events_watch and promote may take. */
 static constexpr unsigned events_watch_ceiling = events_max_handles - events_wsa_reserve;
 
 /** @brief RIO extension function table, @c nullptr where RIO is off.
@@ -86,7 +87,7 @@ typedef struct probe_park {
  *  Removal swap-compacts with the last live entry.
  */
 typedef struct duct_events_env {
-    void (*cancel_io)(duct_sock_t fd);
+    void (*cancel_io)(duct_events_env_t *env, duct_sock_t fd);
     HANDLE handles[events_max_handles];
     duct_events_slot slots[events_max_handles];
     unsigned n_entries;
@@ -115,14 +116,14 @@ static void s_events_ctor(void)
     s_rio = duct_rio_resolve();
 }
 
-bool duct_events_rio_available(void)
+duct_result_t duct_events_rio_available(void)
 {
-    return s_rio != nullptr;
+    return s_rio != nullptr ? rc_ok : rc_not_supported;
 }
 
-bool duct_events_dgram_shared_rio_capable(void)
+duct_result_t duct_events_dgram_shared_rio_capable(void)
 {
-    return s_rio != nullptr;
+    return s_rio != nullptr ? rc_ok : rc_not_supported;
 }
 
 duct_events_env_t *duct_events_init(void)
@@ -164,7 +165,7 @@ duct_events_env_t *duct_events_init(void)
     return duct_move(env);
 }
 
-void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_sock_t fd)
+void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_events_env_t *env, duct_sock_t fd)
 {
     return env->cancel_io;
 }
@@ -174,15 +175,10 @@ bool duct_events_rio_cq_ready(duct_events_env_t *env)
     return env->rio_cq != nullptr;
 }
 
-/** @brief Settle @p env's outstanding RIO receives before teardown proceeds
- *  without them.
- *  Repeats @ref duct_rio_cq_flush, waiting on the completion queue's own
- *  event between passes: a posted receive only aborts into a completion once
- *  its socket is closed, which @ref duct_events_fini does just before calling
- *  this.
- *
- *  @todo 500ms is expected to be enough, but maybe better to use a
- *  strict overall completion counter instead.
+/** @brief Drain @p env's posted RIO receives before teardown continues.
+ *  @c duct_events_fini closes the sockets first, which turns a posted receive
+ *  into a completion. When @p owed is true, each pass calls @c duct_rio_cq_flush
+ *  and waits on the queue event. The wait ends after 500 ms.
  */
 static void s_drain_rio_completions(duct_events_env_t *env, bool owed)
 {
@@ -241,19 +237,23 @@ static void s_read_interest(duct_events_slot *slot, long event, bool want)
     slot->interest = bits;
 }
 
-/** @brief Name the WSAEventSelect read event of @p listener's socket: @c FD_READ for a datagram
- *  listener, @c FD_ACCEPT for any other. */
+/** @brief Read-event bit of @p listener's socket.
+ *  @retval FD_READ    @p listener is a datagram socket.
+ *  @retval FD_ACCEPT  Any other listener.
+ */
 static inline long s_listener_read_event(const duct_listener_t *listener)
 {
     return listener->xport_type == x_udp ? FD_READ : FD_ACCEPT;
 }
 
-/** @brief Remove slot @p i from @p env, moving the last slot into its place.
- *  A moved socket slot is handed to duct_io_on_relocate; a device slot is found by its
- *  handle and needs none. A set that was full sets the event of each stream listener whose
- *  interest holds FD_ACCEPT, which a held one's lacks: a client queued while the set was full
- *  had its FD_ACCEPT enumerated with no accept, which no WSAEventSelect records again, and the
- *  dispatch's accept takes it. */
+/** @brief Remove slot @p i, moving the last live slot into its place.
+ *  A moved socket slot is reported through @c duct_io_on_relocate. A device
+ *  slot is found by its handle and is not relocated.
+ *  When the set was full, each stream listener whose interest includes
+ *  @c FD_ACCEPT is signaled. A client queued while the set was full had
+ *  @c FD_ACCEPT enumerated without an accept, and @c WSAEventSelect does not
+ *  record the @c FD_ACCEPT edge again. The following accept takes the queued client.
+ */
 static void s_slot_drop(duct_events_env_t *env, unsigned i)
 {
     unsigned last = --env->n_entries;
@@ -263,7 +263,7 @@ static void s_slot_drop(duct_events_env_t *env, unsigned i)
         env->probe_slot = i;
     if (i != last && env->slots[i].fd != duct_sock_bad)
         duct_io_on_relocate(env->slots[i].kind, env->slots[i].tag, &env->slots[i]);
-    if (last != events_max_handles - 1u)
+    if (last != events_watch_ceiling - 1u)
         return;
     for (unsigned k = 1u; k < env->n_entries; ++k) {
         auto slot = &env->slots[k];
@@ -319,8 +319,8 @@ void duct_events_drive_tx(void *tag)
     duct_io_tx_done(tag, rc);
 }
 
-/** @brief Find @p fd's live slot in @p env.
- *  @return UINT_MAX if not registered.
+/** @brief Index of @p fd in @p env.
+ *  @return The slot index. @c UINT_MAX when @p fd is not registered.
  */
 static inline unsigned s_find_slot(duct_events_env_t *env, duct_sock_t fd)
 {
@@ -330,11 +330,10 @@ static inline unsigned s_find_slot(duct_events_env_t *env, duct_sock_t fd)
     return UINT_MAX;
 }
 
-/** @brief Resolve @p fd's slot.
- *  Prefers the direct pointer @ref duct_io_on_relocate cached in
- *  @p io_priv, falls back to @ref s_find_slot.
- *  @note @c UINT_MAX is a legitimate return value, @b not enforced:
- *  @ref duct_events_unwatch tolerates @p fd it never registered.
+/** @brief Slot of @p fd, from @p io_priv when it still names @p fd.
+ *  Otherwise the slot is found by scanning the handle array.
+ *  @return The slot index. @c UINT_MAX when @p fd was never registered.
+ *  @note @c duct_events_unwatch accepts an unregistered @p fd.
  */
 static inline unsigned
 s_slot_lookup(duct_events_env_t *env, duct_sock_t fd, void *io_priv)
@@ -346,9 +345,10 @@ s_slot_lookup(duct_events_env_t *env, duct_sock_t fd, void *io_priv)
 
 /** @brief Set up @p ctx's RIO RX ring, request queue, and, when the
  *  listener has a TX outbox, its TX pool.
- *  Self-cleaning: a later step's failure frees whatever an earlier one
- *  already allocated. Called once, from @ref s_listener_create_rio, before
- *  the first post.
+ *  A later step's failure frees what an earlier step allocated. Called once,
+ *  from @c s_listener_create_rio, before the first post.
+ *  @return true when the receive ring is armed. A listener with a TX outbox
+ *          also has its TX pool.
  */
 static bool s_rio_dgram_init(duct_events_env_t *env, listener_ctx_t *ctx)
 {
@@ -356,31 +356,36 @@ static bool s_rio_dgram_init(duct_events_env_t *env, listener_ctx_t *ctx)
     duct_do_if(!ring, return false);
     ctx->rio_rx = ring;
 
+    bool has_tx = ctx->listener->dgram_tx_outbox != nullptr;
+    if (has_tx && !duct_rio_tx_create(s_rio, ctx->listener))
+        goto fail_rx;
+
     unsigned depth = duct_rio_rx_depth(ring);
     DWORD need = depth + duct_rio_tx_depth;
     /* Must match RIOCreateRequestQueue's own MaxOutstandingReceive +
      * MaxOutstandingSend below -- duct_rio_cq_ensure trusts need to
      * already reflect what that call is about to spend. */
     bool sized = duct_rio_cq_ensure(s_rio,env->rio_cq, &env->rio_cq_depth, &env->rio_cq_used, need);
-    duct_do_if(!sized, goto fail);
+    duct_do_if(!sized, goto fail_tx);
     RIO_RQ rq = s_rio->RIOCreateRequestQueue(ctx->listener->listen_fd,
         depth, 1u, duct_rio_tx_depth, 1u, env->rio_cq, env->rio_cq, ctx);
-    duct_do_if(!rq, goto fail);
+    duct_do_if(!rq, goto fail_tx);
     duct_rio_rx_arm(ring, rq);
-    duct_do_if(!ctx->listener->dgram_tx_outbox, return true);
-    bool ok = duct_rio_tx_create(s_rio, rq, ctx->listener);
-    duct_do_if(!ok, goto fail);
+    if (has_tx)
+        duct_rio_tx_arm(ctx->listener, rq);
     return true;
-fail:
+fail_tx:
+    if (has_tx)
+        duct_rio_tx_free(ctx->listener);
+fail_rx:
     duct_rio_rx_destroy(s_rio,ring);
     ctx->rio_rx = nullptr;
     return false;
 }
 
-/** @brief Allocate @p listener's RIO ctx, set it up and arm its first
- *  receive. Called only once the caller has already decided @p listener
- *  qualifies for RIO; links the ctx onto @p env's rio_listeners list on
- *  success.
+/** @brief Allocate @p listener's RIO context, set it up and arm its first receive.
+ *  The caller has already decided @p listener qualifies for RIO.
+ *  @return true when the context is linked on @p env's @c rio_listeners.
  */
 static bool s_listener_create_rio(duct_events_env_t *env, duct_listener_t *listener)
 {
@@ -466,12 +471,12 @@ bool duct_events_watch(duct_events_env_t *env, duct_sock_t fd,
     duct_do_if(fd == duct_sock_bad, return false);
     if (kind == io_tag_listener) {
         auto listener = (duct_listener_t *)tag_ptr;
-        if (listener->xport_type == x_udp && listener->dgram_tx_outbox && s_rio)
-            /* Never reaches WSACreateEvent/WSAEventSelect below -- the RIO
-             * completion queue dispatches this listener's RX and TX
-             * instead, so it costs this env none of its events_max_handles
-             * budget. */
-            return s_listener_create_rio(env, listener);
+        if (listener->xport_type == x_udp && listener->dgram_tx_outbox
+            && s_rio && duct_rio_listener_ok(listener)) {
+            if (s_listener_create_rio(env, listener))
+                return true;
+            listener->flags = duct_and(listener->flags, duct_not(fl_listener_async_outbox));
+        }
     }
     if (kind == io_tag_pre_conn && ((duct_pre_conn_t *)tag_ptr)->kind == pre_conn_probe)
         return s_probe_park_watch(env, fd, tag_ptr);
@@ -558,10 +563,10 @@ void duct_events_unwatch(duct_events_env_t *env, duct_sock_t fd, void *rx_io_pri
     s_slot_drop(env, i);
 }
 
-/** @brief Index of the device slot watching @p handle, @c UINT_MAX if none.
- *  Skips slot 0 and matches on @c fd == @c duct_sock_bad, which the wake and
- *  RIO-CQ slots also carry — their @c watched_handle stays null, so a real
- *  device handle never collides with them.
+/** @brief Index of the device slot watching @p handle.
+ *  Slots 0 and the RIO completion-queue slot also have @c fd @c duct_sock_bad.
+ *  Their @c watched_handle is null, so a device handle does not match them.
+ *  @return The slot index. @c UINT_MAX when no device watches @p handle.
  */
 static unsigned s_device_slot(duct_events_env_t *env, const void *handle)
 {
@@ -669,32 +674,27 @@ void duct_events_listener_rx_interest(duct_events_env_t *env, duct_listener_t *l
         duct_discard SetEvent(env->slots[i].handle);
 }
 
-bool duct_events_dgram_tx_pool_alloc(duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_pool_alloc(duct_listener_t *listener)
 {
-    if (!listener->dgram_tx_outbox || !s_rio)
-        return true;
-    return duct_listener_tx_slots_new(listener, sizeof(struct sockaddr_storage), duct_rio_tx_depth);
+    if (listener->dgram_tx_outbox && s_rio && duct_rio_listener_ok(listener))
+        listener->flags = duct_or(listener->flags, fl_listener_async_outbox);
+    return rc_ok;
 }
 
 void duct_events_dgram_tx_pool_free(duct_listener_t *listener)
 {
-    if (listener->dgram_tx_rio) {
+    listener->flags = duct_and(listener->flags, duct_not(fl_listener_async_outbox));
+    if (listener->dgram_tx_reg)
         duct_rio_tx_free(listener);
-        return;
-    }
-    auto pools = listener->tx_slots;
-    listener->tx_slots = nullptr;
-    duct_do_if(!pools, return);
-    duct_listener_tx_slots_free(pools);
 }
 
-bool duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
-                               duct_listener_t *listener)
+duct_result_t duct_events_dgram_tx_kick([[maybe_unused]] duct_events_env_t *env,
+                                        duct_listener_t *listener)
 {
-    if (!listener->dgram_tx_rio)
-        return false;
+    if (!listener->dgram_tx_reg)
+        return rc_not_supported;
     duct_rio_tx_drain(s_rio,listener);
-    return true;
+    return rc_ok;
 }
 
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
@@ -702,19 +702,31 @@ duct_x_slot_hooks_t duct_events_x_slot_hooks(void)
     return s_rio ? duct_rio_slot_hooks(s_rio) : (duct_x_slot_hooks_t){};
 }
 
-/** @brief Accept from @p listener until its queue is empty, an accept fails, @p env has no room,
- *  a pace holds it or a want of descriptors parks it.
- *  Dispatches each via @ref duct_io_on_accept, which starts that pace; @ref duct_io_accept
- *  parks the listener. A conn accepted past the
- *  wait set is one @ref duct_events_watch refuses, so a full @p env leaves the queue alone until
- *  @ref s_slot_drop frees a slot and wakes the listener.
+duct_result_t duct_events_dgram_sock_registered(const struct duct_proto *const *protos, unsigned n)
+{
+    return s_rio && duct_rio_protos_ok(protos, n) ? rc_ok : rc_not_supported;
+}
+
+duct_result_t duct_events_dgram_reply(const duct_listener_t *listener,
+                                      const duct_peer_t *peer, duct_view_u8 payload)
+{
+    if (!listener->dgram_tx_reg)
+        return rc_not_supported;
+    return duct_rio_tx_send(listener, peer, payload) ? rc_ok : rc_again;
+}
+
+/** @brief Accept from @p listener while it is not held, @p env is under
+ *  @c events_watch_ceiling, and @c duct_io_accept returns @c rc_ok.
+ *  Each accepted descriptor is passed to @c duct_io_on_accept.
+ *  A full @p env leaves the accept queue in place until @c s_slot_drop frees a
+ *  slot and wakes the listener.
  */
 static inline void s_handle_accept(duct_events_env_t *env,
                                    duct_listener_t *listener)
 {
     duct_sock_t fd;
     struct sockaddr_storage addr;
-    while (!duct_listener_held(listener) && env->n_entries < events_max_handles
+    while (!duct_listener_held(listener) && env->n_entries < events_watch_ceiling
            && duct_io_accept(listener, &fd, &addr) == rc_ok) {
         auto peer = duct_io_peer_from_sockaddr((struct sockaddr *)&addr);
         duct_io_on_accept(listener, fd, &peer);
@@ -722,22 +734,19 @@ static inline void s_handle_accept(duct_events_env_t *env,
 }
 
 
-/** @brief Check if @p w is a signaled-index result of @c WaitForMultipleObjects;
- *  @c WAIT_TIMEOUT / @c WAIT_FAILED exceed @p count, so the range tells them apart.
+/** @brief Test @p w against the range given to @c WaitForMultipleObjects.
+ *  @c WAIT_TIMEOUT and @c WAIT_FAILED are not below @p count.
+ *  @return true when @p w < @p count.
  */
 static inline bool s_wait_signaled(DWORD w, unsigned count)
 {
     return w < count;
 }
  
-/** @brief One zero-timeout signaled-handle lookup scanning [base, n) and
- *  [0, base) — the two-segment shape needed because @c WaitForMultipleObjects
- *  reports the lowest signaled index of whatever range it is given.
- *  The run loop advances @p base past whatever this returns, so a hot
- *  low-index handle cannot starve a hot high one.
-*
- *  @return absolute signaled slot index;
- *          @c UINT_MAX if nothing is signaled.
+/** @brief One zero-timeout signaled-handle lookup.
+ *  The scan is [@p base, n) and then [0, @p base). @c WaitForMultipleObjects
+ *  reports the lowest signaled index of the range it is given.
+ *  @return The slot index. @c UINT_MAX when nothing is signaled.
  */
 static inline unsigned s_wait_one(duct_events_env_t *env, unsigned base)
 {

@@ -14,6 +14,8 @@
 #include "duct_dgram_rec.h"
 #include "duct_xport.h"
 #include "duct_worker.h"
+#include "duct_log.h"
+#include "duct_proto.h"
 #include "duct_relay.h"
 #include "duct_host.h"
 #include "duct_listener.h"
@@ -87,18 +89,24 @@ static void s_engine_halt_threads(void)
     duct_io_join();
     duct_worker_module_request_shutdown();
     duct_worker_module_join();
+    duct_log_engine_set(nullptr);
 }
 
 /** @brief Set the stop request and wake every waiter.
- *  An atomic store and a futex wake, which a signal handler may run.
+ *  An atomic store and a futex wake, which a signal handler may run: the
+ *  store must stay out of the sanitizer runtime, whose interceptors are not
+ *  reentrant from a handler, so under ThreadSanitizer this compiles plain.
  */
-static void s_request_stop(void)
+duct_no_tsan static void s_request_stop(void)
 {
     duct_atomic_store(&s_stop_requested, 1u, release);
     duct_futex_wake(&s_stop_requested, duct_futex_wake_all);
 }
 
-void duct_on_stop_signal(void)
+/** @brief Entry the OS stop handlers call; runs in signal context.
+ *  @see s_request_stop for why this path carries no sanitizer instrumentation.
+ */
+duct_no_tsan void duct_on_stop_signal(void)
 {
     s_request_stop();
 }
@@ -268,8 +276,11 @@ duct_engine_t *duct_engine_launch(const duct_engine_cfg_t *cfg)
     atomic_init(&e->wait_inflight, 0u);
     atomic_init(&e->stats, nullptr);
     duct_atomic_store(&s_stop_requested, 0u, release);
-    for (unsigned i = 0u; i < duct_runtime_max_listeners; ++i)
+    for (unsigned i = 0u; i < duct_runtime_max_listeners; ++i) {
         atomic_init(&e->listener_regs[i].fd, duct_sock_bad);
+        atomic_init(&e->listener_regs[i].io_id, 0u);
+        atomic_init(&e->listener_regs[i].gen, 0u);
+    }
     e->n_io = cfg->io_threads;
     e->n_workers = cfg->workers;
     duct_host_init(&cfg->host);
@@ -296,6 +307,9 @@ duct_engine_t *duct_engine_launch(const duct_engine_cfg_t *cfg)
     if (!duct_worker_module_init(e->n_workers, e->n_io, e->wfq,
                                  cfg->seal_key_lifetime_ms))
         goto fail;
+
+    duct_log_color_init();
+    duct_log_engine_set(duct_worker_log_handoff());
 
     duct_atomic_store(&e->state, engine_state_running, release);
     if (!duct_io_start_threads() || !duct_worker_module_start_threads()) {
@@ -425,6 +439,20 @@ duct_result_t duct_listener_close(duct_engine_t *e, duct_sock_t fd)
     duct_do_if(!e, return rc_invalid_arg);
     duct_listener_route_t route = { .regs = e->listener_regs };
     return duct_listener_route_close(&route, fd);
+}
+
+duct_result_t duct_listener_protos_set(duct_engine_t *e, duct_sock_t fd,
+                                       const duct_proto_t *const *protos, unsigned n)
+{
+    duct_do_if(!e || !protos || n == 0u || fd == duct_sock_bad, return rc_invalid_arg);
+    bool on_engine = duct_worker_self() != conn_worker_none || duct_io_is_self();
+    duct_do_if(on_engine, return rc_invalid_order);
+    bool acquired = s_sync_inflight_acquire(e);
+    duct_do_if(!acquired, return rc_invalid_order);
+    duct_listener_route_t route = { .regs = e->listener_regs };
+    duct_result_t rc = duct_listener_route_protos_set(&route, fd, protos, n);
+    s_sync_inflight_release(e);
+    return rc;
 }
 
 /** @brief Trampoline that closes a session from an invoke.
@@ -625,9 +653,15 @@ duct_result_t duct_io_connect_worker(duct_engine_t *e, const char *addr, duct_pr
         return rc_invalid_arg;
     if (duct_atomic_load(&e->state, acquire) != engine_state_running)
         return rc_invalid_order;
+    if (!duct_proto_hold_root(proto))
+        return rc_invalid_order;
     unsigned io_id = duct_atomic_fetch(add, &e->connect_rr, 1u, relaxed)
                    % e->n_io;
-    return duct_connect_start(io_id, addr, &seed, duct_proto_cfg_of(proto)->connect_timeout_ms);
+    duct_result_t rc = duct_connect_start(io_id, addr, &seed,
+                                          duct_proto_cfg_of(proto)->connect_timeout_ms);
+    if (rc != rc_ok)
+        duct_proto_release(proto);
+    return rc;
 }
 
 /** @brief Judge an attach over a packet fd: @c rc_ok, or the refusal the entry returns. */
@@ -649,8 +683,15 @@ duct_result_t duct_io_attach_packet_fd(duct_engine_t *e, duct_sock_t fd, duct_pr
         duct_sock_close(fd);
         return refusal;
     }
+    if (!duct_proto_hold_root(proto)) {
+        duct_sock_close(fd);
+        return rc_invalid_order;
+    }
     unsigned io_id = duct_atomic_fetch(add, &e->connect_rr, 1u, relaxed) % e->n_io;
-    return duct_io_post_open_packet_fd(io_id, fd, proto, user_ctx) ? rc_ok : rc_no_memory;
+    if (duct_io_post_open_packet_fd(io_id, fd, proto, user_ctx))
+        return rc_ok;
+    duct_proto_release(proto);
+    return rc_no_memory;
 }
 
 static bool s_pick_worker(duct_engine_t *e, unsigned worker, unsigned *out)
@@ -676,10 +717,15 @@ duct_result_t duct_timer_start(duct_engine_t *e, duct_proto_t *proto, void *user
     duct_do_if(!cfg->on_timer || of, return rc_invalid_arg);
     if (duct_atomic_load(&e->state, acquire) != engine_state_running)
         return rc_invalid_order;
+    if (!duct_proto_hold_root(proto))
+        return rc_invalid_order;
     /* No session ties the timer to a worker, so workers take them in turn. */
     unsigned worker_id = 0u;
     s_pick_worker(e, duct_worker_any, &worker_id);
-    return duct_worker_post_timer_start(worker_id, proto, user_ctx, delay_us, arg);
+    duct_result_t rc = duct_worker_post_timer_start(worker_id, proto, user_ctx, delay_us, arg);
+    if (rc != rc_ok)
+        duct_proto_release(proto);
+    return rc;
 }
 
 duct_result_t duct_worker_post(duct_engine_t *e, unsigned worker,
@@ -717,6 +763,33 @@ duct_result_t duct_proto_post(duct_engine_t *e, unsigned worker,
     return rc;
 }
 
+duct_result_t duct_proto_disable(duct_engine_t *e, duct_proto_t *proto,
+                                 duct_close_reason_t reason,
+                                 duct_proto_off_fn done, void *ctx)
+{
+    duct_do_if(!e || !proto, return rc_invalid_arg);
+    if (!s_sync_inflight_acquire(e))
+        return rc_invalid_order;
+    bool entered = false;
+    duct_result_t rc = duct_proto_disable_begin(proto, done, ctx, &entered);
+    if (rc != rc_ok || !entered) {
+        s_sync_inflight_release(e);
+        return rc;
+    }
+    for (unsigned w = 0u; w < e->n_workers; ++w) {
+        duct_proto_hold(proto);
+        duct_result_t post_rc = duct_worker_post_proto_disable(w, proto, reason);
+        if (post_rc != rc_ok) {
+            duct_proto_release(proto);
+            if (rc == rc_ok)
+                rc = post_rc;
+        }
+    }
+    duct_proto_release(proto);
+    s_sync_inflight_release(e);
+    return rc;
+}
+
 bool duct_engine_stats(duct_engine_t *e, duct_rt_stats_t *out)
 {
     duct_do_if(!out, return false);
@@ -732,6 +805,7 @@ bool duct_engine_stats(duct_engine_t *e, duct_rt_stats_t *out)
         out->batch_partial_defer += duct_atomic_load(&st->batch_partial_defer, relaxed);
         out->defer_oom_drop      += duct_atomic_load(&st->defer_oom_drop, relaxed);
         out->commit_internal     += duct_atomic_load(&st->commit_internal, relaxed);
+        out->unseal_refused      += duct_atomic_load(&st->unseal_refused, relaxed);
         out->retry_saved         += duct_atomic_load(&st->retry_saved, relaxed);
         out->fastpath_armed_skip += duct_atomic_load(&st->fastpath_armed_skip, relaxed);
         out->fastpath_eagain     += duct_atomic_load(&st->fastpath_eagain, relaxed);
@@ -810,18 +884,17 @@ bool duct_engine_stats(duct_engine_t *e, duct_rt_stats_t *out)
 void duct_engine_stats_print(duct_engine_t *e, FILE *out, const char *tag)
 {
     duct_do_if(!e || !out || !tag, return);
-    duct_log(out, "%s: conn pool refused=%" PRIu64, tag, duct_conns_refused());
+    duct_log(out, tag, duct_log_lvl_info, "conn pool refused=%" PRIu64, duct_conns_refused());
     duct_rt_stats_t st = {};
     if (!duct_engine_stats(e, &st)) {
-        duct_log(out, "%s: engine stats compiled out", tag);
+        duct_log(out, tag, duct_log_lvl_info, "engine stats compiled out");
         return;
     }
     uint64_t offered = st.dgram_fast_sent + st.dgram_lane_staged,
              taken = st.dgram_rx_slot_route + st.dgram_rx_slot_copy;
-    duct_log(out,
-            "%s: fastpath tx_slow=%.2f%% rx_copy=%.2f%% batch_avg=%.2f"
+    duct_log(out, tag, duct_log_lvl_info,
+            "fastpath tx_slow=%.2f%% rx_copy=%.2f%% batch_avg=%.2f"
             " batch_max=%" PRIu64,
-            tag,
             offered ? 100.0 * (double)st.dgram_lane_staged / (double)offered : 0.0,
             taken ? 100.0 * (double)st.dgram_rx_slot_copy / (double)taken : 0.0,
             st.dgram_tx_batch_calls
@@ -831,19 +904,17 @@ void duct_engine_stats_print(duct_engine_t *e, FILE *out, const char *tag)
             st.dgram_tx_batch_max);
     /* Raw datagram totals of both lanes: what the workers handed over and what
      * the sockets actually took, against the protocol's own volume. */
-    duct_log(out,
-            "%s: dgram sent fast=%" PRIu64 " staged=%" PRIu64 " lane=%" PRIu64
+    duct_log(out, tag, duct_log_lvl_info,
+            "dgram sent fast=%" PRIu64 " staged=%" PRIu64 " lane=%" PRIu64
             " batch_msgs=%" PRIu64 " gso=%" PRIu64 " rx=%" PRIu64 " gro=%" PRIu64,
-            tag,
             st.dgram_fast_sent, st.dgram_lane_staged, st.dgram_lane_sent,
             st.dgram_tx_batch_msgs, st.dgram_tx_gso_dgrams, taken, st.dgram_rx_gro_dgrams);
-    duct_log(out,
-            "%s: offload gso_writes=%" PRIu64 " gso_avg=%.2f"
+    duct_log(out, tag, duct_log_lvl_info,
+            "offload gso_writes=%" PRIu64 " gso_avg=%.2f"
             " gro_reads=%" PRIu64 " gro_avg=%.2f"
             " tso_reads=%" PRIu64 " tso_avg=%.2f"
             " vnet_gro_writes=%" PRIu64 " vnet_gro_avg=%.2f"
             " vnet_gro_single=%" PRIu64,
-            tag,
             st.dgram_tx_gso_writes,
             st.dgram_tx_gso_writes
                 ? (double)st.dgram_tx_gso_dgrams / (double)st.dgram_tx_gso_writes
@@ -861,34 +932,34 @@ void duct_engine_stats_print(duct_engine_t *e, FILE *out, const char *tag)
                 ? (double)st.vnet_tx_gro_pkts / (double)st.vnet_tx_gro_writes
                 : 0.0,
             st.vnet_tx_gro_single);
-    duct_log(out,
-            "%s: train flush full=%" PRIu64 " end=%" PRIu64 " wait=%" PRIu64,
-            tag, st.tx_train_flush_full, st.tx_train_flush_end, st.tx_train_flush_wait);
-    duct_log(out,
-            "%s: tcp writes=%" PRIu64 " eor=%" PRIu64 " cut=%" PRIu64
+    duct_log(out, tag, duct_log_lvl_info,
+            "train flush full=%" PRIu64 " end=%" PRIu64 " wait=%" PRIu64,
+            st.tx_train_flush_full, st.tx_train_flush_end, st.tx_train_flush_wait);
+    duct_log(out, tag, duct_log_lvl_info,
+            "tcp writes=%" PRIu64 " eor=%" PRIu64 " cut=%" PRIu64
             " lowat_reads=%" PRIu64 " lowat_sets=%" PRIu64
             " rcvbuf_reads=%" PRIu64 " rcvbuf_sets=%" PRIu64,
-            tag, st.tcp_writes, st.tcp_eor_writes, st.tcp_cut_writes,
+            st.tcp_writes, st.tcp_eor_writes, st.tcp_cut_writes,
             st.tcp_lowat_reads, st.tcp_lowat_sets, st.tcp_rcvbuf_reads, st.tcp_rcvbuf_sets);
-    duct_log(out,
-            "%s: drops tx=%" PRIu64 " rx=%" PRIu64 " defer_oom=%" PRIu64
-            " vnet_rx=%" PRIu64 " vnet_tx=%" PRIu64,
-            tag, st.dgram_shared_tx_drop, st.dgram_shared_rx_drop,
-            st.defer_oom_drop, st.vnet_rx_drop, st.vnet_tx_drop);
-    duct_log(out,
-            "%s: hop swaps fail=%" PRIu64 " wheel give=%" PRIu64
+    duct_log(out, tag, duct_log_lvl_info,
+            "drops tx=%" PRIu64 " rx=%" PRIu64 " defer_oom=%" PRIu64
+            " unseal_refused=%" PRIu64 " vnet_rx=%" PRIu64 " vnet_tx=%" PRIu64,
+            st.dgram_shared_tx_drop, st.dgram_shared_rx_drop,
+            st.defer_oom_drop, st.unseal_refused, st.vnet_rx_drop, st.vnet_tx_drop);
+    duct_log(out, tag, duct_log_lvl_info,
+            "hop swaps fail=%" PRIu64 " wheel give=%" PRIu64
             " reap=%" PRIu64 " extend=%" PRIu64 " forced=%" PRIu64
             " band taken=%" PRIu64 " stall=%" PRIu64 " drop=%" PRIu64 " error=%" PRIu64,
-            tag, st.dgram_hop_swap_fail, st.dgram_hop_wheel_give,
+            st.dgram_hop_swap_fail, st.dgram_hop_wheel_give,
             st.dgram_hop_wheel_reap, st.dgram_hop_wheel_extend,
             st.dgram_hop_wheel_forced, st.dgram_hop_band_taken,
             st.dgram_hop_band_stall, st.dgram_hop_band_drop,
             st.dgram_hop_band_error);
-    duct_log(out,
-            "%s: backpressure commit_internal=%" PRIu64 " retry_saved=%" PRIu64
+    duct_log(out, tag, duct_log_lvl_info,
+            "backpressure commit_internal=%" PRIu64 " retry_saved=%" PRIu64
             " wfq_full=%" PRIu64 " inter_held=%" PRIu64
             " rx_stall=%" PRIu64 "/%" PRIu64,
-            tag, st.commit_internal, st.retry_saved, st.wfq_push_full,
+            st.commit_internal, st.retry_saved, st.wfq_push_full,
             st.inter_held, st.rx_full_latch, st.rx_resume_post);
 }
 

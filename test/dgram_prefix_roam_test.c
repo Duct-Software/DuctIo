@@ -56,28 +56,24 @@ static atomic_int g_reject_count = 0;
 static _Atomic duct_handle_t g_tok;
 static atomic_bool g_named = false;
 
-static duct_resolve_disposition_t
+static duct_preparse_answer_t
 roam_preparse([[maybe_unused]] void *ctx, [[maybe_unused]] const duct_peer_t *peer,
-              duct_view_u8 peek, duct_handle_t *out_tok,
-              duct_conn_id_t *out_conn_id, [[maybe_unused]] void **out_user_ctx,
-              [[maybe_unused]] size_t *out_lead)
+              duct_view_u8 peek)
 {
     if (peek.size < roam_tag_size) {
         duct_atomic_fetch(add, &g_reject_count, 1, release);
-        return resolve_reject;
+        return (duct_preparse_answer_t){ .disp = resolve_reject };
     }
     if (memcmp(peek.data, roam_zero, roam_tag_size) == 0)
-        return resolve_new;
+        return (duct_preparse_answer_t){ .disp = resolve_new };
     auto tok = duct_atomic_load(&g_tok, acquire);
     if (duct_atomic_load(&g_named, acquire) && tok != handle_null
         && memcmp(peek.data, roam_tag, roam_tag_size) == 0) {
-        *out_tok = tok;
-        *out_conn_id = 0u;
         duct_atomic_fetch(add, &g_join_count, 1, release);
-        return resolve_join;
+        return (duct_preparse_answer_t){ .disp = resolve_join, .tok = tok };
     }
     duct_atomic_fetch(add, &g_reject_count, 1, release);
-    return resolve_reject;
+    return (duct_preparse_answer_t){ .disp = resolve_reject };
 }
 
 static duct_result_t

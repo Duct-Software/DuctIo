@@ -15,6 +15,7 @@
 
 #include "duct_core.h"
 #include "duct_str.h"
+#include "duct_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +33,12 @@ extern "C" {
  *  @return true when every byte is equal, and for an @p n of 0.
  */
 [[nodiscard]] duct_nonnull(1, 2) duct_zero_regs bool duct_ct_equal(const void *a, const void *b, size_t n);
+
+static constexpr size_t duct_hmac_sha256_size = 32u;
+
+/** @brief Compute RFC 2104 HMAC-SHA-256 into @p out (at least @ref duct_hmac_sha256_size bytes). */
+[[nodiscard]] duct_zero_regs bool
+duct_hmac_sha256(duct_view_cu8 key, duct_view_cu8 data, duct_view_u8 out);
 
 #ifdef __cplusplus
 }

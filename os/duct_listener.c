@@ -13,6 +13,7 @@
  */
 
 #include "duct_core.h"
+#include "duct_events.h"
 #include "duct_listener.h"
 #include "duct_xport.h"
 
@@ -20,7 +21,6 @@
     #include <winsock2.h>
     #include <ws2tcpip.h>
     #include <afunix.h>
-    #include "duct_rio.h"
 #else
     #include <arpa/inet.h>
     #include <errno.h>
@@ -98,7 +98,9 @@ static void s_udp_port_draw(struct addrinfo *it)
  *  @return @c duct_sock_bad on failure.
  */
 duct_nonnull(1, 2) static duct_sock_t
-s_bind_socket_open(const char *host, uint16_t *port, duct_bind_kind_t kind)
+s_bind_socket_open(const char *host, uint16_t *port, duct_bind_kind_t kind,
+                   [[maybe_unused]] const duct_proto_t *const *protos,
+                   [[maybe_unused]] unsigned n_protos)
 {
     const char *tag = kind == bind_tcp_listen ? "listener_open" : "dgram_socket_open";
     int socktype = kind == bind_tcp_listen ? SOCK_STREAM : SOCK_DGRAM;
@@ -114,15 +116,16 @@ s_bind_socket_open(const char *host, uint16_t *port, duct_bind_kind_t kind)
                     };
     int rc = getaddrinfo(host, port_buf, &hints, &res);
     if (rc != 0 || !res) {
-        duct_log(stderr, "%s: getaddrinfo(%s:%u) failed: %s",
-                 tag, host, (unsigned)*port, gai_strerror(rc));
+        duct_log(stderr, tag, duct_log_lvl_info, "getaddrinfo(%s:%u) failed: %s",
+                 host, (unsigned)*port, gai_strerror(rc));
         return duct_sock_bad;
     }
     duct_sock_t fd = duct_sock_bad;
     for (auto it = res; it; it = it->ai_next) {
 #ifdef _WIN32
         DWORD wsa_flags = WSA_FLAG_OVERLAPPED
-                        | (kind == bind_udp_shared && duct_events_dgram_shared_rio_capable()
+                        | (kind == bind_udp_shared
+                           && duct_events_dgram_sock_registered(protos, n_protos) == rc_ok
                            ? WSA_FLAG_REGISTERED_IO : 0u);
         fd = WSASocketW(it->ai_family, it->ai_socktype, it->ai_protocol, nullptr, 0, wsa_flags);
 #else
@@ -195,17 +198,20 @@ s_bind_socket_open(const char *host, uint16_t *port, duct_bind_kind_t kind)
 duct_sock_t duct_listener_open(const char *host, uint16_t *port)
 {
     duct_do_if(!host || !*host || !port, return duct_sock_bad);
-    return s_bind_socket_open(host, port, bind_tcp_listen);
+    return s_bind_socket_open(host, port, bind_tcp_listen, nullptr, 0u);
 }
 
-/* SO_REUSEPORT on, so the connected per-peer sockets spun off from this one
- * can bind to the same local address. shared requests WSA_FLAG_REGISTERED_IO
- * where the listener's protocol set includes fl_proto_dgram_shared;
- * s_bind_socket_open makes the actual decision. */
-duct_sock_t duct_dgram_socket_open(const char *host, uint16_t *port, bool shared)
+duct_sock_t duct_dgram_listener_socket_open(const char *host, uint16_t *port, bool shared,
+                                            const duct_proto_t *const *protos, unsigned n_protos)
 {
     duct_do_if(!host || !*host || !port, return duct_sock_bad);
-    return s_bind_socket_open(host, port, shared ? bind_udp_shared : bind_udp_plain);
+    return s_bind_socket_open(host, port, shared ? bind_udp_shared : bind_udp_plain,
+                              protos, n_protos);
+}
+
+duct_sock_t duct_dgram_socket_open(const char *host, uint16_t *port, bool shared)
+{
+    return duct_dgram_listener_socket_open(host, port, shared, nullptr, 0u);
 }
 
 /** @brief What a path holds, probed without following a link. */
@@ -451,13 +457,13 @@ duct_sock_t duct_local_listener_open(const duct_listener_cfg_t *cfg, duct_local_
     assert(duct_local_path_fits(path));
     size_t len = strlen(path);
     if ((cfg->local_mode || cfg->local_group) && !s_local_access_applies) {
-        duct_log(stderr, "%s: a mode or a group does not apply on this platform", s_local_tag);
+        duct_log(stderr, s_local_tag, duct_log_lvl_info, "a mode or a group does not apply on this platform");
         return duct_sock_bad;
     }
     /* The group is resolved before the path is touched: an unknown one leaves a stale socket in place. */
     uint32_t gid = UINT32_MAX;
     if (cfg->local_group && !s_local_group(cfg->local_group, &gid)) {
-        duct_log(stderr, "%s: the group %s is unknown", s_local_tag, cfg->local_group);
+        duct_log(stderr, s_local_tag, duct_log_lvl_info, "the group %s is unknown", cfg->local_group);
         return duct_sock_bad;
     }
     switch (s_local_kind(path)) {
@@ -465,7 +471,7 @@ duct_sock_t duct_local_listener_open(const duct_listener_cfg_t *cfg, duct_local_
         break;
     case local_socket:
         if (s_local_served(path)) {
-            duct_log(stderr, "%s: %s is served by another process", s_local_tag, path);
+            duct_log(stderr, s_local_tag, duct_log_lvl_info, "%s is served by another process", path);
             return duct_sock_bad;
         }
         if (!s_local_remove(path)) {
@@ -474,7 +480,7 @@ duct_sock_t duct_local_listener_open(const duct_listener_cfg_t *cfg, duct_local_
         }
         break;
     case local_other:
-        duct_log(stderr, "%s: %s exists and is no socket, or cannot be examined", s_local_tag, path);
+        duct_log(stderr, s_local_tag, duct_log_lvl_info, "%s exists and is no socket, or cannot be examined", path);
         return duct_sock_bad;
     }
     duct_sock_t fd = s_local_socket();

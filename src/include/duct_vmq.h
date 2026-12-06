@@ -134,6 +134,20 @@ typedef struct duct_vmq_ctrl {
                                       *  it, so sharing this line with head_gen
                                       *  costs no contention.
                                       */
+        uint32_t _Atomic  lane_refs; /**< Fence units held on this lane's
+                                      *  bytes: one arm per staged holder
+                                      *  (a parked static echo, an accepted
+                                      *  tx entry, a RIO op) and one drop
+                                      *  at that holder's death. A non-zero
+                                      *  count refuses the wrap in @c
+                                      *  duct_vmq_reserve, so no producer
+                                      *  reuses bytes a holder may still
+                                      *  read. The arm's release-add runs
+                                      *  before the dispatch publishes the
+                                      *  head; the gate reads @c head_gen
+                                      *  with acquire and then this count
+                                      *  with acquire. The drop's sub
+                                      *  carries acq_rel. */
         duct_vmq_drain_state_t _Atomic drain_state; /**< Consumer dispatch
                                       *  state.
                                       *  Zero from the anonymous mapping this
@@ -578,6 +592,8 @@ duct_vmq_reserve(const duct_vmq_lane_t *ln,
     if (off != 0u) {
         uint64_t hg = duct_atomic_load(&ln->ctrl->head_gen, acquire);
         if (hg == ag) {
+            uint32_t refs = duct_atomic_load(&ln->ctrl->lane_refs, acquire);
+            duct_do_if(refs, *out_rc = vmq_push_rewind_fail; return nullptr);
             off = 0u;
             ++gen;
             duct_vmq_advance(ln->ctrl, vmq_pack(gen, 0));

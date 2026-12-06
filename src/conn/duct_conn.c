@@ -17,7 +17,7 @@
 #include "duct_vnet.h"
 #include "duct_wire.h"
 #include "duct_xport.h"
-#include "../pool/duct_block_pool.h"
+#include "duct_block_pool.h"
 
 #if DUCT_RUNTIME_STATS
 #include "duct_runtime_stats.h"
@@ -32,6 +32,7 @@ typedef struct duct_conn_pool {
     uint64_t _Atomic refused,
                      said_at;
     duct_conn_t *io_head[duct_runtime_max_io_threads];
+    uintptr_t _Atomic mem_regs[duct_max_conns];
 } duct_conn_pool_t;
 
 static constexpr uint32_t conn_pool_floor_blocks = 8u;
@@ -48,6 +49,7 @@ static void duct_conn_pool_ctor(void)
     duct_fatal(!duct_block_pool_init(&s_pool->blocks, duct_max_conns, conn_block_size,
                                      duct_conn_page0(),
                                      (size_t)conn_pool_floor_blocks * conn_block_size));
+    duct_block_pool_set_commit_mode(&s_pool->blocks, blk_commit_page0);
     duct_atomic_store(&s_pool->free_n, duct_max_conns, relaxed);
 }
 
@@ -86,6 +88,17 @@ duct_conn_t *duct_conn_block_at(uint32_t idx)
     return (duct_conn_t *)duct_block_pool_at(&s_pool->blocks, idx);
 }
 
+duct_conn_t *duct_conn_block_of(const void *at)
+{
+    auto base = (uintptr_t)s_pool->blocks.vm.base;
+    auto p = (uintptr_t)at;
+    duct_do_if(p < base, return nullptr);
+    size_t delta = p - base;
+    duct_do_if(delta >= (size_t)s_pool->blocks.n_blocks * conn_block_size,
+               return nullptr);
+    return duct_block_pool_at(&s_pool->blocks, (uint32_t)(delta / conn_block_size));
+}
+
 bool duct_conn_block_live(uint32_t idx)
 {
     if (idx >= s_pool->blocks.n_blocks)
@@ -107,6 +120,34 @@ duct_msg_conn_req *duct_conn_req_msg(const duct_conn_t *conn)
 duct_block_pool_t *duct_conn_pool_blocks(void)
 {
     return &s_pool->blocks;
+}
+
+uintptr_t duct_conn_mem_cookie(const duct_conn_t *conn)
+{
+    return duct_atomic_load(&s_pool->mem_regs[duct_conn_block_idx(conn)], acquire);
+}
+
+bool duct_conn_ensure_range(const duct_conn_t *conn, size_t bytes)
+{
+    return duct_block_pool_ensure(&s_pool->blocks, duct_conn_block_idx(conn), bytes);
+}
+
+void duct_conn_register_prefix(const duct_conn_t *conn)
+{
+    uint32_t idx = duct_conn_block_idx(conn);
+    auto hooks = duct_events_x_slot_hooks();
+    if (hooks.up && !duct_atomic_load(&s_pool->mem_regs[idx], acquire)) {
+        size_t committed = (size_t)duct_atomic_load(&duct_at(s_pool->blocks.meta)[idx].committed,
+                                                   acquire) * duct_page_size();
+        uintptr_t cookie = 0u;
+        if (hooks.up(hooks.ctx, duct_block_pool_at(&s_pool->blocks, idx), committed, &cookie) == rc_ok
+            && cookie) {
+            uintptr_t expect = 0u;
+            if (!duct_atomic_cas(strong, &s_pool->mem_regs[idx], &expect, cookie, acq_rel, acquire)
+                && hooks.down)
+                hooks.down(hooks.ctx, cookie);
+        }
+    }
 }
 
 void duct_conn_io_list_link(duct_conn_t *conn, unsigned io_id)
@@ -340,13 +381,25 @@ static void s_release_finish(duct_conn_t *conn, uint64_t gen)
              * records it still carries — a timeout's unsent bytes, a
              * lost conn's staged train — complete here, each payload
              * reference dropped before the block takes its next occupant
-             * or retires at generation saturation. */
+             * or retires at generation saturation. The proto drop rides
+             * here for x_udp_shared, whose wire a pin may outlive; a
+             * no-op wherever the io teardown already dropped it. */
+            duct_conn_proto_drop(conn);
             duct_do_if(duct_conn_tx_olb(conn),
                        duct_olb_tx_purge(duct_conn_tx_olb(conn)));
             duct_do_if(duct_conn_lane(conn),
                        duct_discard duct_vmq_mpsc_drain(duct_conn_lane(conn),
                                                         duct_conn_inter_slot_release,
                                                         conn));
+            {
+                uintptr_t cookie = duct_atomic_exchange(&s_pool->mem_regs[duct_conn_idx_get(conn)],
+                                                        0u, acq_rel);
+                if (cookie) {
+                    auto hooks = duct_events_x_slot_hooks();
+                    if (hooks.down)
+                        hooks.down(hooks.ctx, cookie);
+                }
+            }
             if (s_gen_ceiling_ok(duct_gen_req_gen(old_word), 2u))
                 s_conn_free_push(conn);
             return;
@@ -413,6 +466,16 @@ duct_result_t duct_conn_setup(duct_conn_t *conn, duct_sock_t fd, duct_xport_t xp
     conn->fd = fd;
     conn->xport_type = xport;
     conn->vnet_hdr_len = (uint8_t)vnet;
+    if (vnet)
+        duct_conn_state_set(conn, fl_conn_vnet_cut);
+    if (!duct_conn_ensure_prefix(conn)) {
+        if (vnet)
+            duct_conn_state_clear(conn, fl_conn_vnet_cut);
+        conn->fd = duct_sock_bad;
+        conn->xport_type = 0;
+        conn->vnet_hdr_len = 0u;
+        return rc_no_memory;
+    }
     duct_conn_carve_olb(conn, rx_cap, tx_cap);
     /* A tun takes its offloads as the engine takes the fd: from here the cut
      * and merge stand behind every read and write. A type 5 write goes only to a
@@ -509,12 +572,16 @@ void duct_conn_teardown_ctx(duct_conn_t *conn)
     default:
         break;
     }
+    /* A pinned x_udp_shared classification still reads the wire the proto
+     * backs: its drop waits for the last unit in s_release_finish. */
+    if (conn->xport_type != x_udp_shared)
+        duct_conn_proto_drop(conn);
 }
 
 void duct_conn_teardown_worker(duct_conn_t *conn)
 {
-    conn->wire_parser = nullptr;
-    conn->wire = nullptr;
+    /* ::wire and ::wire_parser stay: a pinned classification (§5) still
+     * reads them; duct_conn_acquire zeroes both when the slot recycles. */
     duct_conn_sealed_codec_detach(conn);
     /* One arm resolves, never both: the xport that shaped this block decides
      * which page-0 substructures were live. */
@@ -580,6 +647,7 @@ void duct_conn_pool_reclaim(void)
                     ops->release(ops->ctx);
                 duct_conn_ctx(conn)->link = nullptr;
             }
+            duct_conn_proto_drop(conn);
             s_release_finish(conn, 0u);
         }
     }
@@ -602,12 +670,17 @@ duct_result_t duct_conn_bind_wire(duct_conn_t *conn, const duct_proto_t *proto,
         conn->wire_epoch = 1u;
     auto cfg = duct_proto_cfg_of(proto);
     auto wire = leg_wire ? leg_wire : cfg->wire;
-    if (!wire)
+    if (!wire) {
+        duct_conn_proto_swap(conn, proto);
         return rc_ok;
+    }
     if (!duct_wire_framing_fits_xport(wire, conn->xport_type))
         return rc_invalid_arg;
     duct_fatal(wire->parser_max > duct_wire_parser_slot);
     duct_fatal(wire->codec_max > duct_wire_codec_slot);
+    if (!duct_conn_ensure_prefix(conn))
+        return rc_no_memory;
+    duct_conn_proto_swap(conn, proto);
     auto parser = duct_conn_wire_parser_slot(conn, 0u);
     memset(parser, 0, duct_wire_parser_slot);
     duct_wire_parser_init(wire, parser);
@@ -666,12 +739,18 @@ s_conn_post_wire_fence(const duct_wfq_route_t *route, duct_conn_t *conn)
 
 void duct_conn_wire_rebind(const duct_wfq_route_t *route, duct_conn_t *conn)
 {
-    auto next = duct_atomic_load(&conn->wire_rebind_next, relaxed);
+    auto next = duct_atomic_load(&conn->wire_rebind_next, acquire);
     duct_do_if(!next, return); /* fence already landed on an earlier attempt */
     /* A quiesced conn keeps its sentinel and posts no fence: its conn_lost pays
      * the leg's share of the switch, and a fence queued behind that message
      * runs past the worker's confirm. */
     duct_do_if(duct_conn_phase(conn) >= conn_quiesced, return);
+    /* Guard close_walk x wire_rebind race: close_walk drops switch_next before
+     * close_req reaches io; refuse binding a proto that already reached off/0. */
+    if (!duct_proto_hold_classify(next)) {
+        duct_atomic_store(&conn->wire_rebind_next, nullptr, relaxed);
+        return;
+    }
     auto next_cfg = duct_proto_cfg_of(next);
     if (conn->wire != next_cfg->wire) {
         auto rx = duct_conn_rx_olb(conn);
@@ -685,8 +764,10 @@ void duct_conn_wire_rebind(const duct_wfq_route_t *route, duct_conn_t *conn)
              * indistinguishable from dead — discard it.
              * avail > 0u guards sealed wires (header_size == 0).
              */
-            if (conn->wire && avail > 0u && avail >= conn->wire->header_size)
+            if (conn->wire && avail > 0u && avail >= conn->wire->header_size) {
+                duct_proto_release(next);
                 return;
+            }
             /* Everything past posted_off is unparsed: frames a retry node
              * holds count in posted_off from the moment they are saved. */
             duct_olb_rx_discard(rx, tail);
@@ -694,9 +775,13 @@ void duct_conn_wire_rebind(const duct_wfq_route_t *route, duct_conn_t *conn)
         conn->wire = nullptr;
         conn->wire_parser = nullptr;
         if (duct_conn_bind_wire(conn, next, nullptr) != rc_ok) {
+            duct_proto_release(next);
             duct_io_conn_close(conn, close_internal_error);
             return;
         }
+    } else {
+        duct_conn_proto_swap(conn, next);
     }
+    duct_proto_release(next);
     s_conn_post_wire_fence(route, conn);
 }

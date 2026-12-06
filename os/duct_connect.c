@@ -2,14 +2,11 @@
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
 /** @file duct_connect.c
- *  @brief Outbound connect: address parsing, host detection, and resolver dispatch.
+ *  @brief Outbound dial: parse the address and post a literal or a lookup.
  *
- *  Hostname resolution delegates to the platform resolver via @ref duct_resolve_start.
- *
- *  @ref duct_connect_start is the entry point for all dials: a literal
- *  IPv4/IPv6 peer posts directly to the target I/O thread; a symbolic hostname
- *  hands off to @ref duct_resolve_start. An @c x_local dial names a socket path
- *  and posts directly to the target I/O thread.
+ *  A literal IPv4 or IPv6 peer posts to the target I/O thread. A hostname
+ *  goes to @c duct_resolve_start. An @c x_local dial names a socket path
+ *  and posts to the target I/O thread.
  */
 
 #include "duct_relay.h"
@@ -53,8 +50,11 @@ bool duct_connect_parse_addr(const char *addr, char *host, size_t host_cap, uint
     return true;
 }
 
-/** @brief Fill @p out from an IPv4/IPv6 literal; false if @p host is not a
- *  literal — caller falls back to DNS resolution.
+/** @brief Fill @p out from an IPv4 or IPv6 literal.
+ *  A non-literal is left for the caller to resolve.
+ *  @param[out] out  Peer. Written only for a literal.
+ *  @retval true   @p host is a literal.
+ *  @retval false  @p host is not a literal.
  */
 static bool s_peer_from_literal(const char *host, uint16_t port, duct_peer_t *out)
 {
@@ -103,9 +103,9 @@ duct_result_t duct_connect_start(unsigned io_id, const char *addr,
     default:
         return rc_invalid_arg;
     }
-    /* The dial's only synchronous answer: the bind that also catches this runs
-     * on an io thread long after this returns, and its refusal reaches the
-     * caller as nothing but a conn that never opens. */
+    /* A framing mismatch returns rc_invalid_arg here. duct_conn_bind_wire
+     * repeats the check on an I/O thread after this call has returned. A
+     * refusal there is a conn that never opens. */
     if (!duct_wire_framing_fits_xport(duct_proto_cfg_of(seed->proto)->wire,
                                       seed->xport))
         return rc_invalid_arg;

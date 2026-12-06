@@ -172,7 +172,8 @@ duct_events_unwatch_device(duct_events_env_t *env, void *device);
 duct_nonnull(1, 2) void
 duct_events_device_rx_interest(duct_events_env_t *env, void *device, bool want);
 
-duct_nonnull(1) void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_sock_t fd);
+duct_nonnull(1) void (*duct_events_cancel_io_of(duct_events_env_t *env))(duct_events_env_t *env,
+                                                                         duct_sock_t fd);
 
 /** @brief Cross-thread wake for a parked event loop.
  *  Signals @p env's wake slot; @see duct_events_run_loop for the park side. */
@@ -209,7 +210,7 @@ duct_nonnull(1) void duct_events_drive_tx(void *tag);
  *  Called on a genuine armed/disarmed transition alone: a level-triggered
  *  backend left armed spins @c epoll_wait/@c poll on an always-writable UDP
  *  socket whatever is queued. epoll and poll keep the read interest
- *  @c rx_parked leaves.
+ *  @c fl_listener_rx_parked leaves.
  *
  *  @note No-op on wsaevent, whose write readiness is already edge-triggered,
  *  and on iocp, which drives dgram TX through @ref duct_events_dgram_tx_kick.
@@ -222,7 +223,7 @@ duct_events_dgram_tx_interest(duct_events_env_t *env, duct_listener_t *listener,
  *  in the socket's kernel queue; a path listener leaves it for the pause of its accept
  *  pace, and a stream listener while parked for want of a descriptor, the clients
  *  waiting in the socket's accept queue. epoll rebuilds the whole mask, taking write
- *  interest from @c dgram_tx_write_armed; poll sets or clears @c POLLIN; kqueue adds or
+ *  interest from @c fl_listener_tx_write_armed; poll sets or clears @c POLLIN; kqueue adds or
  *  deletes @c EVFILT_READ; wsaevent toggles @c FD_READ, or @c FD_ACCEPT for a stream
  *  listener, whose return sets its event as well.
  *
@@ -238,12 +239,13 @@ duct_events_listener_rx_interest(duct_events_env_t *env, duct_listener_t *listen
 /** @brief Build @p listener's TX slot pools and the send state that posts from them, if this backend needs them.
  *  iocp builds the pools for every listener with an outbox, and without RIO the overlapped send state
  *  too, stored at @c listener->dgram_tx_pool; wsaevent builds the pools once RIO is loaded. A no-op,
- *  always true, on the readiness-driven backends and for a listener with no outbox. Called once, when
- *  the listener is made.
+ *  answering @c rc_ok, on the readiness-driven backends and for a listener with no outbox. Called once,
+ *  when the listener is made.
  *
- *  @return false only on genuine allocation failure.
+ *  @return @c rc_ok when the pools stand or the backend needs none;
+ *  @c rc_no_memory on genuine allocation failure.
  */
-duct_nonnull(1) bool
+duct_nonnull(1) duct_result_t
 duct_events_dgram_tx_pool_alloc(duct_listener_t *listener);
 
 /** @brief Release @p listener's TX slot pools and send state.
@@ -260,12 +262,12 @@ duct_events_dgram_tx_pool_free(duct_listener_t *listener);
  *  the send completes. A call posts while a send descriptor is free; the rest of the lane waits for the drain a
  *  completion runs.
  *
- *  @return true if this backend owns dgram TX for @p listener and handled the kick —
+ *  @return @c rc_ok if this backend owns dgram TX for @p listener and handled the kick —
  *  the caller must not also run portable drain/reconcile.
- *  @c false on epoll/poll/kqueue and on wsaevent without RIO, meaning
+ *  @c rc_not_supported on epoll/poll/kqueue and on wsaevent without RIO, meaning
  *  "not mine, use the portable fallback."
  */
-duct_nonnull(1, 2) bool
+duct_nonnull(1, 2) duct_result_t
 duct_events_dgram_tx_kick(duct_events_env_t *env, duct_listener_t *listener);
 
 /** @brief Hooks that make a grown chunk of a slot pool usable by this backend's I/O.
@@ -273,6 +275,17 @@ duct_events_dgram_tx_kick(duct_events_env_t *env, duct_listener_t *listener);
  *  when the chunk is retired. Every other case answers none, a chunk then needing no step.
  */
 duct_x_slot_hooks_t duct_events_x_slot_hooks(void);
+
+struct duct_proto;
+/* rc_ok if shared datagram sockets for @p protos qualify for backend kernel-registered I/O;
+ * rc_not_supported otherwise. */
+duct_result_t duct_events_dgram_sock_registered(const struct duct_proto *const *protos, unsigned n);
+
+/* Send a pre-parse reply on @p listener through backend-registered TX if active;
+ * rc_not_supported falls back to plain send, rc_again marks a send the registered
+ * socket dropped — no plain send may touch it. */
+duct_result_t duct_events_dgram_reply(const duct_listener_t *listener,
+                                      const duct_peer_t *peer, duct_view_u8 payload);
 
 /**
  *  @name Upcalls

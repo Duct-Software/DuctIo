@@ -10,7 +10,7 @@
 /* The darwin base: $HOME/Library/Logs, the place the Console app reads logs from; on iOS
  * $HOME is the application's sandbox container, the same code path. The product directory
  * is made one level deep, mode 0700, a standing directory the answer. */
-bool duct_logfile_default_dir(char *buf, size_t cap, const char *product)
+bool duct_set_state_dir(char *buf, size_t cap, const char *product)
 {
     const char *home = getenv("HOME");
     if (!(home && *home == '/'))

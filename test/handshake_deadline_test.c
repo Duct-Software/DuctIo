@@ -19,6 +19,7 @@
 #include "duct_noise.h"
 #include "duct_ticks.h"
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 #include <stdatomic.h>
 
@@ -117,14 +118,14 @@ static duct_proto_t *s_proto(const char *name, duct_wire_t *wire)
 }
 
 /** @brief The pattern every config of the running scenario carries. */
-static duct_noise_pattern_t g_pattern;
+static t_noise_handshake_t g_pattern;
 
 /** @brief A stream-framed Noise wire in @p role over @p cfg, which takes the scenario's pattern.
  *  @return nullptr when the wire is not built.
  */
 static duct_wire_t *s_sealed(duct_seal_role_t role, duct_noise_cfg_t *cfg)
 {
-    cfg->suite.pattern = g_pattern;
+    cfg->suite = t_noise_suite(g_pattern, false);
     return duct_wire_create_sealed(&(duct_sealed_wire_cfg_t){
         .engine = duct_noise_vtbl(), .engine_cfg = cfg, .role = role,
         .framing = seal_framing_stream });
@@ -183,9 +184,17 @@ static void rig_stop(rig_t *rig)
 static const char *sc_silent(void)
 {
     s_reset();
-    duct_noise_keypair_t kp;
-    expect(duct_noise_keypair_generate(&kp), "keypair generation failed");
-    duct_noise_cfg_t cfg = { .local_static = kp };
+    uint8_t priv[duct_noise_key_size], pub[duct_noise_key_size];
+    expect(duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+               (duct_view_u8){ priv, sizeof priv },
+               (duct_view_u8){ pub, sizeof pub }, (duct_view_u8){}),
+           "keypair generation failed");
+    const duct_noise_static_slot_t slot = {
+        .priv = { priv, sizeof priv },
+        .pub  = { pub, sizeof pub },
+    };
+    duct_noise_cfg_t cfg = { .n_static_slots = 1u, .static_slots = &slot,
+                             .suite = t_noise_suite(g_pattern, false), .psk = t_noise_psk() };
     auto srv = s_proto("handshake-srv", s_sealed(seal_role_responder, &cfg));
     expect(srv, "proto create failed");
     rig_t rig = {};
@@ -240,13 +249,28 @@ static const char *sc_plain(void)
 static const char *sc_named(void)
 {
     s_reset();
-    duct_noise_keypair_t srv_kp,
-                         cli_kp;
-    expect(duct_noise_keypair_generate(&srv_kp) && duct_noise_keypair_generate(&cli_kp),
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
+    expect(duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+               (duct_view_u8){ srv_priv, sizeof srv_priv },
+               (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+           && duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+               (duct_view_u8){ cli_priv, sizeof cli_priv },
+               (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){}),
            "keypair generation failed");
-    duct_noise_cfg_t srv_cfg = { .local_static = srv_kp },
-                     cli_cfg = { .local_static = cli_kp };
-    memcpy(cli_cfg.remote_static_pub, srv_kp.pub, duct_noise_key_size);
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
+    duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = &srv_slot,
+                                 .suite = t_noise_suite(g_pattern, false), .psk = t_noise_psk() },
+                     cli_cfg = { .n_static_slots = 1u, .static_slots = &cli_slot,
+                                 .suite = t_noise_suite(g_pattern, false), .psk = t_noise_psk() };
     auto srv = s_proto("handshake-srv", s_sealed(seal_role_responder, &srv_cfg));
     auto cli = s_proto("handshake-cli", s_sealed(seal_role_initiator, &cli_cfg));
     const char *err = !srv || !cli ? "proto create failed" : nullptr;
@@ -277,10 +301,18 @@ static const char *sc_named(void)
 static const char *sc_dial(void)
 {
     s_reset();
-    duct_noise_keypair_t kp;
-    expect(duct_noise_keypair_generate(&kp), "keypair generation failed");
-    duct_noise_cfg_t cfg = { .local_static = kp };
-    memcpy(cfg.remote_static_pub, kp.pub, duct_noise_key_size);
+    uint8_t priv[duct_noise_key_size], pub[duct_noise_key_size];
+    expect(duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+               (duct_view_u8){ priv, sizeof priv },
+               (duct_view_u8){ pub, sizeof pub }, (duct_view_u8){}),
+           "keypair generation failed");
+    const duct_noise_static_slot_t slot = {
+        .priv       = { priv, sizeof priv },
+        .pub        = { pub, sizeof pub },
+        .remote_pub = { pub, sizeof pub },
+    };
+    duct_noise_cfg_t cfg = { .n_static_slots = 1u, .static_slots = &slot,
+                             .suite = t_noise_suite(g_pattern, false), .psk = t_noise_psk() };
     auto cli = s_proto("handshake-cli", s_sealed(seal_role_initiator, &cfg));
     expect(cli, "proto create failed");
     duct_sock_t silent = (duct_sock_t)socket(AF_INET, SOCK_STREAM, 0);
@@ -314,15 +346,16 @@ static const char *sc_dial(void)
 int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    t_noise_suites_init();
     static const struct { const char *name; const char *(*fn)(void); } cases[] = {
         { "silent", sc_silent },
         { "plain",  sc_plain },
         { "named",  sc_named },
         { "dial",   sc_dial },
     };
-    static const struct { duct_noise_pattern_t pattern; const char *name; } patterns[] = {
-        { noise_pattern_ikpsk2, "IKpsk2" },
-        { noise_pattern_xkpsk3, "XKpsk3" },
+    static const struct { t_noise_handshake_t pattern; const char *name; } patterns[] = {
+        { t_noise_ikpsk2, "IKpsk2" },
+        { t_noise_xkpsk3, "XKpsk3" },
     };
     for (size_t p = 0u; p < sizeof patterns / sizeof patterns[0]; ++p) {
         g_pattern = patterns[p].pattern;

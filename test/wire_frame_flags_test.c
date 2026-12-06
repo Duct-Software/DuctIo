@@ -366,10 +366,10 @@ static const char *sc_dgram_record_gso(void)
 
 static const char *sc_lp_bound(void)
 {
-    auto top = duct_wire_create_length_prefix(((size_t)1u << 29) - 1u);
-    auto past = duct_wire_create_length_prefix((size_t)1u << 29);
-    const char *err = !top ? "length-prefix refused the largest length its header holds"
-                    : past ? "length-prefix took a max_frame reaching into its flag bits"
+    auto top = duct_wire_create_length_prefix(duct_frame_ceiling);
+    auto past = duct_wire_create_length_prefix(duct_frame_ceiling + 1u);
+    const char *err = !top ? "length-prefix refused the declared frame ceiling"
+                    : past ? "length-prefix took a max_frame past the declared ceiling"
                            : nullptr;
     if (top) duct_wire_destroy(top);
     if (past) duct_wire_destroy(past);

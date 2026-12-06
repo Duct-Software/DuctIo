@@ -2,19 +2,19 @@
 /* Copyright (c) 2026 Duct Software, author: Constantin Papizh */
 
 /** @file duct_resolve.c
- *  @brief DNS resolver of every platform but Windows: a detached, one-shot
- *  pthread per symbolic hostname runs blocking @c getaddrinfo. Sole caller is
- *  the portable connect dispatch, via @ref duct_resolve_start.
+ *  @brief DNS lookup for every platform but Windows.
  *
- *  A lookup cannot be cancelled, so its thread can return after the engine that
- *  started it is gone. Every thread posts its result through a gate that
- *  @ref duct_resolve_cancel_all closes at teardown: a thread finding the gate
- *  closed since its job started drops the result and touches no engine state.
+ *  A detached thread runs one blocking @c getaddrinfo. The lookup cannot be
+ *  cancelled, so the thread can return after the engine is gone.
+ *  @c duct_resolve_cancel_all closes a gate. A thread that finds the gate
+ *  closed drops the result and touches no engine state.
  */
 
 #ifndef _WIN32
 
+#include "duct_proto.h"
 #include "duct_relay.h"
+#include "duct_session.h"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -25,7 +25,9 @@
 #include <string.h>
 
 /** @brief Fill @p out from the first @c addrinfo result.
- *  @return false only if neither @c AF_INET nor @c AF_INET6;
+ *  @param[out] out  Peer. Written only for @c AF_INET and @c AF_INET6.
+ *  @retval true   The family is @c AF_INET or @c AF_INET6.
+ *  @retval false  Any other family.
  */
 static bool s_peer_from_addrinfo(const struct addrinfo *ai, duct_peer_t *out)
 {
@@ -69,8 +71,9 @@ static uint32_t _Atomic s_gate;
  *  The futex word @ref duct_resolve_cancel_all waits on. */
 static uint32_t _Atomic s_posters;
 
-/** @brief Open the gate if it is closed.
- *  @return the odd value a job started now posts under. */
+/** @brief Open the gate when it is closed.
+ *  @return The odd value a job started now posts under.
+ */
 static uint32_t s_gate_open(void)
 {
     uint32_t g = duct_atomic_load(&s_gate, relaxed);
@@ -79,12 +82,15 @@ static uint32_t s_gate_open(void)
     return g | 1u;
 }
 
-/** @brief Enter the post section if the gate still holds the value @p gate.
- *  The count rises ahead of the read of the gate, and @ref duct_resolve_cancel_all
- *  closes the gate ahead of its read of the count, all four sequentially
- *  consistent: either this thread reads the gate closed or cancel_all reads the
- *  count raised.
- *  @return false once the gate has closed since the job started. */
+/** @brief Enter the post section while the gate still holds @p gate.
+ *  The poster count rises before the gate is read.
+ *  @c duct_resolve_cancel_all closes the gate before it reads the count.
+ *  All four accesses are sequentially consistent, so either this thread
+ *  reads the gate closed or the cancel reads the raised count.
+ *  @retval true   The gate still holds @p gate.
+ *  @retval false  The gate has changed. The poster count is dropped, and the
+ *                 last poster wakes the waiter.
+ */
 static bool s_post_enter(uint32_t gate)
 {
     duct_atomic_fetch(add, &s_posters, 1u, seq_cst);
@@ -124,6 +130,12 @@ static void *s_dns_resolve_thread(void *arg)
         else
             duct_io_post_connect_failed(job->io_id, &job->seed, rc_dns_fail);
         s_post_leave();
+    } else if (job->seed.kind == intent_session) {
+        /* The gate closed under the lookup: the seed's proto hold never
+         * reaches a message, so it dies here, the way an abandoned dial's
+         * would — the proto and its callbacks outlive the engine. */
+        duct_session_dial_lost(duct_proto_cfg_of(job->seed.proto), job->seed.user_ctx, rc_closed);
+        duct_proto_release(job->seed.proto);
     }
     return nullptr;
 }
@@ -150,10 +162,10 @@ duct_result_t duct_resolve_start(unsigned io_id, const char *host, uint16_t port
     return rc_ok;
 }
 
-/* The gate closes ahead of the wait, so a lookup returning from here on finds it
- * closed and drops its result. The wait covers the post section alone, never a
- * lookup: that section is an allocation, a lock-free push and a non-blocking
- * wake, so it ends on its own and takes no bound. */
+/* The gate closes ahead of the wait, so a lookup that returns from here on
+ * finds it closed and drops its result. The wait covers the post section
+ * alone, never the lookup. The post section is an allocation, a lock-free
+ * push and a non-blocking wake, so it ends on its own and takes no bound. */
 void duct_resolve_cancel_all(void)
 {
     uint32_t g = duct_atomic_load(&s_gate, relaxed);

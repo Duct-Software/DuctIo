@@ -65,7 +65,19 @@ static duct_result_t on_error(duct_session_t *s, duct_result_t err,
     return rc_ok;
 }
 
-static duct_proto_t g_proto = { .cfg = { .on_error = on_error } };
+/* The io-level posts below carry a transferred proto hold, the way the public
+ * entries take one before they post: each post here owns its hold the same
+ * way, and the destroy's zero-holds assert proves the sweep gave them back. */
+static duct_result_t on_frame([[maybe_unused]] duct_session_t *s,
+                              [[maybe_unused]] duct_conn_id_t conn_id,
+                              [[maybe_unused]] const duct_frame_t *frame,
+                              [[maybe_unused]] duct_response_t *out,
+                              [[maybe_unused]] void *proto_state)
+{
+    return rc_ok;
+}
+
+static duct_proto_t *g_proto;
 static int          g_packet_ctx;
 static int          g_dial_ctx;
 static int          g_accept_ctx;
@@ -146,7 +158,7 @@ static duct_listener_sync_t *sync_new(void)
 
 static void sync_expect_failed(duct_listener_sync_t *sync, const char *what)
 {
-    if (duct_atomic_load(&sync->done, acquire) != 1u || sync->ok
+    if (duct_atomic_load(&sync->done, acquire) != 1u || (duct_tag_get(sync) & listener_sync_tag_ok)
         || duct_atomic_load(&((duct_alloc_hdr_t *)((uintptr_t)sync - sizeof(duct_alloc_hdr_t)))->holders,
                             relaxed) != 1u) {
         fprintf(stderr, "shutdown_abandon: %s sync not signalled failed with one owner left\n", what);
@@ -171,6 +183,17 @@ static void expect_open(duct_sock_t peer, const char *what)
     }
 }
 
+/* A descriptor the sweep closed answers not-a-socket on Windows and EBADF on
+ * POSIX; the send probes liveness without side effects on either. */
+static bool fd_gone(duct_sock_t fd)
+{
+#ifdef _WIN32
+    return send(fd, "", 0, 0) == SOCKET_ERROR && WSAGetLastError() == WSAENOTSOCK;
+#else
+    return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+#endif
+}
+
 static void io_stack_sweep(duct_vmq_mpsc_t *wfq)
 {
     assert(duct_io_init(1u, wfq, 1u));
@@ -189,20 +212,23 @@ static void io_stack_sweep(duct_vmq_mpsc_t *wfq)
     pair_open(pre);
     pair_open(reg_l);
     assert(duct_io_post_attach_fd(0u, &tok, 1u, attach[0], x_raw, nullptr, nullptr));
-    assert(duct_io_post_open_packet_fd(0u, packet[0], &g_proto, &g_packet_ctx));
+    assert(duct_proto_hold_root(g_proto));
+    assert(duct_io_post_open_packet_fd(0u, packet[0], g_proto, &g_packet_ctx));
 
     /* A dial posted but never run: the session seed and the lookup failure owe on_error,
      * the leg seed none; g_leg_ctx rides in the leg seed's first word, where a session
      * seed keeps user_ctx, so a leg report would name it. */
     duct_peer_t peer = { .family = AF_INET, .port = 9u };
-    duct_conn_intent_t session_seed = { .kind = intent_session, .proto = &g_proto, .xport = x_tcp,
+    duct_conn_intent_t session_seed = { .kind = intent_session, .proto = g_proto, .xport = x_tcp,
                                         .user_ctx = &g_connect_ctx };
     duct_conn_intent_t lookup_seed = session_seed;
     lookup_seed.user_ctx = &g_lookup_ctx;
-    duct_conn_intent_t leg_seed = { .kind = intent_leg, .proto = &g_proto, .xport = x_tcp };
+    duct_conn_intent_t leg_seed = { .kind = intent_leg, .proto = g_proto, .xport = x_tcp };
     leg_seed.leg.hsession = (duct_handle_t)(uintptr_t)&g_leg_ctx;
     duct_io_configure_sockets(capture_staged, nullptr);
+    assert(duct_proto_hold_root(g_proto));
     assert(duct_io_post_connect(0u, &peer, &session_seed, 0u));
+    assert(duct_proto_hold_root(g_proto));
     assert(duct_io_post_connect_failed(0u, &lookup_seed, rc_dns_fail));
     assert(duct_io_post_connect(0u, &peer, &leg_seed, 0u));
     duct_io_configure_sockets(nullptr, nullptr);
@@ -216,6 +242,7 @@ static void io_stack_sweep(duct_vmq_mpsc_t *wfq)
     pair_open(probe);
     duct_conn_intent_t pending_seed = session_seed, pending_leg_seed = leg_seed;
     pending_seed.user_ctx = &g_pending_ctx;
+    assert(duct_proto_hold_root(g_proto));
     pending_leg_seed.leg.hsession = (duct_handle_t)(uintptr_t)&g_pending_leg_ctx;
     duct_pre_conn_t *list[3];
     for (unsigned i = 0u; i < 3u; ++i) {
@@ -247,7 +274,7 @@ static void io_stack_sweep(duct_vmq_mpsc_t *wfq)
     auto reg_sync = sync_new();
     assert(duct_io_post_listener_register(reg_listener, reg_sync));
     auto close_sync = sync_new();
-    assert(duct_io_post_listener_close(0u, duct_sock_bad, close_sync));
+    assert(duct_io_post_listener_close(0u, duct_sock_bad, 0u, close_sync));
 
     assert(duct_io_post_attach_inter(0u, &tok, 1u, nullptr));
 
@@ -275,9 +302,8 @@ static void io_stack_sweep(duct_vmq_mpsc_t *wfq)
 
     duct_io_cleanup();
 
-    for (unsigned i = 0u; i < g_staged_n; ++i) {
-        assert(fcntl(g_staged[i], F_GETFD) == -1 && errno == EBADF);
-    }
+    for (unsigned i = 0u; i < g_staged_n; ++i)
+        assert(fd_gone(g_staged[i]));
 
     if (g_released != 1u) {
         fprintf(stderr, "shutdown_abandon: device release ran %u times, expected 1\n", g_released);
@@ -336,8 +362,10 @@ static void worker_ctrl_residue(duct_vmq_mpsc_t *wfq)
     assert(dialed && accepted);
     dialed->worker_id = 0u;
     accepted->worker_id = 0u;
-    assert(duct_sessions_post_session_open(dialed, &g_proto, &g_dial_ctx, (duct_seal_prefix_t){}, true));
-    assert(duct_sessions_post_session_open(accepted, &g_proto, &g_accept_ctx, (duct_seal_prefix_t){}, false));
+    assert(duct_proto_hold_root(g_proto));
+    assert(duct_sessions_post_session_open(dialed, g_proto, &g_dial_ctx, (duct_seal_prefix_t){}, true));
+    assert(duct_proto_hold_root(g_proto));
+    assert(duct_sessions_post_session_open(accepted, g_proto, &g_accept_ctx, (duct_seal_prefix_t){}, false));
     assert(g_done_n == 0u);
 
     duct_worker_module_cleanup();
@@ -362,10 +390,16 @@ int main(void)
 
     auto wfq = duct_wfq_new(1u, 1u, DUCT_WFQ_CAP_HI, DUCT_WFQ_CAP_NORM, DUCT_WFQ_CAP_LO);
     assert(wfq);
+    g_proto = duct_proto_create(&(duct_proto_cfg_t){
+        .name = "shutdown-abandon", .on_frame = on_frame, .on_error = on_error,
+        .max_response = 16u,
+    });
+    assert(g_proto);
 
     io_stack_sweep(wfq);
     worker_ctrl_residue(wfq);
 
+    duct_proto_destroy(g_proto);
     duct_vmq_mpsc_del(wfq);
     printf("shutdown_abandon: OK (io stack kinds release what they own, embedded message "
            "left alone, stranded invoke and dialed open reported closed)\n");

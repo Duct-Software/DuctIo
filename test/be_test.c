@@ -26,6 +26,12 @@ static const char *sc_load(void)
     if (duct_load_be32(bytes) != 0x01020304u || duct_load_be32(bytes + 1) != 0x02030405u
         || duct_load_be32(bytes + 4) != 0x0580ff00u || duct_load_be32(bytes + 5) != 0x80ff007fu)
         return "a 32-bit field was not read big-endian";
+    if (duct_load_be64(bytes) != UINT64_C(0x010203040580ff00)
+        || duct_load_be64(bytes + 1) != UINT64_C(0x0203040580ff007f))
+        return "a 64-bit field was not read big-endian";
+    if (duct_load_le64(bytes) != UINT64_C(0x00ff800504030201)
+        || duct_load_le64(bytes + 1) != UINT64_C(0x7f00ff8005040302))
+        return "a 64-bit field was not read little-endian";
     return nullptr;
 }
 
@@ -68,6 +74,23 @@ static const char *sc_round(void)
                 if (duct_load_be16(out + at) != words[i])
                     return "a 16-bit value did not come back through its bytes";
             }
+        }
+    }
+    static const uint64_t words64[] = {
+        UINT64_C(0), UINT64_C(1), UINT64_C(0x0123456789abcdef),
+        UINT64_C(0x8000000000000001), UINT64_C(0xffffffffffffffff),
+    };
+    uint8_t out64[16];
+    for (size_t i = 0u; i < sizeof words64 / sizeof *words64; ++i) {
+        for (size_t at = 0u; at < 8u; ++at) {
+            memset(out64, 0xee, sizeof out64);
+            duct_store_be64(out64 + at, words64[i]);
+            if (duct_load_be64(out64 + at) != words64[i])
+                return "a 64-bit value did not come back big-endian through its bytes";
+            memset(out64, 0xee, sizeof out64);
+            duct_store_le64(out64 + at, words64[i]);
+            if (duct_load_le64(out64 + at) != words64[i])
+                return "a 64-bit value did not come back little-endian through its bytes";
         }
     }
     return nullptr;

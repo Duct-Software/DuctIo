@@ -39,6 +39,7 @@
 #include <pthread.h>
 
 #include "test_helpers.h"
+#include "noise_test_suites.h"
 
 static const char s_hello[]  = "noise-wire-hello";
 static const char s_second[] = "second-round-trip";
@@ -53,10 +54,11 @@ static uint8_t s_allowed_pub[duct_noise_key_size];
 
 /** @brief Admit only @c s_allowed_pub, counting every call. */
 static bool s_verify_peer([[maybe_unused]] void *ctx,
-                          const uint8_t peer_pub[duct_noise_key_size])
+                          duct_view_cu8 peer_pub)
 {
     atomic_fetch_add_explicit(&g_verify, 1, memory_order_release);
-    return memcmp(peer_pub, s_allowed_pub, duct_noise_key_size) == 0;
+    return peer_pub.size == duct_noise_key_size
+        && memcmp(peer_pub.data, s_allowed_pub, duct_noise_key_size) == 0;
 }
 
 /** @brief Frame sink for the rejected client, which never receives one. */
@@ -158,30 +160,51 @@ static duct_proto_t *s_proto_make(const char *name, duct_seal_role_t role,
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    duct_noise_pattern_t pattern = argc > 1 && strcmp(argv[1], "xk") == 0 ? noise_pattern_xkpsk3
-                                                                          : noise_pattern_ikpsk2;
+    t_noise_suites_init();
+    t_noise_handshake_t pattern = argc > 1 && strcmp(argv[1], "xk") == 0 ? t_noise_xkpsk3
+                                                                          : t_noise_ikpsk2;
 
-    duct_noise_keypair_t srv_kp, cli_kp;
-    if (!duct_noise_keypair_generate(&srv_kp)
-        || !duct_noise_keypair_generate(&cli_kp)) {
+    uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
+            cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size],
+            rogue_priv[duct_noise_key_size], rogue_pub[duct_noise_key_size];
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ srv_priv, sizeof srv_priv },
+            (duct_view_u8){ srv_pub, sizeof srv_pub }, (duct_view_u8){})
+        || !duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ cli_priv, sizeof cli_priv },
+            (duct_view_u8){ cli_pub, sizeof cli_pub }, (duct_view_u8){})) {
         fprintf(stderr, "noise_wire: keypair generation failed\n");
         return 1;
     }
-    duct_noise_keypair_t rogue_kp;
-    if (!duct_noise_keypair_generate(&rogue_kp)) {
+    if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
+            (duct_view_u8){ rogue_priv, sizeof rogue_priv },
+            (duct_view_u8){ rogue_pub, sizeof rogue_pub }, (duct_view_u8){})) {
         fprintf(stderr, "noise_wire: rogue keypair generation failed\n");
         return 1;
     }
-    memcpy(s_allowed_pub, cli_kp.pub, duct_noise_key_size);
+    memcpy(s_allowed_pub, cli_pub, duct_noise_key_size);
 
-    duct_noise_cfg_t srv_cfg = {}, cli_cfg = {}, rogue_cfg = {};
-    srv_cfg.suite.pattern = cli_cfg.suite.pattern = rogue_cfg.suite.pattern = pattern;
-    srv_cfg.local_static = srv_kp;
-    srv_cfg.verify_peer = s_verify_peer;
-    cli_cfg.local_static = cli_kp;
-    memcpy(cli_cfg.remote_static_pub, srv_kp.pub, duct_noise_key_size);
-    rogue_cfg.local_static = rogue_kp;
-    memcpy(rogue_cfg.remote_static_pub, srv_kp.pub, duct_noise_key_size);
+    const duct_noise_static_slot_t srv_slot = {
+        .priv = { srv_priv, sizeof srv_priv },
+        .pub  = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t cli_slot = {
+        .priv       = { cli_priv, sizeof cli_priv },
+        .pub        = { cli_pub, sizeof cli_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
+    const duct_noise_static_slot_t rogue_slot = {
+        .priv       = { rogue_priv, sizeof rogue_priv },
+        .pub        = { rogue_pub, sizeof rogue_pub },
+        .remote_pub = { srv_pub, sizeof srv_pub },
+    };
+    duct_noise_cfg_t srv_cfg   = { .n_static_slots = 1u, .static_slots = &srv_slot,
+                                   .verify_peer = s_verify_peer, .suite = t_noise_suite(pattern, false),
+                                   .psk = t_noise_psk() },
+                     cli_cfg   = { .n_static_slots = 1u, .static_slots = &cli_slot,
+                                   .suite = t_noise_suite(pattern, false), .psk = t_noise_psk() },
+                     rogue_cfg = { .n_static_slots = 1u, .static_slots = &rogue_slot,
+                                   .suite = t_noise_suite(pattern, false), .psk = t_noise_psk() };
 
     auto io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) {
@@ -254,6 +277,6 @@ done:
         return 1;
     }
     printf("noise_wire: OK (%s, engine-driven handshake, parked first payload, "
-           "two round trips both directions)\n", pattern == noise_pattern_xkpsk3 ? "XKpsk3" : "IKpsk2");
+           "two round trips both directions)\n", pattern == t_noise_xkpsk3 ? "XKpsk3" : "IKpsk2");
     return 0;
 }

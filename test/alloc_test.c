@@ -341,6 +341,49 @@ static int t_secret(void)
     s_watch_set(key, 32u);
     duct_del(key);
     CHECK(atomic_load(&s_wiped) == 1, "an aligned secret is wiped whole");
+
+    typedef struct {
+        uint32_t hdr;
+        uint8_t  tail[];
+    } fam_t;
+    auto fam = duct_new_secret(fam_t, 1, 0, 48);
+    CHECK(fam && duct_byte_len(fam) == sizeof(fam_t) + 48u && s_hdr(fam)->secret
+              && s_header_clean(fam, true),
+          "4-arg secret allocates FAM object with exact total byte length");
+    duct_at(fam)->hdr = 0x12345678u;
+    memset(duct_at(fam)->tail, 0xef, 48u);
+    s_watch_set(fam, sizeof(fam_t) + 48u);
+    auto fam_at = (const unsigned char *)fam;
+    bool fam_arena = s_hdr(fam)->arena != 0u;
+    duct_del(fam);
+    CHECK(s_released_zero(fam_at, sizeof(fam_t) + 48u, fam_arena),
+          "4-arg FAM secret wipes header and tail whole");
+    return 0;
+}
+
+static int t_tail(void)
+{
+    typedef struct {
+        uint32_t tag;
+        uint8_t  payload[];
+    } fam_t;
+
+    auto p = duct_new(fam_t, 1u, 0u, 37u);
+    CHECK(p && duct_byte_len(p) == sizeof(fam_t) + 37u && s_header_clean(p, false),
+          "4-arg duct_new returns duct_ptr_t with sizeof(T)+tail");
+    duct_at(p)->tag = 99u;
+    duct_at(p)->payload[36] = 0xa5u;
+    duct_del(p);
+
+    auto z = duct_new(fam_t, 2u, 64u, 16u);
+    CHECK(z && ((uintptr_t)z & 63u) == 0u && duct_byte_len(z) == 2u * sizeof(fam_t) + 16u,
+          "4-arg duct_new supports array count + alignment + tail");
+    duct_del(z);
+
+    CHECK(!duct_new(fam_t, 1u, 0u, SIZE_MAX), "tail overflow refuses allocation");
+#if SIZE_MAX > UINT32_MAX
+    CHECK(!duct_new(fam_t, 1u, 0u, (size_t)UINT32_MAX), "4-arg past 4 GiB refuses allocation");
+#endif
     return 0;
 }
 
@@ -386,6 +429,26 @@ static int t_try_share(void)
     duct_del(p);
     CHECK(!p && atomic_load(&s_frees) == before + 1u,
           "every dropped claim leaves the last drop to free the block once");
+    return 0;
+}
+
+static int t_tag(void)
+{
+    auto a = duct_new(obj_t);
+    CHECK(a && duct_tag_get(a) == 0u, "a fresh block reads tag zero");
+    duct_tag_set(a, 3u);
+    CHECK(duct_tag_get(a) == 3u, "the tag round-trips both bits");
+    duct_tag_set(a, duct_tag_get(a) & ~1u);
+    CHECK(duct_tag_get(a) == 2u, "a cleared bit leaves the other one standing");
+    auto held = duct_share(a);
+    CHECK(duct_tag_get(held) == 2u, "the tag survives a share");
+    auto b = duct_new(obj_t);
+    duct_tag_set(b, 1u);
+    CHECK(duct_tag_get(a) == 2u && duct_tag_get(b) == 1u,
+          "two blocks carry their tags apart");
+    duct_del(held);
+    duct_del(b);
+    duct_del(a);
     return 0;
 }
 
@@ -635,8 +698,8 @@ static int t_decl(void)
 int main(void)
 {
     static int (*const tests[])(void) = {
-        t_single, t_array, t_typed, t_align, t_place, t_refuse, t_secret, t_share, t_try_share,
-        t_touched, t_threads, t_del_fn, t_auto_del, t_zero, t_decl,
+        t_single, t_array, t_typed, t_align, t_place, t_refuse, t_secret, t_tail, t_share, t_try_share,
+        t_tag, t_touched, t_threads, t_del_fn, t_auto_del, t_zero, t_decl,
     };
     for (size_t i = 0u; i < sizeof tests / sizeof tests[0]; ++i)
         if (tests[i]())
