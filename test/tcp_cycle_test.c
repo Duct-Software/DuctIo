@@ -272,7 +272,7 @@ static const char *s_drain(duct_engine_t *io, const cell_t *cell)
             fprintf(stderr, "tcp_cycle: %s: stalled with the accepting end at %u and the "
                     "dialing end at %u of %u frames\n",
                     cell->name, acc, dial, (unsigned)frame_count);
-            duct_engine_stats_print(io, stderr, "tcp_cycle");
+            duct_engine_stats_print(io, "tcp_cycle");
             return "stalled";
         }
         th_sleep_ms(10u);

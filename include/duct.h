@@ -753,14 +753,15 @@ typedef struct duct_rt_stats {
  */
 bool duct_engine_stats(duct_engine_t *e, duct_rt_stats_t *out);
 
-/** @brief Print the runtime counters to @p out as log lines, each led by @p tag after its stamp.
+/** @brief Print the runtime counters as log lines, each led by @p tag after its
+ *  stamp; the lines go where the process sends its log.
  *  The figures are the ones @ref duct_engine_stats sums. The first line is the
  *  conn pool's refusals. A build with counters compiled out adds one line saying
  *  so and stops; any other adds six, led @c fastpath, @c offload,
  *  @c train flush, @c tcp, @c drops and @c backpressure. A null argument prints
  *  nothing. The totals are final once @ref duct_engine_stop has returned.
  */
-void duct_engine_stats_print(duct_engine_t *e, FILE *out, const char *tag);
+void duct_engine_stats_print(duct_engine_t *e, const char *tag);
 
 /** @brief Declare a statistics section on a running engine.
  *  The table and its names are copied, and the engine keeps a shard of @c shard_size

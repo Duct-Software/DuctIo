@@ -497,12 +497,16 @@ typedef struct {
 static duct_worker_module_state_t s_wmod;
 
 duct_msg_chain_decl(duct_msg_log_line,
-    FILE           *out;
     uint16_t        len;   /**< Body bytes, a line never passes log_line_max. */
     duct_log_lvl_t  lvl;
     uint8_t         spare;
     uint32_t        blk;
     char            text[];
+);
+
+duct_msg_chain_decl(duct_msg_log_flush,
+    struct duct_log_flush_wait *wait; /**< The waiting thread's tally, null for a batch's own write task. */
+    uint32_t                     gen;  /**< The tally's epoch the message belongs to. */
 );
 
 /* A pooled node's block returns with the thread's next release commit and
@@ -511,11 +515,26 @@ duct_msg_chain_decl(duct_msg_log_line,
 static duct_exec_rc_t s_msg_exec_log_line(void *self)
 {
     auto m = (duct_msg_log_line *)self;
-    duct_log_cell_put(m->out, m->lvl, m->text, m->len);
+    duct_log_cell_put(m->lvl, m->text, m->len);
     if (m->blk == duct_blk_none)
         return duct_msg_done(m);
     duct_block_pool_release_defer(&s_wmod.log_blocks, m->blk);
     return exec_done;
+}
+
+/* The batch's own write task and a flush-all's per-worker task land here: the
+ * worker writes its region, then answers its waiter — the generation keeps a
+ * straggler of a timed-out batch off the next one's count. */
+static duct_exec_rc_t s_msg_exec_log_flush(void *self)
+{
+    auto m = (duct_msg_log_flush *)self;
+    duct_log_flush();
+    if (m->wait && duct_atomic_load(&m->wait->gen, acquire) == m->gen) {
+        auto left = duct_atomic_fetch(sub, &m->wait->count, 1u, acq_rel);
+        if (left == 1u)
+            duct_futex_wake(&m->wait->count, 1u);
+    }
+    return duct_msg_done(m);
 }
 
 static thread_local unsigned s_log_pick;
@@ -544,7 +563,7 @@ static unsigned s_log_warm_pick(void)
     return id;
 }
 
-static bool s_log_handoff(FILE *out, duct_log_lvl_t lvl, const char *line, size_t len)
+static bool s_log_handoff(duct_log_lvl_t lvl, const char *line, size_t len)
 {
     auto id = s_log_warm_pick();
     auto blk = duct_block_pool_acquire(&s_wmod.log_blocks);
@@ -558,7 +577,6 @@ static bool s_log_handoff(FILE *out, duct_log_lvl_t lvl, const char *line, size_
         m->msg.exec_fn = s_msg_exec_log_line;
         m->msg.arg = (void *)msg_kind_log_line;
     }
-    m->out = out;
     m->len = (uint16_t)len;
     m->lvl = lvl;
     m->blk = blk;
@@ -573,9 +591,62 @@ static bool s_log_handoff(FILE *out, duct_log_lvl_t lvl, const char *line, size_
     return true;
 }
 
-duct_log_handoff_fn duct_worker_log_handoff(void)
+/* The worker's own write task: the message lands in this worker's stack, in
+ * the tail, so the io lines queued ahead of it glue into the region first and
+ * the task writes everything at once. No node, or the thread is no worker —
+ * the region writes here and the batch ends. */
+static bool s_log_arm(void)
 {
-    return s_log_handoff;
+    auto m = duct_msg_new(duct_msg_log_flush, s_msg_exec_log_flush, msg_kind_log_flush);
+    bool posted = m && duct_worker_post_ctrl_msg(duct_worker_self(), &m->msg);
+    if (!posted) {
+        if (m)
+            duct_msg_done(m);
+        duct_log_flush();
+        return false;
+    }
+    return true;
+}
+
+/* The fatal flush: every worker writes its batch while the calling thread
+ * waits, bounded. The tally lives in this thread's storage — a worker past
+ * the bound touches live memory later, and its epoch keeps it off the next
+ * batch's count. */
+static void s_log_flush_all(void)
+{
+    auto self = duct_worker_self();
+    auto n = s_wmod.n_workers;
+    /* A worker's own region writes here: the tally counts the workers the
+     * flush tasks go to, and its own region answers by this call alone. */
+    duct_do_if(self != duct_worker_none, duct_log_flush());
+    static thread_local duct_log_flush_wait_t wait;
+    uint32_t mine = duct_atomic_fetch(add, &wait.gen, 1u, acq_rel) + 1u;
+    duct_atomic_store(&wait.count, n - (self < n ? 1u : 0u), release);
+    for (unsigned i = 0u; i < n; ++i) {
+        if (i == self)
+            continue;
+        auto m = duct_msg_new(duct_msg_log_flush, s_msg_exec_log_flush, msg_kind_log_flush);
+        if (!m) {
+            duct_atomic_fetch(sub, &wait.count, 1u, acq_rel); /* this worker gets no message */
+            continue;
+        }
+        m->wait = &wait;
+        m->gen = mine;
+        if (!duct_worker_post_ctrl_msg(i, &m->msg)) {
+            duct_msg_done(m);
+            duct_atomic_fetch(sub, &wait.count, 1u, acq_rel); /* this worker does not answer */
+        }
+    }
+    duct_drain_wait(&wait.count, duct_sync_bound_ms);
+}
+
+static const duct_log_engine_t s_log_engine = {
+    .handoff = s_log_handoff, .arm = s_log_arm, .flush_all = s_log_flush_all,
+};
+
+const duct_log_engine_t *duct_worker_log_engine(void)
+{
+    return &s_log_engine;
 }
 
 #if DUCT_RUNTIME_STATS
@@ -8272,7 +8343,7 @@ void duct_worker_thread_entry(unsigned worker_id)
     duct_atomic_store(&w->started, 1u, release);
     duct_futex_wake(&w->started, 1);
     s_run_loop(w);
-    duct_log_way(duct_log_way_now);
+    duct_log_way(duct_log_way_sync);
     duct_coop_fini(&w->coop);
     s_this_worker = nullptr;
     duct_stats_unbind();
@@ -8716,6 +8787,13 @@ static void s_ctrl_abandon_log_line(duct_msg_log_line *m)
         duct_msg_done(m);
     else
         duct_block_pool_release(&s_wmod.log_blocks, m->blk, 0u);
+}
+
+/** @brief Give a stranded flush task's node back; the tally it answers is the
+ *  waiting thread's own storage, so there is nothing to undo. */
+static void s_ctrl_abandon_log_flush(duct_msg_log_flush *m)
+{
+    duct_msg_done(m);
 }
 
 /* One case per kind of the ctrl list, calling its handler on the message cast to the kind's type; the

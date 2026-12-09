@@ -1159,9 +1159,13 @@ static size_t s_fake_engine_seal_size([[maybe_unused]] duct_seal_engine_t *e, si
     return ct_len + 1u;
 }
 
-static void s_fake_engine_seal([[maybe_unused]] duct_seal_engine_t *e,
-                               [[maybe_unused]] const duct_view_u8 *spans,
-                               [[maybe_unused]] size_t n, [[maybe_unused]] duct_view_u8 dst) {}
+static duct_result_t s_fake_engine_seal([[maybe_unused]] duct_seal_engine_t *e,
+                                        [[maybe_unused]] const duct_view_u8 *spans,
+                                        [[maybe_unused]] size_t n,
+                                        [[maybe_unused]] duct_view_u8 dst)
+{
+    return rc_ok;
+}
 
 /** @brief T19 only: records that duct_worker_tls_ensure_started actually
  *  reached the engine, and with which codec — never calls ctx->tx_append

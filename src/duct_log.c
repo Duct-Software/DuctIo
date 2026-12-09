@@ -12,11 +12,20 @@
  *  down — reads the level word between the stamp and the text; a colored
  *  console leaves it out and carries the level in the line's color.
  *
- *  A finished line goes to the process's logger when one is installed, to the
- *  stream otherwise. The logger is one atomic pointer read once per line, so a
- *  line meets the old logger or the new. Color rides the write, never the
- *  line: a colored span is framed by its level's escape and one reset at the
- *  flush, so every file receives the very bytes that were built.
+ *  The process names the sink: with a logger installed, the thread's finished
+ *  lines join its batch — the worker's own lines in its region, an io thread's
+ *  handed to a worker — and the batch leaves through the logger at the start
+ *  of the worker's next pass, one @c write per run of one level and one
+ *  @c flush per batch. With no logger, the level picks the console stream, and
+ *  the batch frames each run of one level in its level's color at the write.
+ *  @c duct_log_sync skips every batch and hands the line to the logger or the
+ *  console at once.
+ *
+ *  Color rides the write, never the line: a colored span is framed by its
+ *  level's escape and one reset at the write, so every sink receives the very
+ *  bytes that were built. A console run bound for @c stderr flushes @c stdout
+ *  first, so a @c 2>&1 pipe never lets @c stderr jump ahead of the buffered
+ *  @c stdout lines.
  */
 
 #include "duct_core.h"
@@ -83,24 +92,26 @@ static constexpr struct lvl_word log_lvl_name[] = {
 /** @brief The installed logger, nullptr for none. */
 static const duct_logger_t * _Atomic s_logger;
 
-static _Atomic duct_log_handoff_fn s_handoff;
+/** @brief The engine's handoff, arm and flush-all, registered at launch, nullptr
+ *  on every thread whose way is @c sync.
+ */
+static const duct_log_engine_t * _Atomic s_engine;
 
 /** @brief Color verdicts of the two standard streams, fixed at engine launch;
- *  every other out is a file and colors never. */
+ *  every other sink is a file and colors never. */
 static bool s_color_err, s_color_out;
 
 static thread_local duct_log_way_t s_way;
 
 typedef struct {
-    FILE          *out;
-    uint32_t       len;
-    duct_log_lvl_t lvl;    /**< Was spare: the key of the color group of a flush. */
-    uint8_t        pad[3];
+    uint32_t       len;  /**< The line with its stamp and newline, bytes. */
+    duct_log_lvl_t lvl;  /**< The level the run is grouped by, the console stream it names. */
 } log_rec_t;
 
 typedef enum : uint8_t {
-    cell_idle,
-    cell_writing,
+    cell_idle,    /**< Records none. */
+    cell_armed,   /**< Records stand, the writing task is posted to this worker's stack. */
+    cell_writing, /**< The final walk runs on this thread: a line born inside it leaves at once. */
 } log_cell_state_t;
 
 typedef struct {
@@ -111,12 +122,16 @@ typedef struct {
 
 static thread_local log_cell_t *s_cell;
 
-/** @brief Stamp state of one thread. */
+static void s_emit(duct_log_lvl_t lvl, const char *line, size_t total, bool sync);
+
+/** @brief Stamp state of one thread, shared by @c duct_log and @c duct_log_sync. */
 typedef struct {
     duct_tickwall_t wall;  /**< Wall clock the seconds and milliseconds are read from. */
     int64_t         start; /**< Epoch second the head's minute began at, 0 before the first line. */
     char            head[sizeof log_blank_head]; /**< RFC month, day, hour and minute of that minute as MMM 00 00:00:. */
 } log_stamp_t;
+
+static thread_local log_stamp_t s_stamp;
 
 /** @brief Write @p value at @p at as @p width decimal digits, zero padded.
  *  A value wider than @p width keeps its low digits.
@@ -146,37 +161,54 @@ static void s_minute(log_stamp_t *stamp, int64_t sec)
     s_digits(stamp->head + 10, (unsigned)local.tm_min, 2u);
 }
 
+FILE *duct_log_console(duct_log_lvl_t lvl)
+{
+    switch (lvl) {
+    case duct_log_lvl_info:
+    case duct_log_lvl_dbg:
+    case duct_log_lvl_warn:
+        return stdout;
+    case duct_log_lvl_err:
+    case duct_log_lvl_fatal:
+        break;
+    }
+    return stderr;
+}
+
 /** @brief Whether the stream @p out draws color; the verdict is runtime-fixed. */
 static bool s_color_stream(FILE *out)
 {
     return out == stderr ? s_color_err : out == stdout && s_color_out;
 }
 
-static void s_write_now(FILE *out, duct_log_lvl_t lvl, const char *line, size_t total)
+/** @brief Write one run of whole lines of one level to its console stream.
+ *
+ *  A run bound for @c stderr flushes @c stdout first — @c stderr is not
+ *  buffered and would otherwise jump ahead of the @c stdout a @c 2>&1 pipe
+ *  holds. A colored stream frames the run in its level's escape and one reset;
+ *  a plain one takes the bytes bare.
+ */
+static void s_console_write(duct_log_lvl_t lvl, const char *line, size_t len)
 {
-    auto logger = duct_atomic_load(&s_logger, acquire);
-    if (!logger) {
-        auto esc = log_lvl_color[lvl];
-        if (!esc.len || !s_color_stream(out)) {
-            duct_discard fwrite(line, 1u, total, out);
-            return;
-        }
-        char buf[log_line_max + 16u]; /* the widest head + the line + one reset */
-        memcpy(buf, esc.sgr, esc.len);
-        memcpy(buf + esc.len, line, total);
-        memcpy(buf + esc.len + total, "\x1b[0m", 4u);
-        duct_discard fwrite(buf, 1u, esc.len + total + 4u, out);
+    FILE *out = duct_log_console(lvl);
+    duct_do_if(out == stderr, fflush(stdout));
+    auto esc = log_lvl_color[lvl];
+    if (!esc.len || !s_color_stream(out)) {
+        duct_discard fwrite(line, 1u, len, out);
         return;
     }
-    logger->write(logger->ctx, out, line, total);
-    if (logger->flush)
-        logger->flush(logger->ctx);
+    /* The line the builder handed over never passes log_line_max, so the
+     * framed run fits its buffer with the escape and the reset in. */
+    char buf[log_line_max + 16u]; /* the widest head + the line + one reset */
+    memcpy(buf, esc.sgr, esc.len);
+    memcpy(buf + esc.len, line, len);
+    memcpy(buf + esc.len + len, "\x1b[0m", 4u);
+    duct_discard fwrite(buf, 1u, esc.len + len + 4u, out);
 }
 
-/* The records of one group share the stream and the level: the walk squeezes
- * each group's bodies together in place, closing the holes the record heads
- * leave between them, and a colored console group is framed by its level's
- * escape and one reset at the write. */
+/* The records of one run share the level: the walk squeezes each run's bodies
+ * together in place, closing the holes the record heads leave between them,
+ * and hands the run to the logger or frames it for the console. */
 static void s_cell_write(log_cell_t *cell)
 {
     auto logger = duct_atomic_load(&s_logger, acquire);
@@ -189,7 +221,7 @@ static void s_cell_write(log_cell_t *cell)
         while (end < cell->used) {
             log_rec_t next;
             memcpy(&next, cell->data + end, sizeof next);
-            if (next.out != head.out || next.lvl != head.lvl)
+            if (next.lvl != head.lvl)
                 break;
             end += sizeof next + next.len;
         }
@@ -203,25 +235,10 @@ static void s_cell_write(log_cell_t *cell)
             to += rec.len;
             walk = rbody + rec.len;
         }
-        auto esc = log_lvl_color[head.lvl];
-        if (logger) {
-            logger->write(logger->ctx, head.out, cell->data + flat, to - flat);
-        } else if (esc.len && s_color_stream(head.out)) {
-            size_t span = to - flat;
-            if (span <= log_line_max) {
-                char buf[log_line_max + 16u];
-                memcpy(buf, esc.sgr, esc.len);
-                memcpy(buf + esc.len, cell->data + flat, span);
-                memcpy(buf + esc.len + span, "\x1b[0m", 4u);
-                duct_discard fwrite(buf, 1u, esc.len + span + 4u, head.out);
-            } else {
-                fwrite(esc.sgr, 1u, esc.len, head.out);
-                fwrite(cell->data + flat, 1u, span, head.out);
-                fwrite("\x1b[0m", 1u, 4u, head.out);
-            }
-        } else {
-            duct_discard fwrite(cell->data + flat, 1u, to - flat, head.out);
-        }
+        if (logger)
+            logger->write(logger->ctx, head.lvl, cell->data + flat, to - flat);
+        else
+            s_console_write(head.lvl, cell->data + flat, to - flat);
         flat = to;
         at = end;
     }
@@ -229,32 +246,47 @@ static void s_cell_write(log_cell_t *cell)
         logger->flush(logger->ctx);
 }
 
-void duct_log_cell_put(FILE *out, duct_log_lvl_t lvl, const char *line, size_t len)
+static bool s_cell_arm(void)
+{
+    auto engine = duct_atomic_load(&s_engine, acquire);
+    return engine->arm(); /* false — the arm wrote the region here */
+}
+
+void duct_log_cell_put(duct_log_lvl_t lvl, const char *line, size_t len)
 {
     auto cell = s_cell ? s_cell
               : (s_cell = duct_at(duct_new(log_cell_t, 1u, 0u, duct_log_cell_bytes)));
     if (!cell || cell->state == cell_writing) {
-        s_write_now(out, lvl, line, len);
+        s_emit(lvl, line, len, true); /* no memory for a region, or a line born inside the walk */
         return;
     }
     size_t need = sizeof(log_rec_t) + len;
     if (cell->used + need > duct_log_cell_bytes)
-        duct_log_flush();
-    log_rec_t head = { .out = out, .len = (uint32_t)len, .lvl = lvl };
+        duct_log_flush(); /* the valve: the region is full, this pass writes it here */
+    log_rec_t head = { .len = (uint32_t)len, .lvl = lvl };
     memcpy(cell->data + cell->used, &head, sizeof head);
     memcpy(cell->data + cell->used + sizeof head, line, len);
     cell->used += need;
+    if (cell->state == cell_idle)
+        cell->state = s_cell_arm() ? cell_armed : cell_idle;
 }
 
 void duct_log_flush(void)
 {
     auto cell = s_cell;
-    if (!cell || !cell->used || cell->state == cell_writing)
-        return;
+    duct_do_if(!cell || cell->state != cell_armed, return);
     cell->state = cell_writing;
     s_cell_write(cell);
     cell->used = 0u;
     cell->state = cell_idle;
+}
+
+void duct_log_flush_all(void)
+{
+    duct_log_flush(); /* this thread's region — at once */
+    auto engine = duct_atomic_load(&s_engine, acquire);
+    if (engine && engine->flush_all) /* a host thread calls it too — the registration may be gone */
+        engine->flush_all();
 }
 
 void duct_log_way(duct_log_way_t way)
@@ -267,9 +299,9 @@ void duct_log_way(duct_log_way_t way)
     s_way = way;
 }
 
-void duct_log_engine_set(duct_log_handoff_fn handoff)
+void duct_log_engine_set(const duct_log_engine_t *engine)
 {
-    duct_atomic_store(&s_handoff, handoff, release);
+    duct_atomic_store(&s_engine, engine, release);
 }
 
 void duct_log_color_init(void)
@@ -280,20 +312,22 @@ void duct_log_color_init(void)
     s_color_out = duct_file_color_vt(stdout);
 }
 
-/* The head is rebuilt when the clock leaves its minute. The unsigned difference sends a clock
- * stepped back to the rebuild as well. A line's tag, when the call carries one, renders into
- * the bracketed field after the stamp; the level word of a plain sink rides after the field,
- * and a colored console carries the level in the color of the whole line instead. */
-static void s_line_v(FILE *out, const char *tag, duct_log_lvl_t lvl, const char *fmt, va_list args)
+/* One line builder for duct_log and duct_log_sync: the head is rebuilt when the
+ * clock leaves its minute; the unsigned difference sends a clock stepped back
+ * to the rebuild as well. The tag, when the call carries one, renders into the
+ * bracketed field after the stamp; the level word of a plain sink rides after
+ * the field, and a colored console carries the level in the color of the whole
+ * line instead. The sink is the logger while one stands, else the level's
+ * console stream — both read here, at build time, where the word is decided. */
+static size_t s_line(const char *tag, duct_log_lvl_t lvl, const char *fmt, va_list args,
+                     char line[static log_line_max])
 {
-    static thread_local log_stamp_t stamp;
-    char line[log_line_max];
-    uint64_t wall = duct_tickwall_read_ns(&stamp.wall, log_resync_ns);
+    uint64_t wall = duct_tickwall_read_ns(&s_stamp.wall, log_resync_ns);
     int64_t sec = (int64_t)(wall / log_second_ns);
-    if ((uint64_t)(sec - stamp.start) >= log_minute_s)
-        s_minute(&stamp, sec);
-    memcpy(line, stamp.head, log_head_len);
-    s_digits(line + log_head_len, (unsigned)(sec - stamp.start), 2u);
+    if ((uint64_t)(sec - s_stamp.start) >= log_minute_s)
+        s_minute(&s_stamp, sec);
+    memcpy(line, s_stamp.head, log_head_len);
+    s_digits(line + log_head_len, (unsigned)(sec - s_stamp.start), 2u);
     line[log_head_len + 2u] = '.';
     s_digits(line + log_head_len + 3u, (unsigned)(wall % log_second_ns / log_milli_ns), 3u);
     line[log_stamp_len - 1u] = ' ';
@@ -309,38 +343,82 @@ static void s_line_v(FILE *out, const char *tag, duct_log_lvl_t lvl, const char 
         memset(line + at, ' ', pad);
         at += pad;
     }
-    auto word = log_lvl_name[lvl];
-    if (!s_color_stream(out) || duct_atomic_load(&s_logger, acquire)
-        || s_way == duct_log_way_handoff) {
+    auto logger = duct_atomic_load(&s_logger, acquire);
+    if (logger || !s_color_stream(duct_log_console(lvl))) {
+        auto word = log_lvl_name[lvl];
         memcpy(line + at, word.name, word.len);
         memset(line + at + word.len, ' ', log_lvl_w - word.len + 1u);
         at += log_lvl_w + 1u;
     }
-    size_t room = sizeof line - at - 1u;
+    size_t room = log_line_max - at - 1u;
     int wanted = vsnprintf(line + at, room, fmt, args);
     size_t len = wanted < 0 ? 0u : (size_t)wanted < room ? (size_t)wanted : room - 1u;
     if (wanted >= 0 && (size_t)wanted >= room)
         memcpy(line + at + len - 3u, "...", 3u);
     line[at + len] = '\n';
-    size_t total = at + len + 1u;
-    if (s_way == duct_log_way_cell) {
-        duct_log_cell_put(out, lvl, line, total);
-        return;
-    }
-    if (s_way == duct_log_way_handoff) {
-        auto handoff = duct_atomic_load(&s_handoff, acquire);
-        if (handoff(out, lvl, line, total))
-            return;
-    }
-    s_write_now(out, lvl, line, total);
+    return at + len + 1u;
 }
 
-void duct_log(FILE *out, const char *tag, duct_log_lvl_t lvl, const char *fmt, ...)
+/** @brief Write one line out at once: the logger takes it and its flush
+ *  answers in the same call — a single line's write and its fate land
+ *  together — else the level's console stream takes the bytes.
+ */
+static void s_write_now(duct_log_lvl_t lvl, const char *line, size_t total)
 {
+    auto logger = duct_atomic_load(&s_logger, acquire);
+    if (logger) {
+        logger->write(logger->ctx, lvl, line, total);
+        if (logger->flush)
+            logger->flush(logger->ctx);
+        return;
+    }
+    s_console_write(lvl, line, total);
+}
+
+/** @brief Send a built line its way: a sync line leaves at once, the rest
+ *  follows the thread's way, and a line whose way cannot hold it — no engine,
+ *  no batch memory, a region mid-write — leaves at once too.
+ */
+static void s_emit(duct_log_lvl_t lvl, const char *line, size_t total, bool sync)
+{
+    if (sync) {
+        s_write_now(lvl, line, total);
+        return;
+    }
+    switch (s_way) {
+    case duct_log_way_handoff: {
+        auto engine = duct_atomic_load(&s_engine, acquire);
+        if (engine->handoff(lvl, line, total))
+            return;
+        break;
+    }
+    case duct_log_way_cell:
+        duct_log_cell_put(lvl, line, total);
+        return;
+    case duct_log_way_sync:
+        break;
+    }
+    s_write_now(lvl, line, total);
+}
+
+void duct_log(const char *tag, duct_log_lvl_t lvl, const char *fmt, ...)
+{
+    char line[log_line_max];
     va_list args;
     va_start(args, fmt);
-    s_line_v(out, tag, lvl, fmt, args);
+    size_t total = s_line(tag, lvl, fmt, args, line);
     va_end(args);
+    s_emit(lvl, line, total, false);
+}
+
+void duct_log_sync(const char *tag, duct_log_lvl_t lvl, const char *fmt, ...)
+{
+    char line[log_line_max];
+    va_list args;
+    va_start(args, fmt);
+    size_t total = s_line(tag, lvl, fmt, args, line);
+    va_end(args);
+    s_emit(lvl, line, total, true);
 }
 
 void duct_logger_init(const duct_logger_t *logger)

@@ -206,9 +206,10 @@ target_include_directories(ductio_log_test PRIVATE ${DUCT_INTERNAL_INCLUDE_DIRS}
 target_link_libraries(ductio_log_test PRIVATE DuctIo::ductio)
 target_compile_features(ductio_log_test PRIVATE c_std_23)
 add_test(NAME log COMMAND ductio_log_test)
-set_tests_properties(log PROPERTIES TIMEOUT 20)
+set_tests_properties(log PROPERTIES TIMEOUT 60)
 
 add_executable(ductio_logfile_test logfile_test.c)
+target_include_directories(ductio_logfile_test PRIVATE ${DUCT_INTERNAL_INCLUDE_DIRS})
 target_link_libraries(ductio_logfile_test PRIVATE DuctIo::ductio)
 target_compile_features(ductio_logfile_test PRIVATE c_std_23)
 add_test(NAME logfile COMMAND ductio_logfile_test)

@@ -5,7 +5,7 @@
  * @file https_server.c
  * @brief Primitive HTTPS server built from the public API only:
  * duct_wire_create_sealed wraps a per-listener SSL_CTX,
- * TLS 1.3 pinned by the adapter itself. on_frame only ever sees decrypted
+ * TLS 1.3 chosen by duct_tls_openssl_vtbl_create. on_frame only ever sees decrypted
  * bytes — no SSL type or handshake state anywhere in this file.
  *
  * main() generates a self-signed cert, starts the engine, binds the
@@ -87,7 +87,7 @@ s_page_for(const char *path)
     if (strcmp(path, "/about") == 0)
         return (http_page_t){ "200 OK",
             "<html><body><p>Served by duct_wire_create_sealed + "
-            "duct_tls_openssl_vtbl, one SSL_CTX per listener.</p></body></html>" };
+            "duct_tls_openssl_vtbl_create, one SSL_CTX per listener.</p></body></html>" };
     return (http_page_t){ "404 Not Found",
         "<html><body><h1>404 Not Found</h1></body></html>" };
 }
@@ -278,6 +278,8 @@ int main(void)
                   *client_ctx = nullptr;
     duct_engine_t *io = nullptr;
     duct_wire_t   *tls_wire = nullptr;
+    const duct_seal_engine_vtbl_t *tls_vt = nullptr;
+    duct_tls_cfg_t tls_cfg = {};
     duct_proto_t  *proto = nullptr;
     pthread_t      client_th;
     const char    *err = nullptr;
@@ -299,9 +301,14 @@ int main(void)
     io = duct_engine_launch(&(duct_engine_cfg_t){ .io_threads = 1, .workers = 1 });
     if (!io) { err = "engine launch failed"; goto cleanup; }
 
+    if (duct_tls_openssl_vtbl_create(&tls_vt, server_ctx, TLS1_3_VERSION, 0u) != rc_tls_ok) {
+        err = "tls vtbl create failed";
+        goto cleanup;
+    }
+    tls_cfg = (duct_tls_cfg_t){ .ctx = server_ctx };
     tls_wire = duct_wire_create_sealed(&(duct_sealed_wire_cfg_t){
-            .inner = nullptr, .engine = duct_tls_openssl_vtbl(),
-            .engine_cfg = server_ctx, .role = seal_role_responder,
+            .inner = nullptr, .engine = tls_vt,
+            .engine_cfg = &tls_cfg, .role = seal_role_responder,
             .framing = seal_framing_stream });
     if (!tls_wire) { err = "tls wire create failed"; goto cleanup; }
     proto = duct_proto_create(&(duct_proto_cfg_t){
@@ -333,6 +340,7 @@ cleanup:
         duct_engine_destroy(io);
     }
     duct_proto_destroy(proto); /* frees tls_wire too, via owned_wire above */
+    duct_tls_openssl_vtbl_destroy(&tls_vt);
     SSL_CTX_free(server_ctx);
     SSL_CTX_free(client_ctx);
     X509_free(cert);

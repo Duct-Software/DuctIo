@@ -1447,7 +1447,7 @@ static size_t s_seal_size(duct_seal_engine_t *eng, size_t ct_len)
     return ct_len + n * (tc->hdr_size + tc->overhead(tc, e->su->tag_len));
 }
 
-static void s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
+static duct_result_t s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
 {
     auto e = DUCT_CAST(noise_engine_t, base, eng);
     size_t pdu_max = e->base.vtbl->pdu_ct_max;
@@ -1456,7 +1456,8 @@ static void s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_
     size_t total = 0u;
     for (size_t i = 0u; i < n_spans; ++i)
         total += spans[i].size;
-    duct_fatal(total == 0u || !e->su || !out);
+    if (total == 0u || !e->su || !out)
+        return rc_invalid_arg;
 
     duct_view_u8 win_stk[s_seal_stk_spans]; /* bound typical stack window to 16 spans */
     duct_auto_del duct_ptr_t(duct_view_u8) win_heap = nullptr;
@@ -1491,6 +1492,7 @@ static void s_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_
         dst_rem -= got;
         remaining -= chunk;
     }
+    return rc_ok;
 }
 
 #define s_vtbl_common                           \

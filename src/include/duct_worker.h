@@ -47,7 +47,7 @@ bool duct_worker_module_init(unsigned n_workers, unsigned n_io,
 
 bool duct_worker_module_alive(void);
 
-duct_log_handoff_fn duct_worker_log_handoff(void);
+const duct_log_engine_t *duct_worker_log_engine(void);
 
 /** @brief Spawn worker threads + rendezvous on @c started flag. */
 bool duct_worker_module_start_threads(void);

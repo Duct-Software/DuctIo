@@ -249,7 +249,7 @@ duct_coro_queue_put(duct_coro_queue_t *queue, duct_coro_t *coro)
         duct_coro_queue_enqueue(queue, coro, coop_run);
         break;
     default:
-        duct_log(stderr, "duct", duct_log_lvl_info, "coro queue put: invalid coro state %u, dropping coro %p",
+        duct_log("duct", duct_log_lvl_info, "coro queue put: invalid coro state %u, dropping coro %p",
                  (unsigned)coro->state, (void *)coro);
         break;
     }

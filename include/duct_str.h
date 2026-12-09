@@ -301,7 +301,7 @@ duct_hex_encode(const uint8_t *in, size_t size, char *out)
  *  The text is 2 * sizeof(a) digits and a NUL, and lasts to the end of the enclosing block. A
  *  pointer in place of an array stops the build.
  *  @code
- *  duct_log(stdout, "digest %s", duct_hex_text(list->digest));
+ *  duct_log("duct", duct_log_lvl_info, "digest %s", duct_hex_text(list->digest));
  *  @endcode
  */
 #define duct_hex_text(a) duct_hex_encode(duct_array_start(a), sizeof(a), (char[2u * sizeof(a) + 1u]){})

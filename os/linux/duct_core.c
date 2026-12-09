@@ -77,7 +77,7 @@ duct_result_t duct_x_vnet_offload(int fd)
         return rc_ok;
     if (ioctl(fd, TUNSETOFFLOAD, tcp) == 0)
         return rc_not_supported;
-    duct_log_err(stderr, duct_sock_err, "duct: tun offload refused, reads stay single packets");
+    duct_log_err(duct_sock_err, "duct: tun offload refused, reads stay single packets");
     return rc_fatal;
 }
 

@@ -705,7 +705,7 @@ static size_t s_custom_seal_size(duct_seal_engine_t *eng, size_t pt_len)
     return e->base.vtbl->pdu_overhead + pt_len;
 }
 
-static void s_custom_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n, duct_view_u8 dst)
+static duct_result_t s_custom_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n, duct_view_u8 dst)
 {
     auto e = DUCT_CAST(custom_eng_t, base, eng);
     size_t hdr = s_is_dgram(e) ? 0u : s_len_prefix;
@@ -717,7 +717,8 @@ static void s_custom_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, si
     uint8_t *out = dst.data;
     uint64_t seq = e->tx_seq++;
     size_t body_len = 1u + csz + pt_len + e->cfg->aead->tag_len;
-    duct_fatal(!out || dst.size < hdr + body_len);
+    if (!out || dst.size < hdr + body_len)
+        return rc_invalid_arg;
     if (hdr)
         duct_store_be16(out, (uint16_t)body_len);
 
@@ -734,6 +735,7 @@ static void s_custom_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, si
     duct_view_cu8 nonce_v = { .data = nonce, .size = aead->nonce_len };
     duct_view_u8 out_v = { .data = out + hdr + 1u + csz, .size = pt_len + aead->tag_len };
     duct_discard aead->seal(aead->prov_ctx, e->tx_ctx, nonce_v, ad, spans, n, out_v);
+    return rc_ok;
 }
 
 static duct_result_t s_custom_rekey(duct_seal_engine_t *eng, duct_unseal_ctx_t *ctx)

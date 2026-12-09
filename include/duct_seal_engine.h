@@ -197,8 +197,11 @@ typedef struct duct_seal_engine_vtbl {
     size_t (*seal_size)(duct_seal_engine_t *e, size_t ct_len);
     /** @brief Encrypt and seal @p n cleartext @p spans into destination slice @p dst.
      *  @p dst must be sized at least to the value returned by @c seal_size for this payload.
+     *  Returns @c rc_invalid_arg for an empty payload without @c fl_seal_empty, or a
+     *  @p dst that is null or short of the @c seal_size value; @c rc_ok when @p dst
+     *  holds the whole sealed PDU.
      */
-    void (*seal)(duct_seal_engine_t *e, const duct_view_u8 *spans, size_t n, duct_view_u8 dst);
+    duct_result_t (*seal)(duct_seal_engine_t *e, const duct_view_u8 *spans, size_t n, duct_view_u8 dst);
     /** @brief Emit graceful closure message (e.g. TLS close_notify) via @p ctx->tx_append.
      *  Optional; if null, connections close without a protocol termination alert.
      */

@@ -7,12 +7,13 @@
  *  Fills a @ref duct_seal_engine_vtbl_t. Built only when
  *  @c DUCT_WITH_OPENSSL is ON.
  *
- *  TLS 1.3 only, pinned per-instance in @c create regardless of what the
- *  caller's own @c SSL_CTX allows — keeps @ref duct_seal_engine_vtbl_t::pdu_overhead
- *  a single safe constant across every cipher suite TLS 1.3 negotiates:
- *  AES-GCM / ChaCha20-Poly1305, both 16-byte tags. Serves the server role:
- *  the vtbl fills @c create/@c unseal/@c seal_size/@c seal/@c close_notify,
- *  and a client-role first flight needs a @c start hook on top.
+ *  @c duct_tls_openssl_vtbl_create allocates the table for one protocol
+ *  version and returns it through @p out. @c pdu_overhead is the expansion of
+ *  that context's cipher list. A list whose suites do not share one expansion
+ *  is refused. @c engine_cfg is a caller-owned @ref duct_tls_cfg_t, its
+ *  @c SSL_CTX configured before @c create and borrowed for the life of every
+ *  conn. @c start emits the first flight only for the initiator.
+ *  @c duct_tls_openssl_vtbl_destroy releases the table.
  *
  *  @c seals_empty stays false, since @c SSL_write emits a record only for a
  *  non-empty cleartext: with @c inner == nullptr a sealed wire drops an
@@ -33,39 +34,31 @@
 extern "C" {
 #endif
 
-/** @brief The OpenSSL engine vtbl.
- *
- *  Pass to @ref duct_wire_create_sealed. @c engine_cfg for this vtbl must be
- *  a caller-owned @c SSL_CTX* cast to
- *  @c void*, fully configured — certificate, key, verify mode, ALPN,
- *  session cache, anything OpenSSL itself exposes — before the first conn
- *  binds. Borrowed, must outlive every conn this wire ever creates; one
- *  @c SSL_CTX backs any number of conns, each taking a cheap @c SSL_new.
- */
-const duct_seal_engine_vtbl_t *duct_tls_openssl_vtbl(void);
-
-/** @brief Copy this vtbl into @p out with @p hs_budget as
- *  @c engine_hs_budget.
- *
- *  0 keeps the default. No-op on @c nullptr @p out.
- */
-void duct_tls_openssl_vtbl_make(duct_seal_engine_vtbl_t *out, size_t hs_budget);
-
-/** @brief Configuration of the initiator-side vtbl.
- *  @c sni names a NUL-terminated server name the ClientHello carries, read and
- *  copied at each conn's creation; null leaves the hello without one. The
- *  storage is the caller's and may change between conns.
+/** @brief Per-conn TLS configuration, the sealed wire's @c engine_cfg.
+ *  @c sni names a NUL-terminated server name the initiator's ClientHello
+ *  carries, read at each conn's creation; null leaves the hello without one.
+ *  A responder given a name is refused. The storage is the caller's and may
+ *  change between conns.
  */
 typedef struct {
     SSL_CTX *ctx;
     const char *sni;
-} duct_tls_client_cfg_t;
+} duct_tls_cfg_t;
 
-/** @brief The initiator-side vtbl: @c engine_cfg is a @c duct_tls_client_cfg_t
- *  and @c start drives the first flight, ClientHello ahead, so a dial's first
- *  bytes on the wire are a TLS 1.3 record without a hand outside the engine.
- */
-const duct_seal_engine_vtbl_t *duct_tls_openssl_client_vtbl(void);
+typedef enum duct_tls_openssl_rc : int {
+    rc_tls_ok = 0,
+    rc_tls_invalid_arg,
+    rc_tls_no_memory,
+    rc_tls_version,
+    rc_tls_no_cipher,
+    rc_tls_cipher_mix,
+    rc_tls_unsupported,
+} duct_tls_openssl_rc_t;
+
+duct_tls_openssl_rc_t duct_tls_openssl_vtbl_create(const duct_seal_engine_vtbl_t **out, SSL_CTX *ctx,
+                                                 int version, size_t hs_budget);
+
+void duct_tls_openssl_vtbl_destroy(const duct_seal_engine_vtbl_t **vt);
 
 #ifdef __cplusplus
 }

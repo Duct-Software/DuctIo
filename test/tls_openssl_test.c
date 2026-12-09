@@ -383,52 +383,440 @@ static bool s_capture_append([[maybe_unused]] duct_unseal_ctx_t *self, duct_view
 static const char *sc_client_start(SSL_CTX *client_ctx)
 {
     static const char sni[] = "a4f9m2v7qk3wdu7xh1e5c6duct90b8.duct.software";
-    duct_tls_client_cfg_t cfg = { .ctx = client_ctx, .sni = sni };
-    auto vt = duct_tls_openssl_client_vtbl();
-    auto e = vt->create(vt,&cfg, seal_role_initiator);
-    if (!e)
+    const duct_seal_engine_vtbl_t *vt = nullptr;
+    duct_tls_cfg_t cfg = { .ctx = client_ctx, .sni = sni };
+    const char *err = nullptr;
+    duct_seal_engine_t *e = nullptr;
+    if (duct_tls_openssl_vtbl_create(&vt, client_ctx, TLS1_3_VERSION, 0u) != rc_tls_ok)
         return "client engine create failed";
+    e = vt->create(vt, &cfg, seal_role_initiator);
+    if (!e) {
+        err = "client engine create failed";
+        goto out;
+    }
     duct_unseal_ctx_t ctx = {};
     ctx.tx_append = s_capture_append;
     g_client_hello_len = 0u;
     vt->start(e, &ctx);
-    vt->destroy(e);
     if (g_client_hello_len < 76u)
-        return "start emitted no ClientHello";
-    if (g_client_hello[0] != 0x16 || g_client_hello[1] != 0x03 || g_client_hello[2] != 0x01)
-        return "the first flight is not a TLS handshake record";
-    if (g_client_hello[5] != 0x01)
-        return "the first flight is not a ClientHello";
-    size_t at = 44u + (size_t)g_client_hello[43];
-    at += 2u + (size_t)(g_client_hello[at] << 8u | g_client_hello[at + 1u]);
-    at += 1u + (size_t)g_client_hello[at];
-    if (at + 2u >= g_client_hello_len)
-        return "the ClientHello carries no extensions";
-    size_t ext_end = at + 2u + (size_t)(g_client_hello[at] << 8u | g_client_hello[at + 1u]);
-    if (ext_end > g_client_hello_len)
-        return "the captured ClientHello is cut short";
-    at += 2u;
-    const uint8_t *host = nullptr;
-    size_t host_len = 0u;
-    while (at + 4u <= ext_end) {
-        unsigned type = (unsigned)(g_client_hello[at] << 8u | g_client_hello[at + 1u]);
-        size_t len = (size_t)(g_client_hello[at + 2u] << 8u | g_client_hello[at + 3u]);
-        if (at + 4u + len > ext_end)
-            break;
-        if (type == 0u && len > 5u && g_client_hello[at + 4u + 2u] == 0u) {
-            size_t hl = (size_t)(g_client_hello[at + 4u + 3u] << 8u
-                               | g_client_hello[at + 4u + 4u]);
-            if (at + 4u + 5u + hl <= ext_end) {
-                host = g_client_hello + at + 4u + 5u;
-                host_len = hl;
+        err = "start emitted no ClientHello";
+    else if (g_client_hello[0] != 0x16 || g_client_hello[1] != 0x03 || g_client_hello[2] != 0x01)
+        err = "the first flight is not a TLS handshake record";
+    else if (g_client_hello[5] != 0x01)
+        err = "the first flight is not a ClientHello";
+    else {
+        size_t at = 44u + (size_t)g_client_hello[43];
+        at += 2u + (size_t)(g_client_hello[at] << 8u | g_client_hello[at + 1u]);
+        at += 1u + (size_t)g_client_hello[at];
+        if (at + 2u >= g_client_hello_len)
+            err = "the ClientHello carries no extensions";
+        else {
+            size_t ext_end = at + 2u + (size_t)(g_client_hello[at] << 8u | g_client_hello[at + 1u]);
+            const uint8_t *host = nullptr;
+            size_t host_len = 0u;
+            if (ext_end > g_client_hello_len)
+                err = "the captured ClientHello is cut short";
+            else {
+                at += 2u;
+                while (at + 4u <= ext_end) {
+                    unsigned type = (unsigned)(g_client_hello[at] << 8u | g_client_hello[at + 1u]);
+                    size_t len = (size_t)(g_client_hello[at + 2u] << 8u | g_client_hello[at + 3u]);
+                    if (at + 4u + len > ext_end)
+                        break;
+                    if (type == 0u && len > 5u && g_client_hello[at + 4u + 2u] == 0u) {
+                        size_t hl = (size_t)(g_client_hello[at + 4u + 3u] << 8u
+                                           | g_client_hello[at + 4u + 4u]);
+                        if (at + 4u + 5u + hl <= ext_end) {
+                            host = g_client_hello + at + 4u + 5u;
+                            host_len = hl;
+                        }
+                        break;
+                    }
+                    at += 4u + len;
+                }
+                if (!host || host_len != sizeof sni - 1u || memcmp(host, sni, host_len) != 0)
+                    err = "the ClientHello's server name is not the configured one";
             }
-            break;
         }
-        at += 4u + len;
     }
-    if (!host || host_len != sizeof sni - 1u || memcmp(host, sni, host_len) != 0)
-        return "the ClientHello's server name is not the configured one";
-    return nullptr;
+out:
+    if (e)
+        vt->destroy(e);
+    duct_tls_openssl_vtbl_destroy(&vt);
+    return err;
+}
+
+static uint8_t s_c2s[32768], s_s2c[32768], s_plain[32];
+static size_t s_c2s_n, s_s2c_n;
+
+static bool s_tx12(duct_unseal_ctx_t *self, duct_view_u8 bytes)
+{
+    (void)self;
+    if (s_c2s_n + bytes.size > sizeof s_c2s)
+        return false;
+    memcpy(s_c2s + s_c2s_n, bytes.data, bytes.size);
+    s_c2s_n += bytes.size;
+    return true;
+}
+
+static void *s_res12(duct_unseal_ctx_t *self, size_t *cap)
+{
+    (void)self;
+    *cap = sizeof s_plain;
+    return s_plain;
+}
+
+static bool s_com12(duct_unseal_ctx_t *self, size_t len)
+{
+    (void)self;
+    return len <= sizeof s_plain;
+}
+
+static bool s_take_records(uint8_t *buf, size_t *len, int (*eat)(void *, const uint8_t *, size_t), void *eat_ctx)
+{
+    size_t off = 0u;
+    while (*len - off >= 5u) {
+        size_t rec = 5u + ((size_t)buf[off + 3] << 8 | buf[off + 4]);
+        if (rec > 18432u)
+            return false;
+        if (off + rec > *len)
+            break;
+        if (eat(eat_ctx, buf + off, rec) != 0)
+            return false;
+        off += rec;
+    }
+    memmove(buf, buf + off, *len - off);
+    *len -= off;
+    return true;
+}
+
+static int s_eat_ssl(void *ssl, const uint8_t *rec, size_t n)
+{
+    return BIO_write(SSL_get_rbio((SSL *)ssl), rec, (int)n) == (int)n ? 0 : -1;
+}
+
+static int s_eat_engine(void *pair, const uint8_t *rec, size_t n)
+{
+    auto p = (duct_seal_engine_t **)pair;
+    duct_unseal_ctx_t ctx = {
+        .reserve = s_res12, .commit = s_com12, .tx_append = s_tx12,
+    };
+    return p[0]->vtbl->unseal(p[0], (duct_view_u8){ (uint8_t *)(uintptr_t)rec, n }, &ctx) == rc_ok ? 0 : -1;
+}
+
+static bool s_drain_ssl(SSL *ssl)
+{
+    auto w = SSL_get_wbio(ssl);
+    for (;;) {
+        if (s_s2c_n >= sizeof s_s2c)
+            return false;
+        int n = BIO_read(w, s_s2c + s_s2c_n, (int)(sizeof s_s2c - s_s2c_n));
+        if (n <= 0)
+            return true;
+        s_s2c_n += (size_t)n;
+    }
+}
+
+static const char *sc_tls12(EVP_PKEY *pkey, X509 *cert)
+{
+    const duct_seal_engine_vtbl_t *made = nullptr;
+    const duct_seal_engine_vtbl_t *mixed_vt = nullptr;
+    SSL_CTX *probe = SSL_CTX_new(TLS_client_method());
+    SSL_CTX *mixed = SSL_CTX_new(TLS_client_method());
+    const char *pre = nullptr;
+    if (!probe || !mixed)
+        pre = "probe ctx failed";
+    else if (duct_tls_openssl_vtbl_create(&made, probe, TLS1_3_VERSION, 0u) != rc_tls_ok
+             || made->pdu_overhead != 17u || made->engine_hs_budget == 0u)
+        pre = "tls 1.3 vtbl overhead is not 17";
+    else if (SSL_CTX_set_cipher_list(mixed,
+                 "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-SHA256") != 1)
+        pre = "mixed cipher list failed";
+    else if (duct_tls_openssl_vtbl_create(&mixed_vt, mixed, TLS1_2_VERSION, 0u) != rc_tls_cipher_mix)
+        pre = "mixed tls 1.2 cipher list was not a cipher mix";
+    else {
+        duct_tls_cfg_t named = { .ctx = probe, .sni = "responder.example" };
+        duct_seal_engine_t *rejected = made->create(made, &named, seal_role_responder);
+        if (rejected) {
+            made->destroy(rejected);
+            pre = "responder accepted a server name";
+        }
+    }
+    duct_tls_openssl_vtbl_destroy(&made);
+    duct_tls_openssl_vtbl_destroy(&mixed_vt);
+    SSL_CTX_free(probe);
+    SSL_CTX_free(mixed);
+    if (pre)
+        return pre;
+    SSL_CTX *ccm8 = SSL_CTX_new(TLS_client_method());
+    SSL_CTX *ccm_mix = SSL_CTX_new(TLS_client_method());
+    const duct_seal_engine_vtbl_t *ccm8_vt = nullptr;
+    const duct_seal_engine_vtbl_t *ccm_mix_vt = nullptr;
+    if (!ccm8 || !ccm_mix)
+        return "ccm ctx failed";
+    if (SSL_CTX_set_cipher_list(ccm8, "ECDHE-ECDSA-AES128-CCM8") != 1
+        || SSL_CTX_set_cipher_list(ccm_mix, "ECDHE-ECDSA-AES128-CCM8:ECDHE-ECDSA-AES128-GCM-SHA256") != 1) {
+        SSL_CTX_free(ccm8);
+        SSL_CTX_free(ccm_mix);
+        return "ccm cipher list failed";
+    }
+    if (duct_tls_openssl_vtbl_create(&ccm8_vt, ccm8, TLS1_2_VERSION, 0u) != rc_tls_ok
+        || ccm8_vt->pdu_overhead != 16u) {
+        duct_tls_openssl_vtbl_destroy(&ccm8_vt);
+        SSL_CTX_free(ccm8);
+        SSL_CTX_free(ccm_mix);
+        return "ccm8 vtbl overhead is not 16";
+    }
+    if (duct_tls_openssl_vtbl_create(&ccm_mix_vt, ccm_mix, TLS1_2_VERSION, 0u) != rc_tls_cipher_mix) {
+        duct_tls_openssl_vtbl_destroy(&ccm8_vt);
+        duct_tls_openssl_vtbl_destroy(&ccm_mix_vt);
+        SSL_CTX_free(ccm8);
+        SSL_CTX_free(ccm_mix);
+        return "ccm8 mixed with gcm was not a cipher mix";
+    }
+    duct_tls_openssl_vtbl_destroy(&ccm8_vt);
+    duct_tls_openssl_vtbl_destroy(&ccm_mix_vt);
+    SSL_CTX_free(ccm8);
+    SSL_CTX_free(ccm_mix);
+    SSL_CTX *unknown = SSL_CTX_new(TLS_client_method());
+    const duct_seal_engine_vtbl_t *bad = nullptr;
+    if (!unknown)
+        return "unknown-version ctx failed";
+    if (duct_tls_openssl_vtbl_create(&bad, unknown, 0x0305, 0u) != rc_tls_version) {
+        duct_tls_openssl_vtbl_destroy(&bad);
+        SSL_CTX_free(unknown);
+        return "unknown tls version was not refused as a version";
+    }
+    SSL_CTX_free(unknown);
+    SSL_CTX *empty = SSL_CTX_new(TLS_client_method());
+    const duct_seal_engine_vtbl_t *empty_vt = nullptr;
+    duct_tls_openssl_rc_t empty_rc;
+    if (!empty)
+        return "empty-list ctx failed";
+    if (SSL_CTX_set_ciphersuites(empty, "") != 1) {
+        SSL_CTX_free(empty);
+        return "openssl refused an empty ciphersuite list";
+    }
+    empty_rc = duct_tls_openssl_vtbl_create(&empty_vt, empty, TLS1_3_VERSION, 0u);
+    duct_tls_openssl_vtbl_destroy(&empty_vt);
+    SSL_CTX_free(empty);
+    if (empty_rc != rc_tls_no_cipher)
+        return "empty tls 1.3 cipher list was not refused";
+
+    SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
+    SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
+    SSL *ssl = nullptr;
+    duct_seal_engine_t *eng = nullptr;
+    const duct_seal_engine_vtbl_t *vt = nullptr;
+    const char *err = nullptr;
+    if (!sctx || !cctx) {
+        err = "tls 1.2 ctx failed";
+        goto done;
+    }
+    if (SSL_CTX_use_certificate(sctx, cert) != 1 || SSL_CTX_use_PrivateKey(sctx, pkey) != 1) {
+        err = "tls 1.2 cert failed";
+        goto done;
+    }
+    if (SSL_CTX_set_cipher_list(sctx, "ECDHE-ECDSA-AES128-GCM-SHA256") != 1
+        || SSL_CTX_set_cipher_list(cctx, "ECDHE-ECDSA-AES128-GCM-SHA256") != 1) {
+        err = "tls 1.2 cipher list failed";
+        goto done;
+    }
+    if (duct_tls_openssl_vtbl_create(&vt, cctx, TLS1_2_VERSION, 0u) != rc_tls_ok
+        || vt->pdu_overhead != 24u) {
+        err = "tls 1.2 create failed";
+        goto done;
+    }
+    SSL_CTX_set_verify(cctx, SSL_VERIFY_NONE, nullptr);
+    ssl = SSL_new(sctx);
+    if (!ssl) {
+        err = "tls 1.2 SSL_new failed";
+        goto done;
+    }
+    BIO *rbio = BIO_new(BIO_s_mem()), *wbio = BIO_new(BIO_s_mem());
+    if (!rbio || !wbio) {
+        if (rbio) BIO_free(rbio);
+        if (wbio) BIO_free(wbio);
+        err = "tls 1.2 bio failed";
+        goto done;
+    }
+    SSL_set_bio(ssl, rbio, wbio);
+    SSL_set_accept_state(ssl);
+
+    duct_tls_cfg_t cfg = { .ctx = cctx, .sni = "tls12.example" };
+    eng = vt->create(vt, &cfg, seal_role_initiator);
+    if (!eng) {
+        err = "tls 1.2 engine create failed";
+        goto done;
+    }
+    s_c2s_n = s_s2c_n = 0u;
+    duct_unseal_ctx_t start_ctx = { .tx_append = s_tx12 };
+    vt->start(eng, &start_ctx);
+    bool up = false;
+    for (int i = 0; i < 12 && !up; ++i) {
+        if (!s_take_records(s_c2s, &s_c2s_n, s_eat_ssl, ssl)) {
+            err = "tls 1.2 server rejected a record";
+            goto done;
+        }
+        if (!SSL_is_init_finished(ssl)) {
+            int hs = SSL_do_handshake(ssl);
+            if (hs != 1 && SSL_get_error(ssl, hs) != SSL_ERROR_WANT_READ) {
+                err = "tls 1.2 server handshake failed";
+                goto done;
+            }
+        }
+        if (!s_drain_ssl(ssl)) {
+            err = "tls 1.2 server flight did not fit";
+            goto done;
+        }
+        duct_seal_engine_t *slot = eng;
+        if (!s_take_records(s_s2c, &s_s2c_n, s_eat_engine, &slot)) {
+            err = "tls 1.2 client rejected a record";
+            goto done;
+        }
+        up = SSL_is_init_finished(ssl) && vt->seal_size(eng, 1u) != 0u;
+    }
+    if (!up || SSL_version(ssl) != TLS1_2_VERSION) {
+        err = "tls 1.2 did not negotiate";
+        goto done;
+    }
+    char ping[] = "ping";
+    size_t sealed_len = vt->seal_size(eng, sizeof ping - 1u);
+    if (sealed_len != sizeof ping - 1u + 5u + 24u) {
+        err = "tls 1.2 record overhead is not 24";
+        goto done;
+    }
+    uint8_t dst[64];
+    vt->seal(eng, &(duct_view_u8){ (uint8_t *)ping, sizeof ping - 1u }, 1u,
+            (duct_view_u8){ dst, sizeof dst });
+    if (BIO_write(SSL_get_rbio(ssl), dst, (int)sealed_len) != (int)sealed_len) {
+        err = "tls 1.2 app write failed";
+        goto done;
+    }
+    char got[8];
+    int n = SSL_read(ssl, got, sizeof got);
+    if (n != (int)(sizeof ping - 1u) || memcmp(got, ping, sizeof ping - 1u) != 0)
+        err = "tls 1.2 app data mismatch";
+
+done:
+    if (eng)
+        eng->vtbl->destroy(eng);
+    if (ssl)
+        SSL_free(ssl);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+    duct_tls_openssl_vtbl_destroy(&vt);
+    return err;
+}
+
+static const char *sc_cbc(EVP_PKEY *pkey, X509 *cert)
+{
+    SSL_CTX *sctx = SSL_CTX_new(TLS_server_method());
+    SSL_CTX *cctx = SSL_CTX_new(TLS_client_method());
+    SSL *ssl = nullptr;
+    duct_seal_engine_t *eng = nullptr;
+    const duct_seal_engine_vtbl_t *vt = nullptr;
+    const char *err = nullptr;
+    uint8_t dst[160];
+    if (!sctx || !cctx) {
+        err = "cbc ctx failed";
+        goto done;
+    }
+    if (SSL_CTX_use_certificate(sctx, cert) != 1 || SSL_CTX_use_PrivateKey(sctx, pkey) != 1
+        || SSL_CTX_set_cipher_list(sctx, "ECDHE-ECDSA-AES128-SHA256") != 1
+        || SSL_CTX_set_cipher_list(cctx, "ECDHE-ECDSA-AES128-SHA256") != 1
+        || duct_tls_openssl_vtbl_create(&vt, cctx, TLS1_2_VERSION, 0u) != rc_tls_ok
+        || vt->pdu_overhead != 64u) {
+        err = "cbc ctx setup failed";
+        goto done;
+    }
+    SSL_CTX_set_verify(cctx, SSL_VERIFY_NONE, nullptr);
+    ssl = SSL_new(sctx);
+    if (!ssl) {
+        err = "cbc SSL_new failed";
+        goto done;
+    }
+    BIO *rbio = BIO_new(BIO_s_mem()), *wbio = BIO_new(BIO_s_mem());
+    if (!rbio || !wbio) {
+        if (rbio) BIO_free(rbio);
+        if (wbio) BIO_free(wbio);
+        err = "cbc bio failed";
+        goto done;
+    }
+    SSL_set_bio(ssl, rbio, wbio);
+    SSL_set_accept_state(ssl);
+    duct_tls_cfg_t cfg = { .ctx = cctx, .sni = "cbc.example" };
+    eng = vt->create(vt, &cfg, seal_role_initiator);
+    if (!eng) {
+        err = "cbc engine create failed";
+        goto done;
+    }
+    s_c2s_n = s_s2c_n = 0u;
+    duct_unseal_ctx_t start_ctx = { .tx_append = s_tx12 };
+    vt->start(eng, &start_ctx);
+    bool up = false;
+    for (int i = 0; i < 12 && !up; ++i) {
+        if (!s_take_records(s_c2s, &s_c2s_n, s_eat_ssl, ssl)) {
+            err = "cbc server rejected a record";
+            goto done;
+        }
+        if (!SSL_is_init_finished(ssl)) {
+            int hs = SSL_do_handshake(ssl);
+            if (hs != 1 && SSL_get_error(ssl, hs) != SSL_ERROR_WANT_READ) {
+                err = "cbc server handshake failed";
+                goto done;
+            }
+        }
+        if (!s_drain_ssl(ssl)) {
+            err = "cbc server flight did not fit";
+            goto done;
+        }
+        duct_seal_engine_t *slot = eng;
+        if (!s_take_records(s_s2c, &s_s2c_n, s_eat_engine, &slot)) {
+            err = "cbc client rejected a record";
+            goto done;
+        }
+        up = SSL_is_init_finished(ssl) && vt->seal_size(eng, 1u) != 0u;
+    }
+    if (!up || SSL_version(ssl) != TLS1_2_VERSION) {
+        err = "cbc did not negotiate";
+        goto done;
+    }
+    static const struct { size_t len; size_t sealed; } samples[] = {
+        { 16u, 16u + 5u + 64u },
+        { 15u, 15u + 5u + 49u },
+    };
+    for (size_t s = 0; s < 2u; ++s) {
+        uint8_t plain[16];
+        memset(plain, 0x11, samples[s].len);
+        size_t sealed_len = vt->seal_size(eng, samples[s].len);
+        if (sealed_len != samples[s].sealed) {
+            err = "cbc record overhead mismatch";
+            goto done;
+        }
+        vt->seal(eng, &(duct_view_u8){ plain, samples[s].len }, 1u,
+                (duct_view_u8){ dst, sizeof dst });
+        if (BIO_write(SSL_get_rbio(ssl), dst, (int)sealed_len) != (int)sealed_len) {
+            err = "cbc app write failed";
+            goto done;
+        }
+        uint8_t got[16];
+        int n = SSL_read(ssl, got, sizeof got);
+        if (n != (int)samples[s].len || memcmp(got, plain, samples[s].len) != 0) {
+            err = "cbc app data mismatch";
+            goto done;
+        }
+    }
+
+done:
+    if (eng)
+        eng->vtbl->destroy(eng);
+    if (ssl)
+        SSL_free(ssl);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+    duct_tls_openssl_vtbl_destroy(&vt);
+    return err;
 }
 
 int main(void)
@@ -445,6 +833,8 @@ int main(void)
     duct_engine_t *io = nullptr;
     duct_wire_t *inner = nullptr,
                 *tls_wire = nullptr;
+    const duct_seal_engine_vtbl_t *server_vt = nullptr;
+    duct_tls_cfg_t server_cfg = {};
     duct_proto_t *proto = nullptr;
     duct_sock_t fd = duct_sock_bad;
     SSL *ssl = nullptr;
@@ -453,6 +843,10 @@ int main(void)
     const char *err = nullptr;
 
     if (!s_make_self_signed(&pkey, &cert)) { err = "self-signed cert generation failed"; goto cleanup; }
+    err = sc_tls12(pkey, cert);
+    if (err) goto cleanup;
+    err = sc_cbc(pkey, cert);
+    if (err) goto cleanup;
 
     server_ctx = SSL_CTX_new(TLS_server_method());
     client_ctx = SSL_CTX_new(TLS_client_method());
@@ -474,9 +868,14 @@ int main(void)
 
     inner = mux_wire_create();
     if (!inner) { err = "inner wire create failed"; goto cleanup; }
+    if (duct_tls_openssl_vtbl_create(&server_vt, server_ctx, TLS1_3_VERSION, 0u) != rc_tls_ok) {
+        err = "tls vtbl create failed";
+        goto cleanup;
+    }
+    server_cfg = (duct_tls_cfg_t){ .ctx = server_ctx };
     tls_wire = duct_wire_create_sealed(&(duct_sealed_wire_cfg_t){
-            .inner = inner, .engine = duct_tls_openssl_vtbl(),
-            .engine_cfg = server_ctx, .role = seal_role_responder,
+            .inner = inner, .engine = server_vt,
+            .engine_cfg = &server_cfg, .role = seal_role_responder,
             .framing = seal_framing_stream });
     if (!tls_wire) { err = "tls wire create failed"; goto cleanup; }
     proto = duct_proto_create(&(duct_proto_cfg_t){
@@ -521,8 +920,9 @@ cleanup:
     }
     duct_engine_destroy(io);
     duct_proto_destroy(proto);
-    duct_wire_destroy(tls_wire);
-    duct_wire_destroy(inner);
+    if (tls_wire) duct_wire_destroy(tls_wire);
+    if (inner) duct_wire_destroy(inner);
+    duct_tls_openssl_vtbl_destroy(&server_vt);
     SSL_CTX_free(server_ctx);
     SSL_CTX_free(client_ctx);
     X509_free(cert);

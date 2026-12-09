@@ -225,13 +225,15 @@ static size_t s_cust_seal_size(duct_seal_engine_t *eng, size_t ct_len)
     return e->settled ? e->hdr_len + ct_len + 1u : 0u;
 }
 
-static void s_cust_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
+static duct_result_t s_cust_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
 {
     auto e = DUCT_CAST(cust_eng_t, base, eng);
     size_t ct = 0u;
     for (size_t i = 0u; i < n_spans; ++i)
         ct += spans[i].size;
     auto p = dst.data;
+    if (!p)
+        return rc_invalid_arg;
     s_cust_write_hdr(e->hdr_len, p, ct + 1u);
     size_t off = 0u;
     for (size_t s = 0u; s < n_spans; ++s) {
@@ -240,6 +242,7 @@ static void s_cust_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size
             p[e->hdr_len + off] = sp[i] ^ e->key[off % sizeof e->key];
     }
     p[e->hdr_len + off] = (uint8_t)(e->key[0] ^ 0x5au);
+    return rc_ok;
 }
 
 static const duct_seal_engine_vtbl_t s_cust_be16_vtbl = {
@@ -495,12 +498,20 @@ static const char *s_test_heterogeneous_mux(void)
         return "tls ctx setup failed";
     SSL_CTX_set_verify(cctx, SSL_VERIFY_NONE, nullptr);
 
-    duct_tls_client_cfg_t tls_cli_cfg = { .ctx = cctx, .sni = "mux.local" };
+    duct_tls_cfg_t tls_srv_cfg = { .ctx = sctx };
+    duct_tls_cfg_t tls_cli_cfg = { .ctx = cctx, .sni = "mux.local" };
+    const duct_seal_engine_vtbl_t *tls_srv_vt = nullptr, *tls_cli_vt = nullptr;
+    if (duct_tls_openssl_vtbl_create(&tls_srv_vt, sctx, TLS1_3_VERSION, 0u) != rc_tls_ok
+        || duct_tls_openssl_vtbl_create(&tls_cli_vt, cctx, TLS1_3_VERSION, 0u) != rc_tls_ok) {
+        duct_tls_openssl_vtbl_destroy(&tls_srv_vt);
+        duct_tls_openssl_vtbl_destroy(&tls_cli_vt);
+        return "tls vtbl create failed";
+    }
     srv_entries[n] = (duct_seal_mux_entry_t){
-        .id = 0x3001u, .framing = seal_framing_stream, .vtbl = duct_tls_openssl_vtbl(), .cfg = sctx,
+        .id = 0x3001u, .framing = seal_framing_stream, .vtbl = tls_srv_vt, .cfg = &tls_srv_cfg,
     };
     cli_entries[n] = (duct_seal_mux_entry_t){
-        .id = 0x3001u, .framing = seal_framing_stream, .vtbl = duct_tls_openssl_client_vtbl(), .cfg = &tls_cli_cfg,
+        .id = 0x3001u, .framing = seal_framing_stream, .vtbl = tls_cli_vt, .cfg = &tls_cli_cfg,
     };
     ++n;
 #endif
@@ -508,13 +519,23 @@ static const char *s_test_heterogeneous_mux(void)
     auto srv_tbl = duct_seal_mux_table_create(srv_entries, n);
     auto cli_tbl = duct_seal_mux_table_create(cli_entries, n);
     auto hub = duct_seal_mux_hub_create(srv_tbl);
-    if (!srv_tbl || !cli_tbl || !hub)
+    if (!srv_tbl || !cli_tbl || !hub) {
+#if DUCT_TEST_WITH_OPENSSL
+        duct_tls_openssl_vtbl_destroy(&tls_srv_vt);
+        duct_tls_openssl_vtbl_destroy(&tls_cli_vt);
+#endif
         return "mixed heterogeneous table/hub create failed";
+    }
 
     duct_seal_engine_vtbl_t mvt_stream, mvt_dgram;
     if (!duct_seal_mux_vtbl_for_table(&mvt_stream, srv_tbl, seal_framing_stream, fl_seal_mux_mask_id, 0u)
-        || !duct_seal_mux_vtbl_for_table(&mvt_dgram, srv_tbl, seal_framing_datagram, fl_seal_mux_mask_id, 0u))
+        || !duct_seal_mux_vtbl_for_table(&mvt_dgram, srv_tbl, seal_framing_datagram, fl_seal_mux_mask_id, 0u)) {
+#if DUCT_TEST_WITH_OPENSSL
+        duct_tls_openssl_vtbl_destroy(&tls_srv_vt);
+        duct_tls_openssl_vtbl_destroy(&tls_cli_vt);
+#endif
         return "vtbl_for_table failed on mixed table";
+    }
 
     uint8_t mkey[duct_seal_mux_key_size] = { 0x11, 0x22, 0x33, 0x44 };
     duct_seal_mux_cfg_t srv_mux = { .hub = hub, .flags = fl_seal_mux_mask_id };
@@ -538,6 +559,10 @@ static const char *s_test_heterogeneous_mux(void)
                                       stream_ids[i] == 0x1001u || stream_ids[i] == 0x1002u);
         if (err) {
             fprintf(stderr, "seal_mux stream id=0x%04x: %s\n", stream_ids[i], err);
+#if DUCT_TEST_WITH_OPENSSL
+            duct_tls_openssl_vtbl_destroy(&tls_srv_vt);
+            duct_tls_openssl_vtbl_destroy(&tls_cli_vt);
+#endif
             return err;
         }
     }
@@ -546,34 +571,55 @@ static const char *s_test_heterogeneous_mux(void)
     duct_seal_mux_cfg_t cli_dg = { .table = cli_tbl, .client_id = 0x1002u, .flags = fl_seal_mux_mask_id };
     memcpy(cli_dg.mux_key, mkey, sizeof mkey);
     const char *dg_err = s_drive_mux(&mvt_dgram, &srv_mux, &cli_dg, 1232u, true, true, true);
-    if (dg_err)
+    if (dg_err) {
+#if DUCT_TEST_WITH_OPENSSL
+        duct_tls_openssl_vtbl_destroy(&tls_srv_vt);
+        duct_tls_openssl_vtbl_destroy(&tls_cli_vt);
+#endif
         return dg_err;
+    }
 
     /* Incompatible slot mode in mixed table: 0x1001 (stream-only) must fail dgram create. */
     duct_seal_mux_cfg_t cli_bad_dg = { .table = cli_tbl, .client_id = 0x1001u, .flags = fl_seal_mux_mask_id };
     memcpy(cli_bad_dg.mux_key, mkey, sizeof mkey);
-    if (mvt_dgram.create(&mvt_dgram, &cli_bad_dg, seal_role_initiator) != nullptr)
+    if (mvt_dgram.create(&mvt_dgram, &cli_bad_dg, seal_role_initiator) != nullptr) {
+#if DUCT_TEST_WITH_OPENSSL
+        duct_tls_openssl_vtbl_destroy(&tls_srv_vt);
+        duct_tls_openssl_vtbl_destroy(&tls_cli_vt);
+#endif
         return "stream-only slot unexpectedly created on dgram mux";
+    }
 
 #if DUCT_TEST_WITH_NOISE && DUCT_TEST_WITH_OPENSSL
     /* 0x2002 (self_frame-only) must fail plain stream mux create & succeed on self_frame mux! */
     duct_seal_mux_cfg_t cli_sf = { .table = cli_tbl, .client_id = 0x2002u, .flags = fl_seal_mux_mask_id };
     memcpy(cli_sf.mux_key, mkey, sizeof mkey);
-    if (mvt_stream.create(&mvt_stream, &cli_sf, seal_role_initiator) != nullptr)
+    if (mvt_stream.create(&mvt_stream, &cli_sf, seal_role_initiator) != nullptr) {
+        duct_tls_openssl_vtbl_destroy(&tls_srv_vt);
+        duct_tls_openssl_vtbl_destroy(&tls_cli_vt);
         return "self_frame-only slot unexpectedly created on plain stream mux";
+    }
     duct_seal_engine_vtbl_t mvt_sf;
     if (!duct_seal_mux_vtbl_for_table(&mvt_sf, srv_tbl, seal_framing_stream,
-                                      fl_seal_mux_self_frame | fl_seal_mux_mask_id, 0u))
+                                      fl_seal_mux_self_frame | fl_seal_mux_mask_id, 0u)) {
+        duct_tls_openssl_vtbl_destroy(&tls_srv_vt);
+        duct_tls_openssl_vtbl_destroy(&tls_cli_vt);
         return "self_frame vtbl_for_table failed on mixed table";
+    }
     auto sf_err = s_drive_mux(&mvt_sf, &srv_mux, &cli_sf, 0u, false, false, false);
-    if (sf_err)
+    if (sf_err) {
+        duct_tls_openssl_vtbl_destroy(&tls_srv_vt);
+        duct_tls_openssl_vtbl_destroy(&tls_cli_vt);
         return sf_err;
+    }
 #endif
 
     duct_seal_mux_table_destroy(srv_tbl);
     duct_seal_mux_table_destroy(cli_tbl);
     duct_seal_mux_hub_destroy(hub);
 #if DUCT_TEST_WITH_OPENSSL
+    duct_tls_openssl_vtbl_destroy(&tls_srv_vt);
+    duct_tls_openssl_vtbl_destroy(&tls_cli_vt);
     SSL_CTX_free(sctx);
     SSL_CTX_free(cctx);
     X509_free(cert);

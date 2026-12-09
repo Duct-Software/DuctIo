@@ -264,8 +264,12 @@ s_tls_on_pack(const duct_wire_t *self, [[maybe_unused]] duct_session_t *s,
     }
     if (pre)
         memcpy(span, codec->prefix, pre);
-    vt->seal(codec->engine, spans, n_spans,
-             (duct_view_u8){ .data = (uint8_t *)span + pre, .size = sealed_len });
+    /* The wire's own guards keep the engine's rc_invalid_arg away (the empty
+     * case above, the sizing above that); a miss here still refuses the
+     * frame, the materialize arena is this attempt's own, nothing stages. */
+    if (vt->seal(codec->engine, spans, n_spans,
+                 (duct_view_u8){ .data = (uint8_t *)span + pre, .size = sealed_len }) != rc_ok)
+        return rc_invalid_arg;
     duct_wire_codec_lead(codec, pre + sealed_len, span);
     return rc_ok;
 }

@@ -79,17 +79,21 @@ typedef enum duct_log_lvl : uint8_t {
     duct_log_lvl_dbg,     /**< a dbg line — faint. */
 } duct_log_lvl_t;
 
-/** @brief Write one timestamped line to @p out, at the level @p lvl and with the
- *  module @p tag.
+/** @brief Write one timestamped line at the level @p lvl and with the module
+ *  @p tag; the process decides where the line goes.
  *
  *  A line opens with the RFC-styled local time to the millisecond and a space.
  *  A tag that is not null renders as @c "[tag]" right after, the pad after the
  *  closing bracket holding the field at sixteen columns; a null tag leaves the
  *  field out. On a plain sink — a file, or a stream the color verdict turned
  *  down — the level word follows over five columns; a colored console leaves
- *  the word out and carries the level in the color of the whole line. With a
- *  logger installed, hands the finished line and @p out to @c write of the
- *  @ref duct_logger_t instead of writing the stream with one @c fwrite.
+ *  the word out and carries the level in the color of the whole line.
+ *
+ *  The sink is the process's to name. With a logger installed, the line joins
+ *  the engine's batch and @c write of the @ref duct_logger_t receives the
+ *  batch's whole runs; with no logger, the level picks the console stream —
+ *  @c info, @c dbg and @c warn read on @c stdout, @c err and @c fatal on
+ *  @c stderr.
  *
  *  The stamp comes from the calling thread's wall clock and formats the month,
  *  the day, the hour and the minute once per minute. The platform can reject
@@ -97,27 +101,54 @@ typedef enum duct_log_lvl : uint8_t {
  *  @c 000 00 00:00: in its place. A line holds at most 1023 bytes, newline
  *  included; the call cuts a longer text and ends it with @c "...".
  *
- *  @param out  Destination stream of the line.
  *  @param tag  Module tag of the line without brackets, null for none.
  *  @param lvl  Criticality of the line.
  *  @param fmt  printf format of the text after the fixed header, without a newline.
  *  @param ...  Arguments of @p fmt.
  */
-duct_nonnull(1, 4) void duct_log(FILE *out, const char *tag, duct_log_lvl_t lvl,
-                                 const char *fmt, ...) duct_printf_like(4, 5);
+duct_nonnull(3) void duct_log(const char *tag, duct_log_lvl_t lvl,
+                              const char *fmt, ...) duct_printf_like(3, 4);
 
-/** @brief Process logger that receives every line of @c duct_log.
+/** @brief Write one timestamped line the way @c duct_log formats it, with no
+ *  batch: the line leaves the calling thread at once.
  *
- *  With a logger installed, @c duct_log formats each line and passes the
- *  line to @c write instead of writing the stream. @c write may run on several
- *  threads at once and must not call @c duct_log.
+ *  With a logger installed, @c write and @c flush of the @ref duct_logger_t
+ *  run back to back on the calling thread; with no logger, the level picks the
+ *  console stream as @c duct_log does. The call exists for the line that must
+ *  not wait for a batch — the fatal note of @c duct_fatal.
+ *
+ *  @param tag  Module tag of the line without brackets, null for none.
+ *  @param lvl  Criticality of the line.
+ *  @param fmt  printf format of the text after the fixed header, without a newline.
+ *  @param ...  Arguments of @p fmt.
+ */
+duct_nonnull(3) void duct_log_sync(const char *tag, duct_log_lvl_t lvl,
+                                   const char *fmt, ...) duct_printf_like(3, 4);
+
+/** @brief Process logger that receives every batched line of @c duct_log.
+ *
+ *  With a logger installed, the engine's batch hands @c write one run of whole
+ *  lines of one level, in order, and @c flush pushes the copied runs out once
+ *  per batch. @c write only copies and must not call @c duct_log; it may run
+ *  while the batch's thread moves on. @c flush may be null.
  */
 typedef struct {
-    void (*write)(void *ctx, FILE *out, const char *line, size_t len); /**< One finished line of @c duct_log, stamp and newline
-                                                                        *   included, not NUL-terminated. */
-    void (*flush)(void *ctx);
-    void  *ctx;                                                        /**< First argument of @c write. */
+    void (*write)(void *ctx, duct_log_lvl_t lvl, const char *line, size_t len); /**< One run of whole finished lines of one level,
+                                                                                  *   stamp and newline included, not NUL-terminated. */
+    void (*flush)(void *ctx);                                                   /**< Push the copied runs out; may be null. */
+    void  *ctx;                                                                 /**< First argument of @c write. */
 } duct_logger_t;
+
+/** @brief Write every thread's held lines: this thread's batch at once, every
+ *  worker's batch through the engine, bounded by five seconds.
+ *
+ *  The call exists for the line that must not wait for a batch: @c duct_fatal
+ *  runs it before its own line, and a host closing a run's file runs it before
+ *  the close so the file holds the whole run. Returns with this thread's lines
+ *  out; a worker that does not answer inside the bound leaves its lines to its
+ *  next pass.
+ */
+void duct_log_flush_all(void);
 
 /** @brief Install @p logger as the process logger.
  *
@@ -138,34 +169,40 @@ duct_nonnull(1) void duct_logger_init(const duct_logger_t *logger);
 duct_nonnull(1) void duct_logger_fini(const duct_logger_t *logger);
 
 #if DUCT_DBG
-/** @brief Stderr note of the firing guard: file, line and function. */
-#define duct_dbg_err duct_log(stderr, nullptr, duct_log_lvl_dbg, \
-                              "Condition fail at [%s]:%d %s()", \
-                              __FILE__, __LINE__, __func__);
-/** @brief Stderr note of a failed condition, with printf detail @p fmt.
+/** @brief Async note of the firing guard: function, line, printf detail. Rides
+ *  @c duct_log and waits in the batch with every other diag line.
  *
- *  Writes the file, line and function of the call, then the formatted @p fmt,
- *  through @c duct_log. Without @c DUCT_DBG the macro expands to @c (void)0
- *  and evaluates no argument.
+ *  @param fmt  printf format of the detail, a string literal; empty — the site
+ *               prefix only.
+ *  @param ...  Arguments of @p fmt.
+ */
+#define duct_dbg_err(fmt, ...)                                                 \
+    duct_log(nullptr, duct_log_lvl_dbg,                                        \
+             "Condition fail at %s():%d" __VA_OPT__(": ") fmt,                 \
+             __func__, __LINE__ __VA_OPT__(,) __VA_ARGS__)
+/** @brief Guard note with the file, of the sites still on the old form; dies
+ *  when the last site moves to @c duct_dbg_err.
+ *
  *  @param fmt  printf format of the detail, a string literal.
  *  @param ...  Arguments of @p fmt.
  */
-#define duct_dbg_errf(fmt, ...) \
-    duct_log(stderr, nullptr, duct_log_lvl_dbg, \
-             "Condition fail at [%s]:%d %s(): " fmt, \
+#define duct_dbg_errf(fmt, ...)                                                \
+    duct_log(nullptr, duct_log_lvl_dbg,                                        \
+             "Condition fail at [%s]:%d %s(): " fmt,                           \
              __FILE__, __LINE__, __func__ __VA_OPT__(,) __VA_ARGS__)
 #else
-#define duct_dbg_err (void)0
+#define duct_dbg_err(fmt, ...)                                                 \
+    do { __VA_OPT__(if (0) duct_log(nullptr, duct_log_lvl_dbg, fmt, __VA_ARGS__);) } while (0)
 #define duct_dbg_errf(fmt, ...) ((void)0)
 #endif
 
-/** @brief Diag line of the engine on @c stderr, under the module tag @c duct.
+/** @brief Diag line of the engine, under the module tag @c duct.
  *
  *  @param fmt  printf format of the line, a string literal without a newline.
  *  @param ...  Arguments of @p fmt.
  */
 #define duct_diag(fmt, ...) \
-    duct_log(stderr, "duct", duct_log_lvl_info, fmt __VA_OPT__(,) __VA_ARGS__)
+    duct_log("duct", duct_log_lvl_info, fmt __VA_OPT__(,) __VA_ARGS__)
 
 /* Cold-path hint: C23 statement attribute where the toolchain knows it
  * (clang 20+, gcc 15+); empty elsewhere — older libclang would warn. */
@@ -187,7 +224,46 @@ duct_nonnull(1) void duct_logger_fini(const duct_logger_t *logger);
  *  @param expr  Expression or statement to evaluate while @p cond is true.
  *  @hideinitializer
  */
-#define duct_do_if(cond, expr) ({ if (cond) duct_cold { duct_dbg_err; expr; } })
+#define duct_do_if(cond, expr) ({ if (cond) duct_cold { duct_dbg_err(); expr; } })
+
+/** @brief Guard chain links: the fired condition's text lands in @c duct_why.
+ *  The links alternate so a chain @c (a)(b)(c) reads each group's truth and
+ *  stops at the first fired one; the bare link name that ends a chain is the
+ *  statement's own zero constant.
+ */
+#if DUCT_DBG
+#define duct_do_if2_a(c) ((c) ? (duct_why = #c, 1) : 0) || duct_do_if2_b
+#define duct_do_if2_b(c) ((c) ? (duct_why = #c, 1) : 0) || duct_do_if2_a
+#else
+#define duct_do_if2_a(c) ((c) ? 1 : 0) || duct_do_if2_b
+#define duct_do_if2_b(c) ((c) ? 1 : 0) || duct_do_if2_a
+#endif
+
+/** @brief If any of the @p conds groups fires, log the guard site and evaluate
+ *  @p expr.
+ *
+ *  @p conds is one or more parenthesized groups @c (a)(b)(c) — an OR chain
+ *  with short-circuit: the first true group fires, its source text lands in
+ *  the scope-local @c duct_why, and the groups to its right are not evaluated.
+ *  A top-level @c && stays inside one group. The optional trailing arguments
+ *  are the printf detail of the log line; @c duct_why is passed by hand as an
+ *  argument (@c "why `%s`"). @p expr is a statement or a block. The branch is
+ *  marked @c duct_cold.
+ *  @param conds  OR chain of parenthesized groups.
+ *  @param expr  Statement or block to evaluate while a group fired.
+ *  @param ...  printf detail of the log line, @p fmt with its arguments.
+ *  @hideinitializer
+ */
+#define duct_do_if2(conds, expr, ...)                    \
+    ({                                                   \
+        enum { duct_do_if2_a = 0, duct_do_if2_b = 0 };   \
+        [[maybe_unused]] const char *duct_why = nullptr; \
+        if (duct_do_if2_a conds)                         \
+            duct_cold {                                  \
+                duct_dbg_err(__VA_ARGS__);               \
+                expr;                                    \
+            }                                            \
+    })
 
 /** @brief Unqualified-type comparison of @p x and @p y.
  *  @return Nonzero when the unqualified types are the same.
@@ -651,19 +727,19 @@ duct_nonnull(2) static inline const char *duct_strerr(int err, char *buf, size_t
     return buf;
 }
 
-/** @brief Timestamped line on @p out with the text of error @p err appended.
+/** @brief Timestamped line at the err level with the text of error @p err
+ *  appended.
  *
  *  Formats @p fmt with the arguments, then appends @c ": " and the text that
  *  @ref duct_strerr gives for @p err. The function evaluates @p err once, in no
  *  fixed order against the arguments of @p fmt.
  *
- *  @param out  Stream of the line.
  *  @param err  Error code. No argument of @p fmt may change the value @p err reads.
  *  @param fmt  printf format of the line, a string literal without a newline.
  *  @param ...  Arguments of @p fmt.
  */
-#define duct_log_err(out, err, fmt, ...) \
-    duct_log(out, nullptr, duct_log_lvl_err, fmt ": %s", __VA_ARGS__ __VA_OPT__(,) \
+#define duct_log_err(err, fmt, ...) \
+    duct_log(nullptr, duct_log_lvl_err, fmt ": %s", __VA_ARGS__ __VA_OPT__(,) \
              duct_strerr((int)(err), (char[duct_err_text_max]){}, duct_err_text_max))
 
 /** @name Endian fields
@@ -1642,13 +1718,23 @@ duct_nonnull(2) bool duct_localtime(int64_t sec, struct tm *out);
 /** @brief @c constructor priority used for state initialization. */
 #define DUCT_CTOR_PRI_STATE 102
 
-/** @brief If @p cond is true, log the condition text and call @c abort. */
-#define duct_fatal(cond)                                       \
-    duct_do_if((cond),                                         \
-        duct_log(stderr, nullptr, duct_log_lvl_fatal,          \
-                 "%s:%d: %s: fatal error: %s",                 \
-                 __FILE__, __LINE__, __func__, #cond);         \
-        abort();                                               \
+/** @brief If @p cond is true, write every thread's held lines, log the fatal
+ *  line and call @c abort.
+ *
+ *  The held lines leave first through @ref duct_log_flush_all, so the log
+ *  holds everything the process printed; the fatal line follows through
+ *  @ref duct_log_sync, the one write that cannot wait for a batch. An optional
+ *  layout follows it as a second fatal-level line of its own, naming the
+ *  expected and the actual values: @c duct_fatal(x != y, "x=%zu y=%d", x, y).
+ */
+#define duct_fatal(cond, ...)                                                  \
+    duct_do_if((cond),                                                         \
+        duct_log_flush_all();                                                  \
+        duct_log_sync(nullptr, duct_log_lvl_fatal,                             \
+                      "%s:%d %s: fatal error: %s",                             \
+                      __FILE__, __LINE__, __func__, #cond);                    \
+        __VA_OPT__(duct_log_sync(nullptr, duct_log_lvl_fatal, __VA_ARGS__);)    \
+        abort();                                                               \
     )
 
 /**

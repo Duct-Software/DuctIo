@@ -32,7 +32,7 @@
  * 1 MiB on Windows, where the first reading turns the statistics on and answers
  * unread; a datagram leg, a slot past the legs and an empty one answer unread.
  * A dial a joined leg declares onto its own held slot is refused, and on Linux
- * the refusal leaves a line on stderr.
+ * the refusal leaves a line on the level's stream.
  *
  * On Linux a protocol asking for a lowat that follows the pacing rate gets
  * one: its dialed socket, paced at 256 KB/s under a timer streaming 32 KB
@@ -737,26 +737,27 @@ typedef struct {
     char path[32];
 } s_held_t;
 
-/** @brief Redirect stderr into a fresh temporary file.
+/** @brief Redirect the level's stream into a fresh temporary file: the refusal
+ *  logs at info, and info reads on stdout.
  *  @return false when no file is to be had. */
-static bool s_stderr_hold(s_held_t *held)
+static bool s_stdout_hold(s_held_t *held)
 {
     memcpy(held->path, "/tmp/tcp_tune_XXXXXX", sizeof "/tmp/tcp_tune_XXXXXX");
     held->file = mkstemp(held->path);
     if (held->file < 0)
         return false;
-    fflush(stderr);
-    held->saved = dup(STDERR_FILENO);
-    duct_discard dup2(held->file, STDERR_FILENO);
+    fflush(stdout);
+    held->saved = dup(STDOUT_FILENO);
+    duct_discard dup2(held->file, STDOUT_FILENO);
     return true;
 }
 
-/** @brief Restore stderr, copy what it held into the @p cap bytes at @p text,
+/** @brief Restore the stream, copy what it held into the @p cap bytes at @p text,
  *  cut to fit and terminated, and remove the file. */
-static void s_stderr_take(s_held_t *held, char *text, size_t cap)
+static void s_stdout_take(s_held_t *held, char *text, size_t cap)
 {
-    fflush(stderr);
-    duct_discard dup2(held->saved, STDERR_FILENO);
+    fflush(stdout);
+    duct_discard dup2(held->saved, STDOUT_FILENO);
     close(held->saved);
     ssize_t n = pread(held->file, text, cap - 1u, 0);
     text[n > 0 ? n : 0] = '\0';
@@ -769,15 +770,15 @@ static void s_stderr_take(s_held_t *held, char *text, size_t cap)
 static const char *s_run_dial_cc_said(void)
 {
     s_held_t held;
-    if (!s_stderr_hold(&held))
+    if (!s_stdout_hold(&held))
         return "no file to hold stderr in";
     const char *err = s_run_dial_cc();
     char said[4096];
-    s_stderr_take(&held, said, sizeof said);
+    s_stdout_take(&held, said, sizeof said);
     if (err)
         return err;
     return strstr(said, "at conn 1 refused: slot taken") ? nullptr
-                                                          : "a dial onto a held slot left no line on stderr";
+                                                          : "a dial onto a held slot left no line on the stream";
 }
 #endif
 

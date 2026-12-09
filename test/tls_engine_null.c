@@ -164,8 +164,8 @@ static size_t s_seal_size(duct_seal_engine_t *eng, size_t ct_len)
  *  span boundaries. Tag covers the cleartext (matching s_unseal's own
  *  checksum-over-decoded-bytes convention), computed incrementally as
  *  each byte is read so no second pass over the chunk is needed. */
-static void s_seal([[maybe_unused]] duct_seal_engine_t *eng,
-                   const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
+static duct_result_t s_seal([[maybe_unused]] duct_seal_engine_t *eng,
+                            const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
 {
     auto out = dst.data;
     size_t total = 0u;
@@ -198,6 +198,7 @@ static void s_seal([[maybe_unused]] duct_seal_engine_t *eng,
         out += s_tag_size;
         remaining -= chunk;
     }
+    return rc_ok;
 }
 
 /** @brief One fixed, unencrypted marker record (type 3) -- the handshake

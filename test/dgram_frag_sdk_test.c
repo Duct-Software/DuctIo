@@ -270,7 +270,7 @@ static size_t s_pq_seal_size(duct_seal_engine_t *eng, size_t pt_len)
     return pt_len + s_sdk_overhead;
 }
 
-static void s_pq_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
+static duct_result_t s_pq_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
 {
     auto e = DUCT_CAST(pq_dummy_eng_t, base, eng);
     uint32_t seq = (uint32_t)++e->tx_seq;
@@ -281,13 +281,14 @@ static void s_pq_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t
         pt_len += spans[i].size;
     }
     if (!dst.data || dst.size < s_sdk_overhead + pt_len)
-        return;
+        return rc_invalid_arg;
     auto out = dst.data;
     uint32_t tag = s_pq_tag(pt_buf, pt_len, seq);
     duct_store_le32(out, seq);
     duct_store_le32(out + 4u, tag);
     for (size_t i = 0u; i < pt_len; ++i)
         out[s_sdk_overhead + i] = (uint8_t)(pt_buf[i] ^ 0x5Au ^ (uint8_t)seq);
+    return rc_ok;
 }
 
 static duct_view_u8 s_pq_peer_id(duct_seal_engine_t *eng)

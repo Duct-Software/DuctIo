@@ -6051,7 +6051,7 @@ void duct_io_on_event(duct_io_event_t *ev)
                     && (err == EMSGSIZE || duct_x_send_retryable(err))));
         if (!stands) {
             if (err)
-                duct_log_err(stderr, err, "duct: datagram conn ends on its socket error");
+                duct_log_err(err, "duct: datagram conn ends on its socket error");
             s_conn_close(t, conn, close_io_error);
             return;
         }
@@ -6445,7 +6445,7 @@ void duct_io_thread_entry(unsigned io_id)
     duct_atomic_store(&t->started, 1u, release);
     duct_futex_wake(&t->started, 1);
     duct_events_run_loop(t->trunk.events, &t->shutdown);
-    duct_log_way(duct_log_way_now);
+    duct_log_way(duct_log_way_sync);
     s_io_this = nullptr;
     duct_stats_unbind();
 }

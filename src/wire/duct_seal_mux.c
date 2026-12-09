@@ -960,24 +960,23 @@ static size_t s_mux_seal_size(duct_seal_engine_t *eng, size_t ct_len)
     return s_mux_stream_ext_len(e) ? s_len_prefix + sz : sz;
 }
 
-static void s_mux_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
+static duct_result_t s_mux_seal(duct_seal_engine_t *eng, const duct_view_u8 *spans, size_t n_spans, duct_view_u8 dst)
 {
     auto e = DUCT_CAST(mux_engine_t, base, eng);
     if (!e->inner || !dst.data)
-        return;
+        return rc_invalid_arg;
     if (s_mux_stream_ext_len(e)) {
         size_t total_ct = 0u;
         for (size_t i = 0u; i < n_spans; ++i)
             total_ct += spans[i].size;
         size_t sz = e->inner->vtbl->seal_size(e->inner, total_ct);
         if (sz == 0u || sz > UINT16_MAX || dst.size < s_len_prefix + sz)
-            return;
+            return rc_invalid_arg;
         duct_store_be16(dst.data, (uint16_t)sz);
-        e->inner->vtbl->seal(e->inner, spans, n_spans,
-                             (duct_view_u8){ dst.data + s_len_prefix, dst.size - s_len_prefix });
-        return;
+        return e->inner->vtbl->seal(e->inner, spans, n_spans,
+                                    (duct_view_u8){ dst.data + s_len_prefix, dst.size - s_len_prefix });
     }
-    e->inner->vtbl->seal(e->inner, spans, n_spans, dst);
+    return e->inner->vtbl->seal(e->inner, spans, n_spans, dst);
 }
 
 static void s_mux_close_notify(duct_seal_engine_t *eng, duct_unseal_ctx_t *ctx)

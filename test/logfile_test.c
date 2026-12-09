@@ -3,22 +3,25 @@
 /* AI-generated test code. */
 
 /** @file logfile_test.c
- *  @brief The file sink and the platform resolver of the default directory, engine side.
+ *  @brief The file sink and the platform resolver of the state directory, engine side.
  *
  *  @c sc_append_reopen expects a reopen to append, the two lines reading back whole and
  *  stamped. @c sc_threads expects the lines of several writers whole, each once.
- *  @c sc_echo expects the one line in the file and on the stream named at the call byte for
- *  byte the same. @c sc_crop expects a long message cut to a 1023-byte line ending in an
- *  ellipsis. @c sc_selfremove expects the fatal line on the call's stream, one diag and the
- *  file left open; @c sc_selfremove_threads expects one removal, a diag per thread in flight
- *  and the lines after it raw on the call's stream. @c sc_fini_order expects the lines after
- *  the fini on the raw stream and a second fini to pass. The open refusals expect the false
- *  return to leave @c file null. @c sc_append_two_procs expects the lines of two processes
- *  whole. The resolver scenarios hold each platform's env ladder, the mkdir refusal, the
- *  host's cap and the end-to-end run out of a resolved directory.
+ *  @c sc_batch_file expects a way @c cell thread's forty lines to reach the file whole and
+ *  in order at the flush, and the fini to leave the file as it stands. @c sc_echo expects
+ *  the one line in the file alone: the installed logger takes the line and the console is
+ *  not looked at. @c sc_crop expects a long message cut to a 1023-byte line ending in an
+ *  ellipsis. @c sc_selfremove expects the fatal run of the level's console stream, one diag
+ *  and the file left open; @c sc_selfremove_threads expects one removal, a diag per thread
+ *  in flight and the lines after it raw on the console stream. @c sc_fini_order expects the
+ *  lines after the fini to pass the finished sink by and a second fini to pass. The open
+ *  refusals expect the false return to leave @c file null. @c sc_append_two_procs expects
+ *  the lines of two processes whole. The resolver scenarios hold each platform's env ladder,
+ *  the mkdir refusal, the host's cap and the end-to-end run out of a resolved directory.
  */
 
 #include "duct_file.h"
+#include "duct_log.h"
 #include "duct_logfile.h"
 
 #include <pthread.h>
@@ -125,11 +128,11 @@ static const char *sc_append_reopen(void)
     duct_logfile_t sink = {};
     expect(duct_logfile_init(&sink, log_path), "the append open was refused");
     duct_logger_init(&sink.logger);
-    duct_log(stderr, nullptr, duct_log_lvl_info, "first %u", 1u);
+    duct_log(nullptr, duct_log_lvl_info, "first %u", 1u);
     duct_logfile_fini(&sink);
     expect(duct_logfile_init(&sink, log_path), "the reopen was refused");
     duct_logger_init(&sink.logger);
-    duct_log(stderr, nullptr, duct_log_lvl_info, "second %u", 2u);
+    duct_log(nullptr, duct_log_lvl_info, "second %u", 2u);
     duct_logfile_fini(&sink);
     FILE *f = fopen(log_path, "rb");
     expect(f, "the log file does not read back");
@@ -153,7 +156,7 @@ static void *s_writer(void *arg)
 {
     unsigned id = *(const unsigned *)arg;
     for (unsigned n = 0u; n < thr_lines; ++n)
-        duct_log(stderr, nullptr, duct_log_lvl_info, "t%u n%u", id, n);
+        duct_log(nullptr, duct_log_lvl_info, "t%u n%u", id, n);
     return nullptr;
 }
 
@@ -199,33 +202,76 @@ static const char *sc_threads(void)
     return err ? err : total != thr_count * thr_lines ? "a line in the log file is lost" : nullptr;
 }
 
-static const char *sc_echo(void)
+/** @brief The batch scenario's arm: the batch stands until the test writes it itself. */
+static bool s_batch_arm(void)
+{
+    return true;
+}
+
+static const duct_log_engine_t s_batch_engine = { .arm = s_batch_arm };
+
+/** @brief Lines the batch scenario's thread writes for one file batch. */
+static constexpr unsigned batch_lines = 40u;
+
+static const char *sc_batch_file(void)
 {
     unlink(log_path);
-    FILE *out = tmpfile();
-    expect(out, "no stream temporary file");
     duct_logfile_t sink = {};
     expect(duct_logfile_init(&sink, log_path), "the log file does not open");
     duct_logger_init(&sink.logger);
-    duct_log(out, nullptr, duct_log_lvl_info, "fanout %u", 3u);
+    duct_log_engine_set(&s_batch_engine);
+    duct_log_way(duct_log_way_cell);
+    for (unsigned n = 0u; n < batch_lines; ++n)
+        duct_log(nullptr, duct_log_lvl_info, "b n%u", n);
+    duct_log_flush();
+    duct_log_way(duct_log_way_sync);
+    duct_logfile_fini(&sink);
+    bool seen[batch_lines] = {};
+    unsigned total = 0u;
+    char line[1100];
+    const char *err = nullptr;
+    FILE *f = fopen(log_path, "rb");
+    expect(f, "the log file does not read back");
+    while (!err && fgets(line, sizeof line, f)) {
+        unsigned n;
+        char end = '\0';
+        if (!s_stamp_ok(line) || sscanf(line + log_stamp, "b n%u%c", &n, &end) != 2 || end != '\n'
+            || n >= batch_lines)
+            err = "a line of the batch is not whole";
+        else if (seen[n])
+            err = "a line of the batch comes out twice";
+        else {
+            seen[n] = true;
+            ++total;
+        }
+    }
+    bool past = !err && fgets(line, sizeof line, f) != nullptr;
+    fclose(f);
+    unlink(log_path);
+    if (err)
+        return err;
+    expect(!past, "the log file holds a line past the batch");
+    return total == batch_lines ? nullptr : "a line of the batch is lost or out of the file";
+}
+
+static const char *sc_echo(void)
+{
+    unlink(log_path);
+    duct_logfile_t sink = {};
+    expect(duct_logfile_init(&sink, log_path), "the log file does not open");
+    duct_logger_init(&sink.logger);
+    duct_log(nullptr, duct_log_lvl_info, "fanout %u", 3u);
     duct_logfile_fini(&sink);
     char file_line[1100],
-         out_line[1100],
          past[1100];
     FILE *f = fopen(log_path, "rb");
     expect(f, "the log file does not read back");
     bool file_read = fgets(file_line, sizeof file_line, f) != nullptr;
     bool file_past = file_read && fgets(past, sizeof past, f) != nullptr;
     fclose(f);
-    rewind(out);
-    bool out_read = fgets(out_line, sizeof out_line, out) != nullptr;
-    bool out_past = out_read && fgets(past, sizeof past, out) != nullptr;
-    fclose(out);
     unlink(log_path);
     expect(file_read && !file_past, "the log file does not hold the one logged line");
-    expect(out_read && !out_past, "the call's stream does not hold the one logged line");
-    expect(strcmp(file_line, out_line) == 0, "the file and the stream lines differ");
-    expect(s_stamp_ok(file_line) && strstr(file_line, "fanout 3\n"), "the fanned-out line is not the stamped message");
+    expect(s_stamp_ok(file_line) && strstr(file_line, "fanout 3\n"), "the file's line is not the stamped message");
     return nullptr;
 }
 
@@ -238,7 +284,7 @@ static const char *sc_crop(void)
     char big[2000];
     memset(big, 'x', sizeof big - 1u);
     big[sizeof big - 1u] = '\0';
-    duct_log(stderr, nullptr, duct_log_lvl_info, "%s", big);
+    duct_log(nullptr, duct_log_lvl_info, "%s", big);
     duct_logfile_fini(&sink);
     char line[1100],
          past[1100];
@@ -256,24 +302,26 @@ static const char *sc_crop(void)
 }
 
 #ifndef _WIN32
-static FILE *s_stderr_capture(int *saved)
+/** @brief Stand in for the console stream the remnant writes: fd 1 goes to a temporary
+ *  file for the scenario's span, the buffered lines flushed through it before the restore. */
+static FILE *s_console_capture(int *saved)
 {
     fflush(nullptr);
-    *saved = dup(STDERR_FILENO);
+    *saved = dup(STDOUT_FILENO);
     FILE *cap = tmpfile();
     if (*saved < 0 || !cap) {
         if (*saved >= 0)
             close(*saved);
         return nullptr;
     }
-    dup2(fileno(cap), STDERR_FILENO);
+    dup2(fileno(cap), STDOUT_FILENO);
     return cap;
 }
 
-static void s_stderr_release(FILE *cap, int saved)
+static void s_console_release(FILE *cap, int saved)
 {
     fflush(nullptr);
-    dup2(saved, STDERR_FILENO);
+    dup2(saved, STDOUT_FILENO);
     close(saved);
     rewind(cap);
 }
@@ -303,25 +351,20 @@ static unsigned s_capture_rest(FILE *cap)
 static const char *sc_selfremove(void)
 {
     int saved = -1;
-    FILE *cap = s_stderr_capture(&saved);
-    expect(cap, "the stderr capture does not start");
+    FILE *cap = s_console_capture(&saved);
+    expect(cap, "the console capture does not start");
     duct_logfile_t sink = {};
     expect(duct_logfile_init(&sink, "/dev/full"), "the full device does not open for append");
     duct_logger_init(&sink.logger);
-    duct_log(stderr, nullptr, duct_log_lvl_info, "lost %u", 6u);
+    duct_log(nullptr, duct_log_lvl_info, "lost %u", 6u);
+    expect(sink.file != nullptr, "the self-removal closed the file before the fini");
     duct_logfile_fini(&sink);
+    s_console_release(cap, saved);
     unsigned diags = s_capture_diag(cap);
     unsigned rest = s_capture_rest(cap);
-    char raw_line[1100] = "";
-    rewind(cap);
-    while (fgets(raw_line, sizeof raw_line, cap))
-        if (!strstr(raw_line, "log file"))
-            break;
-    s_stderr_release(cap, saved);
     fclose(cap);
-    expect(rest == 1u, "the fatal line is not alone on the call's stream");
-    expect(s_stamp_ok(raw_line) && strstr(raw_line, "lost 6\n"), "the fatal line is not the stamped message");
     expect(diags == 1u, "the self-removal does not diag once");
+    expect(rest == 0u, "the removed sink's buffered line reached the console stream");
     return nullptr;
 }
 
@@ -329,14 +372,14 @@ static void *s_full_writer(void *arg)
 {
     unsigned id = *(const unsigned *)arg;
     for (unsigned n = 0u; n < 20u; ++n)
-        duct_log(stderr, nullptr, duct_log_lvl_info, "t%u n%u", id, n);
+        duct_log(nullptr, duct_log_lvl_info, "t%u n%u", id, n);
     return nullptr;
 }
 
 static const char *sc_selfremove_threads(void)
 {
     int saved = -1;
-    FILE *cap = s_stderr_capture(&saved);
+    FILE *cap = s_console_capture(&saved);
     expect(cap, "the stderr capture does not start");
     duct_logfile_t sink = {};
     expect(duct_logfile_init(&sink, "/dev/full"), "the full device does not open for append");
@@ -352,8 +395,8 @@ static const char *sc_selfremove_threads(void)
     for (unsigned i = 0u; i < started; ++i)
         pthread_join(threads[i], nullptr);
     duct_logfile_fini(&sink);
+    s_console_release(cap, saved);
     unsigned diags = s_capture_diag(cap);
-    s_stderr_release(cap, saved);
     expect(started == thr_count, "a writer thread does not start");
     expect(diags >= 1u && diags <= thr_count, "the fatal writes a diag per thread in flight or none");
     bool whole = true;
@@ -376,25 +419,41 @@ static const char *sc_selfremove_threads(void)
 }
 #endif
 
+/** @brief What the probe logger took once the file sink left: the lines' count and the last run. */
+static unsigned s_probe_lines;
+static char     s_probe_last[1100];
+
+static void s_probe_write(void *, duct_log_lvl_t, const char *lines, size_t len)
+{
+    unsigned nl = 0u;
+    for (size_t at = 0u; at < len; ++at)
+        nl += lines[at] == '\n';
+    s_probe_lines += nl;
+    size_t take = len < sizeof s_probe_last - 1u ? len : sizeof s_probe_last - 1u;
+    memcpy(s_probe_last, lines, take);
+    s_probe_last[take] = '\0';
+}
+
+static const duct_logger_t s_probe_logger = { .write = s_probe_write };
+
 static const char *sc_fini_order(void)
 {
     unlink(log_path);
     duct_logfile_t sink = {};
     expect(duct_logfile_init(&sink, log_path), "the log file does not open");
     duct_logger_init(&sink.logger);
-    duct_log(stderr, nullptr, duct_log_lvl_info, "before %u", 8u);
+    duct_log(nullptr, duct_log_lvl_info, "before %u", 8u);
     duct_logfile_fini(&sink);
     expect(sink.file == nullptr, "the fini leaves the file handle behind");
-    FILE *out = tmpfile();
-    expect(out, "no stream temporary file");
-    duct_log(out, nullptr, duct_log_lvl_info, "after %u", 8u);
-    rewind(out);
-    char line[1100];
-    bool stream_took = fgets(line, sizeof line, out) != nullptr;
-    fclose(out);
+    s_probe_lines = 0u;
+    s_probe_last[0] = '\0';
+    duct_logger_init(&s_probe_logger);
+    duct_log(nullptr, duct_log_lvl_info, "after %u", 8u);
+    duct_logger_fini(&s_probe_logger);
     unsigned lines = s_count_lines(log_path);
     unlink(log_path);
-    expect(stream_took && strstr(line, "after 8\n"), "a line after the fini does not reach the raw stream");
+    expect(s_probe_lines == 1u, "a line after the fini does not reach the process's sink");
+    expect(strstr(s_probe_last, "after 8\n"), "the probe's line is not the one formatted");
     expect(lines == 1u, "a line after the fini reaches the log file");
     duct_logfile_fini(&sink);
     return nullptr;
@@ -449,7 +508,7 @@ static const char *sc_append_two_procs(void)
                 _exit(2);
             duct_logger_init(&sink.logger);
             for (unsigned n = 0u; n < proc_lines; ++n)
-                duct_log(stderr, nullptr, duct_log_lvl_info, "p%u n%u", k, n);
+                duct_log(nullptr, duct_log_lvl_info, "p%u n%u", k, n);
             duct_logfile_fini(&sink);
             _exit(0);
         }
@@ -724,7 +783,7 @@ static const char *sc_resolver_e2e(void)
     bool opened = path_ok && duct_logfile_init(&sink, dir);
     if (opened) {
         duct_logger_init(&sink.logger);
-        duct_log(stderr, nullptr, duct_log_lvl_info, "e2e %u", 25u);
+        duct_log(nullptr, duct_log_lvl_info, "e2e %u", 25u);
         duct_logfile_fini(&sink);
     }
     unsigned lines = opened ? s_count_lines(dir) : 0u;
@@ -758,6 +817,7 @@ int main(void)
     static const struct { const char *name; const char *(*fn)(void); } cases[] = {
         { "append_reopen",      sc_append_reopen },
         { "threads",            sc_threads },
+        { "batch_file",         sc_batch_file },
         { "echo",               sc_echo },
         { "crop",               sc_crop },
 #ifndef _WIN32
