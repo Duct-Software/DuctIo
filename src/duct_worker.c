@@ -1505,6 +1505,10 @@ s_tx_stage_frame(duct_conn_t *conn, duct_session_t *s, const duct_frame_t *frame
             duct_span_meta_set(&span, conn->vnet_hdr_len, false);
         }
     } else {
+        /* What the descriptor's span covers: the wire's payload, a vnet leg's
+         * GSO record stepping past its segment size onto its packet, the
+         * device reading none of that lead. */
+        duct_view_u8 payload = stage.ring.payload;
         if (conn->vnet_hdr_len) {
             /* The vnet leg's inline header is the record's virtio header, its
              * GSO prefix built off the payload here (§2.1's cut class). A wire
@@ -1512,19 +1516,19 @@ s_tx_stage_frame(duct_conn_t *conn, duct_session_t *s, const duct_frame_t *frame
              * this overwrite, so such a record refuses. */
             duct_do_if(stage.ring.hdr_len,
                        duct_olb_tx_unmark(tx, mark); return olb_tx_too_large);
-            duct_view_u8 pkt = stage.ring.payload;
             uint8_t vh[duct_vnet_hdr_max];
             if (duct_has(frame->flags, fl_frame_gso)) {
-                duct_do_if(!duct_vnet_gso_open(&pkt, vh),
+                duct_do_if(!duct_vnet_gso_open(&payload, vh),
                            duct_olb_tx_unmark(tx, mark); return olb_tx_too_large);
                 gso = true;
+                need -= duct_vnet_gso_lead;
             } else
                 memcpy(vh, duct_vnet_zero, conn->vnet_hdr_len);
             memcpy(d->hdr, vh, conn->vnet_hdr_len);
             hdr_len = conn->vnet_hdr_len;
         } else if (stage.ring.hdr_len)
             memcpy(d->hdr, stage.ring.hdr, stage.ring.hdr_len);
-        if (s_payload_classify(stage.ring.payload,
+        if (s_payload_classify(payload,
                                own ? own->flags : fl_send_copy,
                                own ? own->release : nullptr,
                                own ? own->release_arg : nullptr,
@@ -1536,7 +1540,7 @@ s_tx_stage_frame(duct_conn_t *conn, duct_session_t *s, const duct_frame_t *frame
              * leaving holding nothing, or the commit's own cleanup releases a
              * second time (@c duct_response_release_owned clears nothing by
              * contract). */
-            size_t len = stage.ring.payload.size;
+            size_t len = payload.size;
             size_t off = duct_olb_tx_mat_open(tx, len);
             if (off == SIZE_MAX) {
                 duct_olb_tx_unmark(tx, mark);
@@ -1544,7 +1548,7 @@ s_tx_stage_frame(duct_conn_t *conn, duct_session_t *s, const duct_frame_t *frame
                 return olb_tx_full;
             }
             if (len)
-                memcpy(duct_olb_tx_mat_at(tx, off), stage.ring.payload.data, len);
+                memcpy(duct_olb_tx_mat_at(tx, off), payload.data, len);
             span = duct_span_of_mat(duct_conn_tx_mat(conn), (uint32_t)off,
                                     (uint32_t)len);
             duct_span_meta_set(&span, hdr_len, gso);
@@ -7152,7 +7156,8 @@ static bool s_vnet_train_take(duct_conn_t *conn, duct_view_u8 pkt, size_t mss,
  *  takes a datagram whole, leaving no remainder to resume, and staging the
  *  frame again puts the packet's head on the wire a second time.
  *
- *  On a vnet leg a packet goes to this worker's train first, and the direct
+ *  On a vnet leg a packet goes to this worker's train first, a GSO record as
+ *  the packet past its segment size, which no device reads, and the direct
  *  send and the stage below both flush that train before they touch the conn,
  *  which keeps the leg's packets in order. A GSO record's header is built
  *  before either path, so one no segmentation takes fails with
@@ -7184,7 +7189,7 @@ s_commit_packet_fd(const commit_ctx_t *ctx)
 #if !DUCT_EVENTS_MODEL_IOCP
     bool idle = !duct_olb_tx_published(duct_conn_tx_olb(conn));
     if (idle && vnet_raw
-        && s_vnet_train_take(conn, wire_frame.payload, mss, ctx->redirect,
+        && s_vnet_train_take(conn, pkt, mss, ctx->redirect,
                              ctx->out->flags)) {
         return commit_ok;
     }
