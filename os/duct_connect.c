@@ -105,9 +105,14 @@ duct_result_t duct_connect_start(unsigned io_id, const char *addr,
     }
     /* A framing mismatch returns rc_invalid_arg here. duct_conn_bind_wire
      * repeats the check on an I/O thread after this call has returned. A
-     * refusal there is a conn that never opens. */
-    if (!duct_wire_framing_fits_xport(duct_proto_cfg_of(seed->proto)->wire,
-                                      seed->xport))
+     * refusal there is a conn that never opens. A leg intent rides its own
+     * wire — the rule duct_conn_bind_wire binds by — so a session whose proto
+     * speaks one framing may dial a leg of the other transport, the leg wire
+     * fitting the leg's own. */
+    const duct_wire_t *dial_wire = seed->leg_wire
+                               ? seed->leg_wire
+                               : duct_proto_cfg_of(seed->proto)->wire;
+    if (!duct_wire_framing_fits_xport(dial_wire, seed->xport))
         return rc_invalid_arg;
     if (seed->xport == x_local) {
         bool fits = duct_local_path_fits(addr);
