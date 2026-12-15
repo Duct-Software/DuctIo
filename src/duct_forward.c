@@ -254,6 +254,44 @@ duct_result_t duct_fwd_path_join(duct_fwd_path_t *p, duct_session_t *s,
     duct_unreachable();
 }
 
+void duct_fwd_path_return_join(duct_fwd_path_t *p, duct_conn_id_t conn_id)
+{
+    duct_do_if(conn_id == 0u || conn_id >= duct_session_max_legs, return);
+    p->return_legs = (uint16_t)(p->return_legs | 1u << conn_id);
+}
+
+void duct_fwd_path_return_lost(duct_fwd_path_t *p, duct_conn_id_t conn_id)
+{
+    duct_do_if(conn_id >= duct_session_max_legs, return);
+    p->return_legs = (uint16_t)(p->return_legs & ~(1u << conn_id));
+    duct_do_if(p->return_next == conn_id, p->return_next = 0u);
+}
+
+/** @brief Whether @p conn_id is one of the client's legs: the first conn or a
+ *  joined one, never one the path dialed itself. */
+static bool s_return_leg(const duct_fwd_path_t *p, duct_conn_id_t conn_id)
+{
+    return conn_id == 0u
+        || (conn_id < duct_session_max_legs && p->return_legs >> conn_id & 1u);
+}
+
+/** @brief The client leg the endpoint's next reply rides: the round-robin over
+ *  the joined legs and the first conn, so the return width is the bundle's.
+ *  The set's records are self-contained, so a leg boundary never breaks one. */
+static duct_conn_id_t s_return_pick(duct_fwd_path_t *p)
+{
+    uint16_t legs = (uint16_t)(p->return_legs | 1u);
+    duct_do_if(!(legs & (legs - 1u)), return 0u);
+    for (unsigned step = 1u; step <= duct_session_max_legs; ++step) {
+        unsigned cand = (p->return_next + step) % duct_session_max_legs;
+        if (legs >> cand & 1u) {
+            p->return_next = (uint8_t)cand;
+            return cand;
+        }
+    }
+    return 0u;
+}
+
 duct_result_t duct_fwd_path_frame(duct_fwd_path_t *p, duct_session_t *s,
                                   duct_conn_id_t conn_id, const duct_frame_t *frame,
                                   duct_response_t *out)
@@ -266,11 +304,11 @@ duct_result_t duct_fwd_path_frame(duct_fwd_path_t *p, duct_session_t *s,
             /* First reply from outbound leg confirms liveness; drop already-probed prefix. */
             s_park_drop_prefix(p, p->probe_sent);
             p->probe_sent = 0u;
-            duct_response_forward(out, frame, 0u);
+            duct_response_forward(out, frame, s_return_pick(p));
             s_fwd_go_live(p, s, out);
             return rc_ok;
         }
-        if (conn_id == 0u) {
+        if (s_return_leg(p, conn_id)) {
             duct_result_t rc = s_fwd_park_append(p, s, frame, out);
             if (p->phase == fwd_opening && duct_has(p->flags, fl_fwd_path_probing)
                 && p->probe_sent + 1u == p->park_n) {
@@ -282,7 +320,7 @@ duct_result_t duct_fwd_path_frame(duct_fwd_path_t *p, duct_session_t *s,
         }
         return rc_drop;
     case fwd_live:
-        if (conn_id == 0u) {
+        if (s_return_leg(p, conn_id)) {
             if (p->park_head) {
                 /* Preserve strict FIFO behind still-draining opening park tail. */
                 duct_result_t rc = s_fwd_park_append(p, s, frame, out);
@@ -294,7 +332,7 @@ duct_result_t duct_fwd_path_frame(duct_fwd_path_t *p, duct_session_t *s,
             return rc_ok;
         }
         if (conn_id == p->active) {
-            duct_response_forward(out, frame, 0u);
+            duct_response_forward(out, frame, s_return_pick(p));
             return rc_ok;
         }
         return rc_drop;

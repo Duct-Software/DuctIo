@@ -85,6 +85,12 @@ typedef struct duct_fwd_path {
     duct_fwd_phase_t         phase;
     duct_fwd_path_flags_t    flags;
     duct_conn_id_t           active;
+    uint16_t                 return_legs; /**< Bitmask of the client's joined legs, bit = conn id:
+                                           *   frames from these ride toward the endpoints like
+                                           *   conn 0's, and the endpoint's replies rotate over
+                                           *   these and conn 0. Empty, the path keeps the
+                                           *   two-conn shape it always served. */
+    uint8_t                  return_next; /**< Round-robin cursor over the return set. */
     const duct_forward_ep_t *endpoints duct_ptr_counted_by(n_endpoints);
     duct_forward_event_fn    on_event;
     void                    *event_ctx;
@@ -111,6 +117,16 @@ duct_fwd_path_fini(duct_fwd_path_t *p);
 
 duct_nonnull(1, 2, 3) duct_result_t
 duct_fwd_path_open(duct_fwd_path_t *p, duct_session_t *s, duct_response_t *out);
+
+/** @brief Name @p conn_id one of the client's joined legs: its frames ride
+ *  toward the endpoints, and the endpoints' replies may ride it. A conn the
+ *  session dialed itself (an endpoint's own conn) is never a return leg. */
+duct_nonnull(1) void
+duct_fwd_path_return_join(duct_fwd_path_t *p, duct_conn_id_t conn_id);
+
+/** @brief Take @p conn_id out of the return set; its loss never ends the path. */
+duct_nonnull(1) void
+duct_fwd_path_return_lost(duct_fwd_path_t *p, duct_conn_id_t conn_id);
 
 duct_nonnull(1, 2, 4) duct_result_t
 duct_fwd_path_join(duct_fwd_path_t *p, duct_session_t *s,
