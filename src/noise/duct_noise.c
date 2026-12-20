@@ -409,11 +409,13 @@ typedef struct {
 static bool s_resolve_core_meta(const s_suite_meta_t *m, duct_seal_framing_t framing,
                                 duct_noise_suite_res_t *out, duct_noise_diag_t *diag)
 {
-    bool framing_ok = framing == seal_framing_stream || framing == seal_framing_datagram;
+    bool framing_ok = framing == seal_framing_stream || framing == seal_framing_datagram
+                   || framing == seal_framing_record;
     duct_do_if(!out || !framing_ok,
                return s_diag_fail(diag, rc_invalid_arg, -1, -1, 0u,
-                                  "framing must be seal_framing_stream or seal_framing_datagram"));
-    bool dgram = framing == seal_framing_datagram;
+                                  "framing must be seal_framing_stream, seal_framing_datagram or seal_framing_record"));
+    /* A record-framed wire is the datagram engine's: whole PDUs, no self-frame. */
+    bool dgram = framing != seal_framing_stream;
 
     auto hash = m->hash;
     auto aead = m->aead;

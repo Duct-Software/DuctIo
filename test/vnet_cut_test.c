@@ -56,7 +56,9 @@ static size_t s_cut_uso(size_t n, const uint8_t in[static n], size_t rec_max, bo
 {
     size_t len = n - t_vnet,
            at = duct_dgram_record_hdr_size + len;
-    memcpy(out + duct_dgram_record_hdr_size, in + t_vnet, len);
+    /* The read lands as far as the room takes it. */
+    memcpy(out + duct_dgram_record_hdr_size, in + t_vnet,
+           room >= at ? len : room - duct_min(room, duct_dgram_record_hdr_size));
     if (room > at)
         memset(out + at, t_canary, room - at);
     size_t cut = duct_vnet_cut(in, room, out, len, rec_max, uso, pkts);

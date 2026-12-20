@@ -182,7 +182,6 @@ static duct_tx_hold_t *s_conn_tx_hold(const duct_conn_t *conn)
     if (rx)
         return &rx->tx_hold;
     auto lane = duct_conn_lane(conn);
-    assert(lane);
     return (duct_tx_hold_t *)(void *)&duct_mpsc_ctrl(lane, 0u)->tx_hold;
 }
 
@@ -2765,16 +2764,18 @@ static bool s_unseal_tx_stage(duct_unseal_ctx_t *self, duct_view_u8 bytes, bool 
         return false;
     /* Train records staged in this pass take its room: they go out first. */
     s_tx_train_flush_for(h);
+    /* The record length leads the record where the wire writes it itself. */
+    size_t rec = self->codec->rec_len,
+           pre = bare ? 0u : self->codec->tx_prefix_len,
+           len = rec + pre + bytes.size;
     /* The opening's cuts count from the stream's first byte, so its first
      * packet stages ahead of every byte published or written, a lead apart. */
     auto opening = bare && conn->xport_type == x_tcp ? &duct_x_sock_tx_of(olb)->opening : nullptr;
     uint64_t ahead = opening ? duct_olb_tx_stream_pos(olb) : 0u;
-    if (opening && (!duct_x_opening_room(opening, ahead, bytes.size)
+    if (opening && (!duct_x_opening_room(opening, ahead, len)
                     || (!duct_x_opening_count(opening) && olb->stream_end != 0u)))
         return false;
     auto mark = duct_olb_tx_mark(olb);
-    size_t pre = bare ? 0u : self->codec->tx_prefix_len,
-           len = pre + bytes.size;
     uint8_t *span = self->codec->engine_park_len ? nullptr
                   : (uint8_t *)duct_olb_tx_span_open(olb, len);
     bool ring = span != nullptr;
@@ -2791,7 +2792,10 @@ static bool s_unseal_tx_stage(duct_unseal_ctx_t *self, duct_view_u8 bytes, bool 
         }
     }
     if (opening)
-        duct_x_opening_push(opening, ahead, bytes.size);
+        duct_x_opening_push(opening, ahead, len);
+    if (rec)
+        duct_store_be16(span, (uint16_t)(pre + bytes.size));
+    span += rec;
     if (pre)
         memcpy(span, self->codec->prefix, pre);
     if (bytes.size)
@@ -2884,13 +2888,14 @@ static duct_peer_t s_conn_peer(const duct_conn_t *conn)
     return (duct_peer_t){};
 }
 
-/** @brief Build the context an engine emits through outside any inbound PDU.
+/** @brief Build the context an engine emits through, on a dial and inside a read alike.
  *  @p tx_stage is the caller's own storage, borrowed by the returned context.
  *  The append is picked by xport: an @c x_udp_shared conn owns no ring and
  *  stages into its listener's dgram outbox. The bare append is the ring's for
  *  every xport and takes an @c x_udp_peer or @c x_tcp conn alone. The context
  *  carries the codec's opening ceiling, and arms the engine's @c retry through
- *  @c s_hs_arm. */
+ *  @c s_hs_arm: a handshake step, a rekey or a start a read writes resends the
+ *  way a dial's own does. */
 
 static duct_unseal_ctx_t s_engine_ctx(duct_conn_t *conn,
                                       duct_wire_codec_t *codec,
@@ -3108,7 +3113,7 @@ static size_t s_hs_need(const duct_conn_t *conn,
     size_t step = codec->engine->vtbl->engine_hs_budget;
     if (conn->xport_type == x_udp_shared && codec->engine->vtbl->tx_flush != nullptr)
         step = duct_min(step, (size_t)1232u);
-    return step + codec->tx_prefix_len;
+    return step + codec->tx_prefix_len + codec->rec_len;
 }
 
 /** @brief Test whether one engine message fits @p conn's egress now.
@@ -3530,18 +3535,11 @@ static duct_exec_rc_t s_dispatch_sealed_frame(duct_worker_t *w, duct_conn_t *con
             redirect.cap = 0u;
             if (duct_conn_record_framed(conn) && !s_tx_held(s, s_conn_tx_hold(conn), conn))
                 redirect_take(s, cfg, cid, 0u, codec, pdu, &redirect);
-            auto tx_stage = (duct_wire_tx_t){ .kind = wire_tx_ring, .ring = { .tx = duct_conn_tx_olb(conn) } };
+            duct_wire_tx_t tx_stage;
             redirect.at = redirect.span;
-            redirect.base = (duct_unseal_ctx_t){
-                .handle = handle.word,
-                .codec = codec, .tx_buf = &tx_stage,
-                .peer = s_conn_peer(conn),
-                .reserve = redirect.span ? s_redirect_reserve : s_unseal_reserve,
-                .commit = redirect.span ? s_redirect_commit : s_unseal_commit,
-                .tx_append = s_unseal_tx_append,
-                .opening_ceiling = codec->opening_ceiling,
-                .stream_consumed = 0u,
-            };
+            redirect.base = s_engine_ctx(conn, codec, &tx_stage);
+            redirect.base.reserve = redirect.span ? s_redirect_reserve : s_unseal_reserve;
+            redirect.base.commit = redirect.span ? s_redirect_commit : s_unseal_commit;
             auto ct_was = codec->ct_len;
             s_rekey_take(conn, codec, &redirect.base);
             auto rc = conn->wire->unseal(conn->wire, codec, pdu, &redirect.base);
@@ -3979,16 +3977,11 @@ static void s_inter_pkt(duct_conn_handle_t handle,
             redirect.cap = room;
             redirect.len = 0u;
         }
+        duct_wire_tx_t tx_stage;
         redirect.at = redirect.span ? redirect.span : redirect.ct;
-        redirect.base = (duct_unseal_ctx_t){
-            .handle = handle.word,
-            .codec = codec,
-            .peer = s_conn_peer(conn),
-            .reserve = s_redirect_reserve,
-            .commit = s_redirect_commit,
-            .tx_append = s_unseal_tx_append_dgram,
-            .opening_ceiling = codec->opening_ceiling,
-        };
+        redirect.base = s_engine_ctx(conn, codec, &tx_stage);
+        redirect.base.reserve = s_redirect_reserve;
+        redirect.base.commit = s_redirect_commit;
         s_rekey_take(conn, codec, &redirect.base);
         auto urc = conn->wire->unseal(conn->wire, codec, frame.payload, &redirect.base);
         if (urc != rc_ok) {
@@ -4290,9 +4283,9 @@ static size_t s_inter_drain(duct_worker_t *w)
         if (conn->worker_id != w->worker_id
             || duct_conn_phase(conn) != conn_bound)
             continue;
-        auto lane = duct_conn_lane(conn);
-        if (!lane)
+        if (duct_conn_has_olb(conn))
             continue;
+        auto lane = duct_conn_lane(conn);
         bool stopped = false;
         /* Handle taken before the drain: dispatching a packet can close
          * this conn, and the resume is addressed to the leg that was

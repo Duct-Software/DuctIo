@@ -98,12 +98,12 @@ struct duct_block_pool *duct_session_pool_blocks(void)
 
 duct_conn_counters_t *duct_session_counters(const duct_session_t *s)
 {
-    return (duct_conn_counters_t *)((uintptr_t)s + session_off_counters);
+    return (duct_conn_counters_t *)((uint8_t *)s + session_off_counters);
 }
 
 duct_session_timer_key_t *duct_session_timer_keys(const duct_session_t *s)
 {
-    return (duct_session_timer_key_t *)((uintptr_t)s + session_off_timer_keys);
+    return (duct_session_timer_key_t *)((uint8_t *)s + session_off_timer_keys);
 }
 
 duct_handle_t _Atomic *duct_session_join_index(void)

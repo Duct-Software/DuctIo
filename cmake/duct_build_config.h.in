@@ -123,4 +123,7 @@
 #define DUCT_HAS_MEMSET_EXPLICIT     @DUCT_MEMSET_EXPLICIT@
 #define DUCT_HAS_EXPLICIT_BZERO      @DUCT_EXPLICIT_BZERO@
 
+/* The C library resolves names through modules it loads at run time. */
+#define DUCT_HAS_NAME_MODULES        @DUCT_NAME_MODULES@
+
 #endif /* DUCT_BUILD_CONFIG_H */

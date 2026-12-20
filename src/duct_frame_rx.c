@@ -300,6 +300,13 @@ s_retry_save_or_drop(const duct_wfq_route_t *route, duct_frame_rx_ctx_t *ctx,
     return false;
 }
 
+/** @brief Stage @p frame as the batch's next one. */
+static void s_frame_stage(duct_msg_frame_batch_t *scratch, duct_msg_frame_t frame)
+{
+    scratch->frames[scratch->n] = frame;
+    scratch->n++;
+}
+
 /** @brief Parse complete frames into scratch and push them, up to @p tail.
  *  The wire path of @ref duct_frame_rx_post, splitting a batch when a push
  *  fails.
@@ -345,19 +352,19 @@ s_frame_rx_post_wire(const duct_wfq_route_t *route, duct_frame_rx_ctx_t *ctx, du
          * prefix that nothing ever acks. */
         if (rx->group_bytes && off == rx->group_off) {
             uint32_t take = duct_min(rx->group_bytes, rx->group_seg);
-            scratch->frames[scratch->n++] = (duct_msg_frame_t){
+            s_frame_stage(scratch, (duct_msg_frame_t){
                 .offset = (uint32_t)off, .len = take,
                 .stream_id = duct_stream_id_default, .flags = fl_frame_none,
                 .sealed_epoch = sealed_epoch, .header_size = 0u,
-            };
+            });
             off += take;
             batch_bytes += take;
             rx->group_off = (uint32_t)off;
             rx->group_bytes -= take;
         } else if (raw == duct_dgram_rec_void) {
-            scratch->frames[scratch->n++] = (duct_msg_frame_t){
+            s_frame_stage(scratch, (duct_msg_frame_t){
                 .offset = (uint32_t)off, .len = rx->read_unit, .flags = duct_frame_pad,
-            };
+            });
             off += rx->read_unit;
         } else {
             /* on_parse reads the prefix as a plain length, so a padded one drops
@@ -406,7 +413,7 @@ s_frame_rx_post_wire(const duct_wfq_route_t *route, duct_frame_rx_ctx_t *ctx, du
                      * without dispatching, and only duct_frame_rx_end sets
                      * duct_frame_end. Every other bit a wire sets passes
                      * through. */
-                    scratch->frames[scratch->n++] = (duct_msg_frame_t){
+                    s_frame_stage(scratch, (duct_msg_frame_t){
                         .offset      = (uint32_t)off,
                         .len         = (uint32_t)consumed,
                         .stream_id   = frame.stream_id,
@@ -414,15 +421,15 @@ s_frame_rx_post_wire(const duct_wfq_route_t *route, duct_frame_rx_ctx_t *ctx, du
                                                 duct_not(duct_frame_end)),
                         .sealed_epoch = sealed_epoch,
                         .header_size  = hdr_size,
-                    };
+                    });
                     off += consumed;
                     batch_bytes += consumed;
                     stop = false;
                     if (unit_end > off) {
-                        scratch->frames[scratch->n++] = (duct_msg_frame_t){
+                        s_frame_stage(scratch, (duct_msg_frame_t){
                             .offset = (uint32_t)off, .len = (uint32_t)(unit_end - off),
                             .flags = duct_frame_pad,
-                        };
+                        });
                         off = unit_end;
                     }
                 }

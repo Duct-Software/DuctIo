@@ -569,7 +569,7 @@ done:
 /** @brief Reserve the codec's cleartext buffer past what it holds. */
 static void *nd_ctl_reserve(duct_unseal_ctx_t *self, size_t *out_cap)
 {
-    *out_cap = duct_byte_len(self->codec->ct_buf) - self->codec->ct_len;
+    *out_cap = duct_x_slot_obj_cap(duct_at(self->codec->ct_buf)) - self->codec->ct_len;
     return duct_at(self->codec->ct_buf) + self->codec->ct_len;
 }
 

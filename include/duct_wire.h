@@ -257,8 +257,9 @@ typedef struct duct_unseal_ctx {
     /** @brief Copy and publish one opening packet into @c tx_buf.
      *  The packet goes out bare of the codec's tx prefix, as a datagram of its own
      *  on a connected datagram socket and as one write of its own on a stream
-     *  socket. Set in a context built outside an inbound PDU, the one @c start
-     *  receives among them, null in the one @c unseal receives.
+     *  socket. Set in every context the worker builds, the one @c start receives
+     *  and the ones a read hands an engine step; a wrapper that owns the opening
+     *  of its dial nulls it in the context it hands the engine.
      *  @return @c false for a conn that is gone or is neither, when TX room is
      *  exhausted, which is ordinary backpressure, when a stream socket's opening
      *  already holds all the packets it can, and when a stream socket has carried
@@ -276,8 +277,8 @@ typedef struct duct_unseal_ctx {
      *  The timer belongs to the conn's session and retires with it; a fire that
      *  finds the conn or its codec gone does nothing. The call reaches @c retry on
      *  the conn's worker in a context of this kind, so @c retry arms the next one.
-     *  Set in a context built outside an inbound PDU, the one @c start receives
-     *  among them, null in the one @c unseal receives.
+     *  Set in every context the worker builds, the one @c start receives and the
+     *  ones a read hands an engine step.
      *  @retval rc_ok         The call is armed.
      *  @retval rc_closed     The conn is gone.
      *  @retval rc_no_memory  No timer is to be had.

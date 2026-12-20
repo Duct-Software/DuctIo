@@ -266,7 +266,7 @@ static inline uint32_t duct_conn_page0(void)
 duct_nonnull(1) static inline duct_olb_rx_t *duct_conn_rx_olb(const duct_conn_t *conn)
 {
     return duct_conn_has_olb(conn)
-        ? (duct_olb_rx_t *)((uintptr_t)conn + conn_off_rx) : nullptr;
+        ? (duct_olb_rx_t *)((uint8_t *)conn + conn_off_rx) : nullptr;
 }
 
 /** @brief The conn's rx OLB header in page 0 — resident for every conn,
@@ -278,14 +278,14 @@ duct_nonnull(1) static inline duct_olb_rx_t *duct_conn_rx_olb(const duct_conn_t 
  */
 duct_nonnull(1) static inline duct_olb_rx_t *duct_conn_rx_hdr(const duct_conn_t *conn)
 {
-    return (duct_olb_rx_t *)((uintptr_t)conn + conn_off_rx);
+    return (duct_olb_rx_t *)((uint8_t *)conn + conn_off_rx);
 }
 
 /** @brief The conn's tx OLB header in page 0, @c nullptr on a lane conn. */
 duct_nonnull(1) static inline duct_olb_tx_t *duct_conn_tx_olb(const duct_conn_t *conn)
 {
     return duct_conn_has_olb(conn)
-        ? (duct_olb_tx_t *)((uintptr_t)conn + conn_off_tx) : nullptr;
+        ? (duct_olb_tx_t *)((uint8_t *)conn + conn_off_tx) : nullptr;
 }
 
 /** @brief The conn's tx OLB header in page 0 — resident for every conn,
@@ -297,14 +297,13 @@ duct_nonnull(1) static inline duct_olb_tx_t *duct_conn_tx_olb(const duct_conn_t 
  */
 duct_nonnull(1) static inline duct_olb_tx_t *duct_conn_tx_hdr(const duct_conn_t *conn)
 {
-    return (duct_olb_tx_t *)((uintptr_t)conn + conn_off_tx);
+    return (duct_olb_tx_t *)((uint8_t *)conn + conn_off_tx);
 }
 
-/** @brief The conn's inter lane header in page 0, @c nullptr on an OLB conn. */
+/** @brief The conn's inter lane header in page 0: an OLB conn carves its OLB over the same bytes. */
 duct_nonnull(1) static inline duct_vmq_mpsc_t *duct_conn_lane(const duct_conn_t *conn)
 {
-    return duct_conn_has_olb(conn)
-        ? nullptr : (duct_vmq_mpsc_t *)((uintptr_t)conn + conn_off_lane);
+    return (duct_vmq_mpsc_t *)((uint8_t *)conn + conn_off_lane);
 }
 
 /** @brief The conn's device leg, carved in the lane branch behind the inter
@@ -318,13 +317,13 @@ duct_conn_device_leg(const duct_conn_t *conn)
 /** @brief The conn's tx ticket & send-done frontier state in page 0. */
 duct_nonnull(1) static inline duct_conn_tx_seq_t *duct_conn_tx_seq(const duct_conn_t *conn)
 {
-    return (duct_conn_tx_seq_t *)((uintptr_t)conn + conn_off_tx_seq);
+    return (duct_conn_tx_seq_t *)((uint8_t *)conn + conn_off_tx_seq);
 }
 
 /** @brief The conn's drain-completion frontier atomic in page 0. */
 duct_nonnull(1) static inline duct_conn_tx_done_t *duct_conn_tx_done(const duct_conn_t *conn)
 {
-    return (duct_conn_tx_done_t *)((uintptr_t)conn + conn_off_tx_done);
+    return (duct_conn_tx_done_t *)((uint8_t *)conn + conn_off_tx_done);
 }
 
 /** @brief Ensure @p bytes of @p conn's block are committed ahead of first touch. */
@@ -511,7 +510,7 @@ static inline bool
 duct_conn_lane_holds(const duct_conn_t *conn, const void *at, size_t len)
 {
     duct_do_if(!conn || !len, return false);
-    auto rx = (const duct_olb_rx_t *)((uintptr_t)conn + conn_off_rx);
+    auto rx = (const duct_olb_rx_t *)((uint8_t *)conn + conn_off_rx);
     duct_do_if(rx->h.buf_size, return false);
     auto base = (const uint8_t *)conn + duct_conn_page0();
     auto atb = (const uint8_t *)at;
@@ -528,7 +527,6 @@ static inline void duct_conn_lane_fence(duct_conn_t *conn)
 {
     assert(conn);
     auto lane = duct_conn_lane(conn);
-    assert(lane);
     auto ln = duct_mpsc_lane(lane, 0u);
     duct_do_if(duct_atomic_fetch(add, &ln.ctrl->lane_refs, 1u, release) == 0u,
                duct_conn_ref_take(conn));
@@ -543,7 +541,6 @@ static inline void duct_conn_lane_unfence(duct_conn_t *conn)
 {
     assert(conn);
     auto lane = duct_conn_lane(conn);
-    assert(lane);
     auto ln = duct_mpsc_lane(lane, 0u);
     duct_do_if(duct_atomic_fetch(sub, &ln.ctrl->lane_refs, 1u, acq_rel) == 1u,
                duct_conn_release(conn));
@@ -577,7 +574,7 @@ static inline void duct_conn_lane_unfence_at(const void *at, size_t len)
 duct_nonnull(1) static inline duct_conn_tx_retry_maps_t *
 duct_conn_tx_retry_maps(const duct_conn_t *conn)
 {
-    return (duct_conn_tx_retry_maps_t *)((uintptr_t)conn + conn_off_retry_maps);
+    return (duct_conn_tx_retry_maps_t *)((uint8_t *)conn + conn_off_retry_maps);
 }
 
 static_assert((size_t)conn_page0_hard + conn_rx_region_max + conn_tx_region_max
@@ -588,7 +585,7 @@ static_assert((size_t)conn_page0_hard + conn_rx_region_max + conn_tx_region_max
 /** @brief The conn's context region in page 0. */
 duct_nonnull(1) static inline duct_conn_ctx_t *duct_conn_ctx(const duct_conn_t *conn)
 {
-    return (duct_conn_ctx_t *)((uintptr_t)conn + conn_off_ctx);
+    return (duct_conn_ctx_t *)((uint8_t *)conn + conn_off_ctx);
 }
 
 duct_nonnull(1) static inline void
@@ -651,7 +648,7 @@ typedef struct duct_conn_stats {
 duct_nonnull(1) static inline duct_conn_stats_t *
 duct_conn_stats(const duct_conn_t *conn)
 {
-    return (duct_conn_stats_t *)((uintptr_t)conn + conn_off_stats);
+    return (duct_conn_stats_t *)((uint8_t *)conn + conn_off_stats);
 }
 
 /** @brief Count @p n bytes staged into the conn's rx region. */
@@ -945,7 +942,7 @@ duct_olb_tx_mat_open(duct_olb_tx_t *tx, size_t len)
     size_t off = (size_t)(tail % duct_conn_tx_mat_cap);
     size_t gap = off + len > duct_conn_tx_mat_cap
                ? duct_conn_tx_mat_cap - off : 0u;
-    if (tail - head + gap + len > duct_conn_tx_mat_cap)
+    if (tail - head + (tail == head ? 0u : gap) + len > duct_conn_tx_mat_cap)
         return SIZE_MAX;
     off = gap ? 0u : off;
     tx->mat_tail = tail + gap + len;

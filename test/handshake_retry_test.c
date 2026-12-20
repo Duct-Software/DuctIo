@@ -17,6 +17,11 @@
  * and a join deadline shorter than the timer chain, the conn is closed while timers
  * stand armed; none sends a datagram afterwards, and an ASan build finds any of them
  * reaching a conn or codec that is gone.
+ *
+ * A dial whose handshake starts from the read path — a seal engine holding the Noise
+ * one until the relay answers its probe — resends a lost message 1 the same way, and
+ * not without the timer: the read context arms the engine's retry and offers its bare
+ * append as the dial's own does.
  */
 
 #include "duct.h"
@@ -37,12 +42,24 @@ static const char greeting[] = "greeting-after-the-handshake";
 
 static atomic_int g_greeted = 0;
 static atomic_int g_closed = 0;
+/** @brief Whether the context of the read that started the held engine offers the bare
+ *  append: 1 or 0 once a read started it, -1 before. */
+static atomic_int g_bare_on_read = -1;
 
-/** @brief A relay between the client and the server that drops chosen datagrams. */
+/** @brief Where a case's client starts its Noise handshake. */
+typedef enum : uint8_t {
+    start_on_dial, /**< The dial's own context starts it. */
+    start_on_read, /**< The first datagram read starts it, behind the held engine. */
+} start_t;
+
+/** @brief A relay between the client and the server that drops chosen datagrams.
+ *  Under @c start_on_read it answers the client's first datagram, the held engine's
+ *  probe, itself, and counts the client's drops from the message 1 behind it. */
 typedef struct {
     duct_sock_t        cfd,           /**< Faces the client. */
                        sfd;           /**< Faces the server, connected to it. */
     struct sockaddr_in cli;           /**< The client's address, zero until its first datagram. */
+    start_t            start;
     uint32_t           up_drop,       /**< Bit n drops the n + 1th datagram of the client. */
                        down_drop;     /**< Bit n drops the n + 1th datagram of the server. */
     atomic_uint        up_seen,       /**< Datagrams the client sent, dropped ones included. */
@@ -70,7 +87,9 @@ static void *relay_run(void *arg)
             if (n > 0) {
                 px->cli = from;
                 unsigned k = atomic_fetch_add_explicit(&px->up_seen, 1u, memory_order_relaxed);
-                if (!dropped(px->up_drop, k))
+                if (px->start == start_on_read && k == 0u)
+                    sendto(px->cfd, (char *)buf, (int)n, 0, (struct sockaddr *)&from, flen);
+                else if (!dropped(px->up_drop, k - (px->start == start_on_read)))
                     send(px->sfd, (char *)buf, (int)n, 0);
             }
         }
@@ -121,12 +140,150 @@ cli_on_close([[maybe_unused]] duct_session_t *s, [[maybe_unused]] duct_close_rea
     atomic_fetch_add_explicit(&g_closed, 1, memory_order_release);
 }
 
-/** @brief A Noise protocol of @p role over a datagram-framed wire of the datagram vtbl.
+/** @brief Where the held engine stands. */
+typedef enum : uint8_t {
+    held_waiting, /**< The probe is out; the first datagram read starts the Noise engine. */
+    held_running, /**< The Noise engine started. */
+} held_state_t;
+
+/** @brief The Noise datagram engine held behind a probe the far end answers. */
+typedef struct {
+    duct_seal_engine_t base;
+    duct_seal_engine_t *inner;
+    held_state_t       state;
+} held_t;
+
+static held_t *s_held(duct_seal_engine_t *e)
+{
+    return DUCT_CAST(held_t, base, e);
+}
+
+static duct_seal_engine_t *
+s_held_create(const duct_seal_engine_vtbl_t *self, void *cfg, duct_seal_role_t role)
+{
+    auto base = duct_noise_vtbl_dgram();
+    auto inner = base->create(base, cfg, role);
+    duct_do_if(!inner, return nullptr);
+    auto h = duct_new(held_t);
+    if (!h) {
+        base->destroy(inner);
+        return nullptr;
+    }
+    h->base.vtbl = self;
+    h->inner = inner;
+    return &h->base;
+}
+
+static void s_held_destroy(duct_seal_engine_t *e)
+{
+    auto h = s_held(e);
+    h->inner->vtbl->destroy(h->inner);
+    duct_del(h);
+}
+
+/** @brief The probe's answer starts the Noise engine in the context the read built. */
+static duct_result_t
+s_held_unseal(duct_seal_engine_t *e, duct_view_u8 pdu, duct_unseal_ctx_t *ctx)
+{
+    auto h = s_held(e);
+    if (h->state == held_waiting) {
+        h->state = held_running;
+        atomic_store_explicit(&g_bare_on_read, ctx->tx_append_bare != nullptr, memory_order_release);
+        h->inner->vtbl->start(h->inner, ctx);
+        return rc_ok;
+    }
+    return h->inner->vtbl->unseal(h->inner, pdu, ctx);
+}
+
+static size_t s_held_unseal_size(duct_seal_engine_t *e, duct_view_u8 pdu)
+{
+    return s_held(e)->inner->vtbl->unseal_size(s_held(e)->inner, pdu);
+}
+
+static duct_view_u8 s_held_peer_identity(duct_seal_engine_t *e)
+{
+    return s_held(e)->inner->vtbl->peer_identity(s_held(e)->inner);
+}
+
+static bool s_held_derive(duct_seal_engine_t *e, const char *label, duct_view_u8 out)
+{
+    return s_held(e)->inner->vtbl->derive(s_held(e)->inner, label, out);
+}
+
+static size_t s_held_seal_size(duct_seal_engine_t *e, size_t ct_len)
+{
+    return s_held(e)->inner->vtbl->seal_size(s_held(e)->inner, ct_len);
+}
+
+static duct_result_t
+s_held_seal(duct_seal_engine_t *e, const duct_view_u8 *spans, size_t n, duct_view_u8 dst)
+{
+    return s_held(e)->inner->vtbl->seal(s_held(e)->inner, spans, n, dst);
+}
+
+static void s_held_close_notify(duct_seal_engine_t *e, duct_unseal_ctx_t *ctx)
+{
+    auto inner = s_held(e)->inner;
+    if (inner->vtbl->close_notify)
+        inner->vtbl->close_notify(inner, ctx);
+}
+
+/** @brief The dial speaks its probe alone; the handshake waits for the read. */
+static void s_held_start([[maybe_unused]] duct_seal_engine_t *e, duct_unseal_ctx_t *ctx)
+{
+    static const uint8_t probe[] = "held-start-probe";
+    duct_discard ctx->tx_append(ctx, (duct_view_u8){ .data = (uint8_t *)probe, .size = sizeof probe });
+}
+
+static duct_result_t s_held_rekey(duct_seal_engine_t *e, duct_unseal_ctx_t *ctx)
+{
+    auto inner = s_held(e)->inner;
+    return inner->vtbl->rekey ? inner->vtbl->rekey(inner, ctx) : rc_not_supported;
+}
+
+static void s_held_retry(duct_seal_engine_t *e, duct_unseal_ctx_t *ctx)
+{
+    auto inner = s_held(e)->inner;
+    if (inner->vtbl->retry)
+        inner->vtbl->retry(inner, ctx);
+}
+
+static duct_result_t s_held_tx_flush(duct_seal_engine_t *e, duct_unseal_ctx_t *ctx)
+{
+    auto inner = s_held(e)->inner;
+    return inner->vtbl->tx_flush ? inner->vtbl->tx_flush(inner, ctx) : rc_ok;
+}
+
+static duct_seal_engine_vtbl_t g_held_vtbl;
+
+/** @brief The held engine's table: the Noise datagram one, every entry that takes
+ *  the engine handed to the inner one. */
+static void s_held_vtbl_make(void)
+{
+    duct_noise_vtbl_make(&g_held_vtbl, seal_framing_datagram, 0u);
+    g_held_vtbl.name = "held-noise";
+    g_held_vtbl.create = s_held_create;
+    g_held_vtbl.destroy = s_held_destroy;
+    g_held_vtbl.unseal = s_held_unseal;
+    g_held_vtbl.unseal_size = s_held_unseal_size;
+    g_held_vtbl.peer_identity = s_held_peer_identity;
+    g_held_vtbl.derive = s_held_derive;
+    g_held_vtbl.seal_size = s_held_seal_size;
+    g_held_vtbl.seal = s_held_seal;
+    g_held_vtbl.close_notify = s_held_close_notify;
+    g_held_vtbl.start = s_held_start;
+    g_held_vtbl.rekey = s_held_rekey;
+    g_held_vtbl.retry = s_held_retry;
+    g_held_vtbl.tx_flush = s_held_tx_flush;
+}
+
+/** @brief A Noise protocol of @p role over a datagram-framed wire of @p engine.
  *  @p pcfg arrives by value and takes its wire here. */
-static duct_proto_t *proto_make(duct_proto_cfg_t pcfg, duct_seal_role_t role, duct_noise_cfg_t *cfg)
+static duct_proto_t *proto_make(duct_proto_cfg_t pcfg, duct_seal_role_t role, duct_noise_cfg_t *cfg,
+                                const duct_seal_engine_vtbl_t *engine)
 {
     auto wire = duct_wire_create_sealed(&(duct_sealed_wire_cfg_t){
-        .engine = duct_noise_vtbl_dgram(), .engine_cfg = cfg,
+        .engine = engine, .engine_cfg = cfg,
         .role = role, .framing = seal_framing_datagram });
     duct_do_if(!wire, return nullptr);
     pcfg.wire = wire;
@@ -149,6 +306,7 @@ typedef enum : uint8_t {
 typedef struct {
     const char *name;
     expect_t    expect;
+    start_t     start;      /**< Where the client's handshake starts. */
     uint16_t    rto;        /**< The client's @c hs_rto_ms. */
     uint32_t    join,       /**< The client's @c join_auth_timeout_ms, 0 for the default. */
                 up_drop,
@@ -156,13 +314,17 @@ typedef struct {
 } case_t;
 
 static const case_t cases[] = {
-    { "message 1 lost once",       expect_greeted, rto_ms, 0u,      0x1u,       0u },
-    { "message 1 lost twice",      expect_greeted, rto_ms, 0u,      0x3u,       0u },
-    { "message 2 lost once",       expect_greeted, rto_ms, 0u,      0u,         0x1u },
-    { "message 3 lost once",       expect_greeted, rto_ms, 0u,      0x2u,       0u },
-    { "message 3 lost twice",      expect_greeted, rto_ms, 0u,      0x6u,       0u },
-    { "message 1 lost, no resend", expect_silent,  0u,     0u,      0x1u,       0u },
-    { "a conn closed mid-exchange", expect_closed, rto_ms, join_ms, UINT32_MAX, UINT32_MAX },
+    { "message 1 lost once",       expect_greeted, start_on_dial, rto_ms, 0u, 0x1u,       0u },
+    { "message 1 lost twice",      expect_greeted, start_on_dial, rto_ms, 0u, 0x3u,       0u },
+    { "message 2 lost once",       expect_greeted, start_on_dial, rto_ms, 0u, 0u,         0x1u },
+    { "message 3 lost once",       expect_greeted, start_on_dial, rto_ms, 0u, 0x2u,       0u },
+    { "message 3 lost twice",      expect_greeted, start_on_dial, rto_ms, 0u, 0x6u,       0u },
+    { "message 1 lost, no resend", expect_silent,  start_on_dial, 0u,     0u, 0x1u,       0u },
+    { "a conn closed mid-exchange", expect_closed, start_on_dial, rto_ms, join_ms, UINT32_MAX, UINT32_MAX },
+    { "the handshake started by a read, message 1 lost once", expect_greeted, start_on_read,
+      rto_ms, 0u, 0x1u, 0u },
+    { "the handshake started by a read, message 1 lost, no resend", expect_silent, start_on_read,
+      0u, 0u, 0x1u, 0u },
 };
 
 /** @brief Run what a case expects once the client is dialling.
@@ -202,6 +364,7 @@ static const char *run_case(const case_t *c,
 {
     atomic_store_explicit(&g_greeted, 0, memory_order_release);
     atomic_store_explicit(&g_closed, 0, memory_order_release);
+    atomic_store_explicit(&g_bare_on_read, -1, memory_order_release);
     duct_noise_cfg_t srv_cfg = { .n_static_slots = 1u, .static_slots = srv_slot,
                                  .suite = t_noise_suite(t_noise_xkpsk3, true), .psk = t_noise_psk() },
                      cli_cfg = { .n_static_slots = 1u, .static_slots = cli_slot,
@@ -213,13 +376,15 @@ static const char *run_case(const case_t *c,
         return "engine launch failed";
     auto srv = proto_make((duct_proto_cfg_t){
         .name = "retry-srv", .on_frame = srv_on_frame, .on_peer_auth = srv_on_peer_auth,
-        .max_response = 2048u, .flags = fl_proto_dgram_shared }, seal_role_responder, &srv_cfg);
+        .max_response = 2048u, .flags = fl_proto_dgram_shared }, seal_role_responder, &srv_cfg,
+        duct_noise_vtbl_dgram());
     auto cli = proto_make((duct_proto_cfg_t){
         .name = "retry-cli", .on_frame = cli_on_frame, .on_session_close = cli_on_close,
-        .max_response = 2048u, .join_auth_timeout_ms = c->join }, seal_role_initiator, &cli_cfg);
+        .max_response = 2048u, .join_auth_timeout_ms = c->join }, seal_role_initiator, &cli_cfg,
+        c->start == start_on_read ? &g_held_vtbl : duct_noise_vtbl_dgram());
 
     static relay_t px;
-    px = (relay_t){ .cfd = duct_sock_bad, .sfd = duct_sock_bad,
+    px = (relay_t){ .cfd = duct_sock_bad, .sfd = duct_sock_bad, .start = c->start,
                     .up_drop = c->up_drop, .down_drop = c->down_drop };
     const char *err = srv && cli ? nullptr : "proto create failed";
     uint16_t port = 0u, relay_port = 0u;
@@ -247,6 +412,9 @@ static const char *run_case(const case_t *c,
             err = "connect failed";
         else
             err = judge(c, &px);
+        if (!err && c->start == start_on_read
+            && atomic_load_explicit(&g_bare_on_read, memory_order_acquire) != 1)
+            err = "the context of the read that starts an engine offers no bare append";
     }
 
     atomic_store_explicit(&px.stop, true, memory_order_release);
@@ -269,6 +437,7 @@ int main(void)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     t_noise_suites_init();
+    s_held_vtbl_make();
     uint8_t srv_priv[duct_noise_key_size], srv_pub[duct_noise_key_size],
             cli_priv[duct_noise_key_size], cli_pub[duct_noise_key_size];
     if (!duct_noise_keypair_generate_for(duct_crypto_kex_ossl_x25519(),
@@ -298,6 +467,7 @@ int main(void)
     }
     printf("handshake_retry: OK (XKpsk3 over datagrams: message 1 lost once and twice, message 2 once, message 3 "
            "once and twice, all healed by the resend timer; none without it; a conn closed mid-exchange leaves "
-           "its timers sending nothing)\n");
+           "its timers sending nothing; a handshake a read starts resends its lost message 1 the same way, and "
+           "not without the timer, from a context that offers the bare append)\n");
     return 0;
 }

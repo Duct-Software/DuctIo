@@ -109,12 +109,12 @@ bool duct_conn_block_live(uint32_t idx)
 
 uint64_t _Atomic *duct_conn_gen_req(const duct_conn_t *conn)
 {
-    return (uint64_t _Atomic *)((uintptr_t)conn + conn_off_gen);
+    return (uint64_t _Atomic *)((uint8_t *)conn + conn_off_gen);
 }
 
 duct_msg_conn_req *duct_conn_req_msg(const duct_conn_t *conn)
 {
-    return (duct_msg_conn_req *)((uintptr_t)conn + conn_off_req);
+    return (duct_msg_conn_req *)((uint8_t *)conn + conn_off_req);
 }
 
 duct_block_pool_t *duct_conn_pool_blocks(void)
@@ -260,8 +260,7 @@ uint64_t duct_conns_refused(void)
 
 static void s_page0_reset(duct_conn_t *conn)
 {
-    memset((void *)((uintptr_t)conn + conn_off_req), 0,
-           (size_t)duct_conn_page0() - conn_off_req);
+    memset(duct_conn_req_msg(conn), 0, (size_t)duct_conn_page0() - conn_off_req);
     duct_conn_req_msg(conn)->msg = duct_msg_init_embedded(duct_io_conn_req_exec_fn());
 }
 
@@ -387,7 +386,7 @@ static void s_release_finish(duct_conn_t *conn, uint64_t gen)
             duct_conn_proto_drop(conn);
             duct_do_if(duct_conn_tx_olb(conn),
                        duct_olb_tx_purge(duct_conn_tx_olb(conn)));
-            duct_do_if(duct_conn_lane(conn),
+            duct_do_if(!duct_conn_has_olb(conn),
                        duct_discard duct_vmq_mpsc_drain(duct_conn_lane(conn),
                                                         duct_conn_inter_slot_release,
                                                         conn));
@@ -444,8 +443,7 @@ duct_result_t duct_conn_setup(duct_conn_t *conn, duct_sock_t fd, duct_xport_t xp
                               size_t tx_cap)
 {
     duct_do_if(fd == duct_sock_bad, return rc_invalid_arg);
-    duct_do_if(((duct_olb_rx_t *)((uintptr_t)conn + conn_off_rx))->h.buf_size,
-               return rc_invalid_order);
+    duct_do_if(duct_conn_rx_hdr(conn)->h.buf_size, return rc_invalid_order);
     duct_do_if(tx_cap > duct_conn_tx_olb_cap || !tx_cap, return rc_invalid_arg);
     /* A coalescing datagram socket answers one whole group per read, and its
      * reserve demands room for the worst case plus the backend's per-read
@@ -585,8 +583,7 @@ void duct_conn_teardown_worker(duct_conn_t *conn)
     duct_conn_sealed_codec_detach(conn);
     /* One arm resolves, never both: the xport that shaped this block decides
      * which page-0 substructures were live. */
-    auto lane = duct_conn_lane(conn);
-    if (lane) {
+    if (!duct_conn_has_olb(conn)) {
         /* A host reader still pinned in the word (§5) is one more MPSC
          * producer this drain pairs with, and the pinned word keeps the
          * slot out of every reuse path — no spin and no fence needed: the

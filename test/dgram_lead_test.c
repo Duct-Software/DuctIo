@@ -172,14 +172,14 @@ typedef struct {
 static void *dl_reserve(duct_unseal_ctx_t *self, size_t *out_cap)
 {
     auto c = self->codec;
-    *out_cap = duct_byte_len(c->ct_buf) - c->ct_len;
+    *out_cap = duct_x_slot_obj_cap(duct_at(c->ct_buf)) - c->ct_len;
     return duct_at(c->ct_buf) + c->ct_len;
 }
 
 static bool dl_commit(duct_unseal_ctx_t *self, size_t len)
 {
     auto c = self->codec;
-    if (len > duct_byte_len(c->ct_buf) - c->ct_len)
+    if (len > duct_x_slot_obj_cap(duct_at(c->ct_buf)) - c->ct_len)
         return false;
     c->ct_len += (uint32_t)len;
     return true;

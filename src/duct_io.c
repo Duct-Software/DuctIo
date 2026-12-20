@@ -4126,7 +4126,7 @@ bool duct_io_tx_send(void *tag, const duct_io_xfer_t *p, duct_result_t *out_rc)
      * the socket refuses. */
     int flags = 0;
     if (p->xport_type == x_tcp) {
-        size_t cap = duct_x_sock_tx_cap(duct_x_sock_tx_of(duct_conn_tx_olb(conn)), &flags);
+        size_t cap = duct_x_sock_tx_cap(duct_x_sock_tx_of(duct_conn_tx_hdr(conn)), &flags);
         duct_rtstat_obj_inc(s_io_this, rtstats.tcp_writes, 1);
         duct_rtstat_obj_inc(s_io_this, rtstats.tcp_eor_writes, cap != 0u);
         if (cap && offered > cap) {

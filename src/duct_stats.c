@@ -16,7 +16,9 @@
 
 #include "duct_stats.h"
 
+#include <assert.h>
 #include <limits.h>
+#include <stddef.h>
 #include <string.h>
 
 /** Shard index of a thread that bound none. */
@@ -51,14 +53,15 @@ void *duct_stats_shard(duct_stats_t *st)
     return s_shard < st->n_shards ? st->shards + (size_t)s_shard * st->stride : nullptr;
 }
 
-/** @brief Copy @p text, its NUL included, to @p *at and move @p *at past the copy.
- *  @return the copy.
+/** @brief Copy @p text, its NUL included, off the front of @p room.
+ *  @return the copy, null where the room holds less than the text.
  */
-static const char *s_text_copy(char **at, const char *text)
+static const char *s_text_copy(duct_view_u8 *room, const char *text)
 {
     size_t n = strlen(text) + 1u;
-    const char *copy = memcpy(*at, text, n);
-    *at += n;
+    duct_do_if(room->size < n, return nullptr);
+    const char *copy = memcpy(room->data, text, n);
+    *room = duct_view_slice(duct_view_u8, *room, n, room->size - n);
     return copy;
 }
 
@@ -102,11 +105,18 @@ duct_stats_t *duct_stats_list_add(duct_stats_t *_Atomic *list, unsigned n_shards
     st->n_shards = n_shards;
     st->n_fields = cfg->n_fields;
     auto fields = st->fields;
-    char *at = (char *)fields + fields_size;
-    st->name = s_text_copy(&at, cfg->name);
-    for (unsigned i = 0u; i < cfg->n_fields; ++i)
-        fields[i] = (duct_stat_field_t){ .name = s_text_copy(&at, cfg->fields[i].name),
-                                         .offset = cfg->fields[i].offset };
+    /* The names' room is the tail behind the table, one view of the section's
+     * own bytes: the counted @c fields bound the table alone, not the tail. */
+    duct_view_u8 room = duct_view(duct_view_u8,
+                                  (uint8_t *)st + offsetof(struct duct_stats, fields) + fields_size,
+                                  text);
+    st->name = s_text_copy(&room, cfg->name);
+    duct_do_if(!st->name, return nullptr);
+    for (unsigned i = 0u; i < cfg->n_fields; ++i) {
+        auto name = s_text_copy(&room, cfg->fields[i].name);
+        duct_do_if(!name, return nullptr);
+        fields[i] = (duct_stat_field_t){ .name = name, .offset = cfg->fields[i].offset };
+    }
     /* The release on the head lets a reading that loads it with acquire see the section whole. */
     auto head = duct_atomic_load(list, relaxed);
     do

@@ -191,6 +191,24 @@ else()
     set(DUCT_EXPLICIT_BZERO 0)
 endif()
 
+# glibc resolves names through modules it loads at run time; dl_iterate_phdr tells a static binary.
+set(CMAKE_REQUIRED_FLAGS "${_duct_saved_required_flags} -std=gnu2x -D_GNU_SOURCE")
+check_c_source_compiles("
+#include <link.h>
+#if !defined(__GLIBC__)
+#error not glibc
+#endif
+static int duct_name_probe(struct dl_phdr_info *info, size_t size, void *data)
+{ (void)info; (void)size; (void)data; return 1; }
+int main(void) { return dl_iterate_phdr(duct_name_probe, 0); }
+" DUCT_HAVE_NAME_MODULES)
+set(CMAKE_REQUIRED_FLAGS "${_duct_saved_required_flags}")
+if(DUCT_HAVE_NAME_MODULES)
+    set(DUCT_NAME_MODULES 1)
+else()
+    set(DUCT_NAME_MODULES 0)
+endif()
+
 set(DUCT_BUILD_CONFIG_HEADER "${CMAKE_CURRENT_BINARY_DIR}/include/duct_build_config.h")
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/duct_build_config.h.in"

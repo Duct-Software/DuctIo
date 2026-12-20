@@ -4,7 +4,7 @@
 /** @file duct_resolve.c
  *  @brief DNS lookup for every platform but Windows.
  *
- *  A detached thread runs one blocking @c getaddrinfo. The lookup cannot be
+ *  A detached thread runs one blocking @c duct_resolve_addrinfo. The lookup cannot be
  *  cancelled, so the thread can return after the engine is gone.
  *  @c duct_resolve_cancel_all closes a gate. A thread that finds the gate
  *  closed drops the result and touches no engine state.
@@ -23,6 +23,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if DUCT_HAS_NAME_MODULES
+#include <link.h>
+#endif
 
 /** @brief Fill @p out from the first @c addrinfo result.
  *  @param[out] out  Peer. Written only for @c AF_INET and @c AF_INET6.
@@ -46,6 +50,37 @@ static bool s_peer_from_addrinfo(const struct addrinfo *ai, duct_peer_t *out)
         return false;
     }
     return true;
+}
+
+#if DUCT_HAS_NAME_MODULES
+/** @brief Note a program interpreter on the executable: a dynamically linked one carries it. */
+static int s_interpreter_of(struct dl_phdr_info *info, [[maybe_unused]] size_t size, void *dynamic)
+{
+    for (unsigned i = 0u; i < info->dlpi_phnum; ++i)
+        if (info->dlpi_phdr[i].p_type == PT_INTERP)
+            *(bool *)dynamic = true;
+    return 1;
+}
+#endif
+
+bool duct_resolve_names(void)
+{
+#if DUCT_HAS_NAME_MODULES
+    bool dynamic = false;
+    dl_iterate_phdr(s_interpreter_of, &dynamic);
+    return dynamic;
+#else
+    return true;
+#endif
+}
+
+int duct_resolve_addrinfo(const char *host, const char *port, const struct addrinfo *hints,
+                          struct addrinfo **res)
+{
+    struct addrinfo gated = *hints;
+    if (!duct_resolve_names())
+        gated.ai_flags |= AI_NUMERICHOST | AI_NUMERICSERV;
+    return getaddrinfo(host, port, &gated, res);
 }
 
 /** @brief Job handed to the detached DNS resolver thread.
@@ -120,7 +155,7 @@ static void *s_dns_resolve_thread(void *arg)
                     hints = { .ai_family = AF_UNSPEC,
                               .ai_socktype = job->seed.xport == x_udp_peer ? SOCK_DGRAM : SOCK_STREAM };
     duct_peer_t peer = {};
-    bool ok = getaddrinfo(job->host, job->port_buf, &hints, &res) == 0
+    bool ok = duct_resolve_addrinfo(job->host, job->port_buf, &hints, &res) == 0
             && res && s_peer_from_addrinfo(res, &peer);
     if (res)
         freeaddrinfo(res);

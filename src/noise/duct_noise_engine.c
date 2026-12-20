@@ -1552,7 +1552,8 @@ static bool s_vtbl_from_resolved(duct_seal_engine_vtbl_t *out, const duct_noise_
     bool warm_ok = already_warm || duct_noise_suite_warm_up(su);
     duct_do_if(!warm_ok, return false);
 
-    bool dgram = framing == seal_framing_datagram;
+    /* A record-framed wire is the datagram engine's, as the meta resolver rules. */
+    bool dgram = framing != seal_framing_stream;
     auto hc = su->fmt.hs_codec;
     auto tc = su->fmt.tp_codec;
     bool self_frame = duct_has(tc->flags, fl_tp_codec_self_frame);

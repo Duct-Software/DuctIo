@@ -115,7 +115,7 @@ static bool s_conn_start(duct_session_t *s, duct_conn_t *conn, duct_seal_prefix_
      * s_inter_drain, which drops the bit of a conn not yet bound to its worker,
      * and the lane then waits for its next push to arm. The bind has bound this
      * conn, so arming here has the next drain pass take that frame. */
-    if (duct_conn_lane(conn))
+    if (!duct_conn_has_olb(conn))
         duct_worker_inter_arm(conn->worker_id, duct_conn_idx_get(conn));
     auto handle = duct_conn_handle_get(conn);
     /* A client-role sealed wire needs its engine's start to emit a first flight

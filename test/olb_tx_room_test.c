@@ -150,6 +150,32 @@ int main(void)
         s_tx_del(tx);
     }
 
+    /* The arena empty at a write position a wide run cannot cross: the run
+     * wraps to zero and opens, the end gap charged until the run completes. */
+    {
+        auto tx = s_tx_new(duct_conn_tx_olb_cap);
+        CHECK(tx, "alloc (arena empty wide run)");
+        size_t at = duct_conn_tx_mat_cap / 4u,
+               run = duct_conn_tx_mat_cap - duct_conn_tx_mat_cap / 8u;
+        CHECK(s_stage_fill(tx, at) == olb_tx_ok, "stage up to a quarter of the arena");
+        duct_olb_tx_publish(tx);
+        duct_olb_tx_advance(tx, at + 4u, false);
+        CHECK(tx->mat_tail == at && duct_atomic_load(&tx->mat_head, relaxed) == at,
+              "the arena stands empty at a quarter of its width");
+        CHECK(s_stage_fill(tx, run) == olb_tx_ok,
+              "an empty arena opens a run wider than the space behind its write position");
+        CHECK(tx->mat_tail == duct_conn_tx_mat_cap + run,
+              "mat_tail skips the end gap on wrap");
+        CHECK(s_stage_fill(tx, 8u) == olb_tx_full,
+              "the open run holds the arena whole until it completes");
+        duct_olb_tx_publish(tx);
+        duct_olb_tx_advance(tx, run + 4u, false);
+        CHECK(duct_atomic_load(&tx->mat_head, relaxed) == duct_conn_tx_mat_cap + run,
+              "completion returns the arena past the skipped gap");
+        CHECK(s_stage_fill(tx, 8u) == olb_tx_ok, "the arena stages again at its new position");
+        s_tx_del(tx);
+    }
+
     /* The stepper: a short write leaves the cursor inside the head record,
      * the gather resumes past it, and the record completes — its arena bytes
      * back with it — only at the last byte. */

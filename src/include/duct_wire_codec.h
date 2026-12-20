@@ -66,9 +66,10 @@ typedef struct duct_wire_codec {
     duct_wire_parser_t *inner_parser; /**< @c inner's parse state. */
 
     duct_ptr_t(uint8_t) ct_buf; /**< Cleartext buffer, nullptr on the codec of an
-                               *  @c x_udp_shared conn.
-                               *  The codec is one holder and every pin adds one;
-                               *  its @c duct_byte_len is the capacity. */
+                               *  @c x_udp_shared conn, else a chunk of the cleartext
+                               *  slot pool, its capacity @c duct_x_slot_obj_cap's.
+                               *  The codec holds the chunk and every pin adds one
+                               *  holder. */
 
     uint32_t ct_ack_off,   /**< Ack cursor: bytes before this offset
                              *  have been acknowledged by the handler and
@@ -93,9 +94,12 @@ typedef struct duct_wire_codec {
     uint8_t prefix[duct_seal_prefix_max],
             tx_prefix_len, /**< Live width of @c prefix, copied from the wire
                              *  when this codec is built. */
-            rx_prefix_len; /**< Width taken off an incoming PDU before the
+            rx_prefix_len, /**< Width taken off an incoming PDU before the
                              *  engine sees it, copied from the wire the same
                              *  way. */
+            rec_len; /**< Record length ahead of every PDU this conn's wire
+                      *  writes on a byte stream, copied from the wire; 0 where
+                      *  the transport or the engine frames. */
 
     /** @brief True once this codec's engine handed its peer identity to the
      *  protocol, which happens at most once per codec.

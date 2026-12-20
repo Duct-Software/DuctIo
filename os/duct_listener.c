@@ -15,6 +15,7 @@
 #include "duct_core.h"
 #include "duct_events.h"
 #include "duct_listener.h"
+#include "duct_relay.h"
 #include "duct_xport.h"
 
 #ifdef _WIN32
@@ -114,7 +115,7 @@ s_bind_socket_open(const char *host, uint16_t *port, duct_bind_kind_t kind,
                         .ai_socktype = socktype,
                         .ai_flags = AI_PASSIVE | AI_NUMERICSERV,
                     };
-    int rc = getaddrinfo(host, port_buf, &hints, &res);
+    int rc = duct_resolve_addrinfo(host, port_buf, &hints, &res);
     if (rc != 0 || !res) {
         duct_log(tag, duct_log_lvl_info, "getaddrinfo(%s:%u) failed: %s",
                  host, (unsigned)*port, gai_strerror(rc));
@@ -383,7 +384,8 @@ static bool s_local_served(const char *path)
 }
 
 /** @brief Resolve @p name into @p gid: a decimal gid as written, else a group name.
- *  @return false for a name the group database does not hold or cannot read. */
+ *  @return false for a name the group database does not hold or cannot read, and for every name
+ *          where @ref duct_resolve_names is false. */
 static bool s_local_group(const char *name, uint32_t *gid)
 {
     unsigned number = 0u;
@@ -394,6 +396,8 @@ static bool s_local_group(const char *name, uint32_t *gid)
         *gid = number;
         return true;
     }
+    if (!duct_resolve_names())
+        return false;
     for (size_t size = 1024u; size <= 65536u; size *= 2u) {
         duct_auto_del auto buf = duct_at(duct_new(char, size));
         if (!buf)
@@ -463,7 +467,11 @@ duct_sock_t duct_local_listener_open(const duct_listener_cfg_t *cfg, duct_local_
     /* The group is resolved before the path is touched: an unknown one leaves a stale socket in place. */
     uint32_t gid = UINT32_MAX;
     if (cfg->local_group && !s_local_group(cfg->local_group, &gid)) {
-        duct_log(s_local_tag, duct_log_lvl_info, "the group %s is unknown", cfg->local_group);
+        if (duct_resolve_names())
+            duct_log(s_local_tag, duct_log_lvl_info, "the group %s is unknown", cfg->local_group);
+        else
+            duct_log(s_local_tag, duct_log_lvl_info,
+                     "the group %s is a name: this binary takes a group by number", cfg->local_group);
         return duct_sock_bad;
     }
     switch (s_local_kind(path)) {

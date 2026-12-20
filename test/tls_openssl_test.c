@@ -554,6 +554,9 @@ static const char *sc_tls12(EVP_PKEY *pkey, X509 *cert)
     const duct_seal_engine_vtbl_t *ccm_mix_vt = nullptr;
     if (!ccm8 || !ccm_mix)
         return "ccm ctx failed";
+    /* The library admits this suite at security level 0 alone. */
+    SSL_CTX_set_security_level(ccm8, 0);
+    SSL_CTX_set_security_level(ccm_mix, 0);
     if (SSL_CTX_set_cipher_list(ccm8, "ECDHE-ECDSA-AES128-CCM8") != 1
         || SSL_CTX_set_cipher_list(ccm_mix, "ECDHE-ECDSA-AES128-CCM8:ECDHE-ECDSA-AES128-GCM-SHA256") != 1) {
         SSL_CTX_free(ccm8);

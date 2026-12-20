@@ -139,21 +139,21 @@ static inline uint32_t duct_session_page0(void)
 duct_nonnull(1) static inline duct_session_retry_maps_t *
 duct_session_retry_maps(const duct_session_t *s)
 {
-    return (duct_session_retry_maps_t *)((uintptr_t)s + session_off_retry_maps);
+    return (duct_session_retry_maps_t *)((uint8_t *)s + session_off_retry_maps);
 }
 
 /** @brief The session's touched word in page 0. */
 duct_nonnull(1) static inline duct_session_stats_t *
 duct_session_stats(const duct_session_t *s)
 {
-    return (duct_session_stats_t *)((uintptr_t)s + session_off_stats);
+    return (duct_session_stats_t *)((uint8_t *)s + session_off_stats);
 }
 
 /** @brief The session's defer region allocation maps in page 0. */
 duct_nonnull(1) static inline duct_session_defer_maps_t *
 duct_session_defer_maps(const duct_session_t *s)
 {
-    return (duct_session_defer_maps_t *)((uintptr_t)s + session_off_defer_maps);
+    return (duct_session_defer_maps_t *)((uint8_t *)s + session_off_defer_maps);
 }
 
 /** @brief Base of the session's defer region, inside page 0's fixed tail. */
@@ -167,7 +167,7 @@ duct_session_defer_region(const duct_session_t *s)
 duct_nonnull(1) static inline duct_tx_hold_t *
 duct_session_timer_hold(const duct_session_t *s)
 {
-    return (duct_tx_hold_t *)((uintptr_t)s + session_off_timer_hold);
+    return (duct_tx_hold_t *)((uint8_t *)s + session_off_timer_hold);
 }
 
 /** @brief Base of the session's stream table, right past page 0. */

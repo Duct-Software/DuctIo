@@ -11,6 +11,7 @@
  */
 
 #include "duct.h"
+#include "duct_relay.h"
 #include "test_helpers.h"
 
 #include <stdatomic.h>
@@ -229,14 +230,16 @@ int main(void)
 
     if (sc_dial("127.0.0.1:%u") != rc_ok)
         { fprintf(stderr, "udp_connect: literal-address dial failed\n"); pass = 0; }
-    if (sc_dial("localhost:%u") != rc_ok)
+    bool names = duct_resolve_names();
+    if (names && sc_dial("localhost:%u") != rc_ok)
         { fprintf(stderr, "udp_connect: hostname (resolver) dial failed\n"); pass = 0; }
     if (sc_refused() != rc_ok)
         { fprintf(stderr, "udp_connect: closed-port ICMP refusal failed\n"); pass = 0; }
 
     if (pass) {
-        printf("udp_connect: OK (literal + hostname x_udp_peer dial, on_session_open "
-               "both ends, echo round-trip, closed-port close_io_error)\n");
+        printf("udp_connect: OK (literal %sx_udp_peer dial, on_session_open "
+               "both ends, echo round-trip, closed-port close_io_error)\n",
+               names ? "+ hostname " : "");
         return 0;
     }
     return 1;

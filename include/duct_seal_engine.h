@@ -63,12 +63,16 @@ static inline bool duct_seal_role_valid(duct_seal_role_t role)
 
 /** @brief Transport framing mode for sealed PDUs.
  *  @c seal_framing_datagram expects whole PDUs delimited by record headers;
- *  @c seal_framing_stream parses PDUs from byte streams using engine length prefixes.
+ *  @c seal_framing_stream parses PDUs from byte streams using engine length prefixes;
+ *  @c seal_framing_record is the datagram framing on a byte stream: every PDU rides
+ *  behind a @ref duct_seal_record_len_size record length the wire writes itself, and
+ *  the engine reads it as it reads @c seal_framing_datagram.
  */
 typedef enum duct_seal_framing : uint8_t {
     seal_framing_unset = 0,
     seal_framing_stream,
     seal_framing_datagram,
+    seal_framing_record,
 } duct_seal_framing_t;
 
 static_assert(sizeof(duct_seal_framing_t) == sizeof(uint8_t),
@@ -92,6 +96,11 @@ DUCT_OBUF_DECLARE(duct_seal_prefix, duct_seal_prefix_max)
  *  The lead fills the first bytes of a prefix at least this wide.
  */
 static constexpr size_t duct_seal_lead_size = 10u;
+
+/** @brief Bytes of the record length a datagram-framed wire writes ahead of each
+ *  PDU on a byte stream: a 16-bit big-endian count of the PDU with its prefix,
+ *  the boundary a datagram transport would give it. */
+static constexpr size_t duct_seal_record_len_size = sizeof(uint16_t);
 
 /** @brief Opaque per-conn crypto engine instance.
  *  E.g. an @c SSL object.
@@ -337,7 +346,7 @@ typedef struct duct_sealed_wire_cfg {
  *  @c tx_prefix_len under @c seal_framing_datagram. @c start, @c close_notify,
  *  @c rekey and @c retry are optional. @c role and @c framing must each name a case,
  *  so neither is defaulted, and both prefix widths are refused above
- *  @ref duct_seal_prefix_max or on any framing but @c seal_framing_datagram.
+ *  @ref duct_seal_prefix_max or under @c seal_framing_stream.
  *  @c join_lead is refused on a stream, for an engine without @c derive, and for
  *  an initiator's @c tx_prefix_len or a responder's @c rx_prefix_len under
  *  @ref duct_seal_lead_size. @c rx_ctl is refused on a stream.

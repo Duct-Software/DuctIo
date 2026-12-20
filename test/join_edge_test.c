@@ -221,10 +221,12 @@ static duct_sock_t s_connect_ipv6(uint16_t port)
 
 static bool s_echo_roundtrip(duct_sock_t fd, const char *msg)
 {
+    char buf[64] = {};
     size_t len = strlen(msg);
+    if (len >= sizeof buf)
+        return false;
     if (write(fd, msg, len) != (ssize_t)len)
         return false;
-    char buf[64] = {};
     size_t got = 0u;
     while (got < len) {
         struct pollfd pfd = { .fd = fd, .events = POLLIN };

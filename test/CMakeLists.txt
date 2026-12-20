@@ -544,11 +544,15 @@ add_test(NAME dgram_join_refused COMMAND ductio_dgram_join_refused_test)
 
 add_executable(ductio_connect_test connect_test.c)
 target_link_libraries(ductio_connect_test PRIVATE DuctIo::ductio)
+target_include_directories(ductio_connect_test PRIVATE
+    ${DUCT_INTERNAL_INCLUDE_DIRS})
 target_compile_features(ductio_connect_test PRIVATE c_std_23)
 add_test(NAME connect COMMAND ductio_connect_test)
 
 add_executable(ductio_udp_connect_test udp_connect_test.c)
 target_link_libraries(ductio_udp_connect_test PRIVATE DuctIo::ductio)
+target_include_directories(ductio_udp_connect_test PRIVATE
+    ${DUCT_INTERNAL_INCLUDE_DIRS})
 target_compile_features(ductio_udp_connect_test PRIVATE c_std_23)
 add_test(NAME udp_connect COMMAND ductio_udp_connect_test)
 
@@ -658,8 +662,19 @@ target_link_libraries(ductio_listener_add_test PRIVATE DuctIo::ductio)
 target_compile_features(ductio_listener_add_test PRIVATE c_std_23)
 add_test(NAME listener_add COMMAND ductio_listener_add_test)
 
+add_executable(ductio_resolve_test resolve_test.c)
+target_link_libraries(ductio_resolve_test PRIVATE DuctIo::ductio)
+target_include_directories(ductio_resolve_test PRIVATE
+    ${DUCT_INTERNAL_INCLUDE_DIRS})
+target_compile_features(ductio_resolve_test PRIVATE c_std_23)
+target_compile_definitions(ductio_resolve_test PRIVATE ${DUCT_PLATFORM_COMPILE_DEFINITIONS})
+add_test(NAME resolve COMMAND ductio_resolve_test)
+set_tests_properties(resolve PROPERTIES TIMEOUT 60)
+
 add_executable(ductio_local_listener_test local_listener_test.c)
 target_link_libraries(ductio_local_listener_test PRIVATE DuctIo::ductio)
+target_include_directories(ductio_local_listener_test PRIVATE
+    ${DUCT_INTERNAL_INCLUDE_DIRS})
 target_compile_features(ductio_local_listener_test PRIVATE c_std_23)
 target_compile_definitions(ductio_local_listener_test PRIVATE ${DUCT_PLATFORM_COMPILE_DEFINITIONS})
 add_test(NAME local_listener COMMAND ductio_local_listener_test)
@@ -1258,6 +1273,16 @@ if(DUCT_WITH_NOISE AND DUCT_WITH_OPENSSL)
     set_tests_properties(noise_wire PROPERTIES TIMEOUT 20)
     add_test(NAME noise_wire_xk COMMAND ductio_noise_wire_test xk)
     set_tests_properties(noise_wire_xk PROPERTIES TIMEOUT 20)
+
+    add_executable(ductio_noise_record_test noise_record_test.c)
+    target_link_libraries(ductio_noise_record_test PRIVATE DuctIo::ductio OpenSSL::SSL OpenSSL::Crypto)
+    target_include_directories(ductio_noise_record_test PRIVATE
+        ${DUCT_INTERNAL_INCLUDE_DIRS})
+    target_compile_features(ductio_noise_record_test PRIVATE c_std_23)
+    add_test(NAME noise_record COMMAND ductio_noise_record_test)
+    set_tests_properties(noise_record PROPERTIES TIMEOUT 40)
+    add_test(NAME noise_record_xk COMMAND ductio_noise_record_test xk)
+    set_tests_properties(noise_record_xk PROPERTIES TIMEOUT 40)
 
     add_executable(ductio_noise_rekey_lazy_test noise_rekey_lazy_test.c)
     target_link_libraries(ductio_noise_rekey_lazy_test PRIVATE DuctIo::ductio OpenSSL::SSL OpenSSL::Crypto)

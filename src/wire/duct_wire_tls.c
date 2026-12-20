@@ -39,6 +39,8 @@ typedef struct duct_wire_tls {
     duct_seal_role_t                role;
     duct_seal_framing_t             framing;
     uint8_t                         tx_prefix_len;
+    uint8_t                         rec_len; /**< Record length ahead of every PDU on a
+                              *  byte stream, @ref duct_seal_record_len_size or 0. */
     duct_lead_state_t               lead_state; /**< State its codecs start in:
                               *  unkeyed for an initiator that leads its
                               *  datagrams, none for every other. */
@@ -82,6 +84,11 @@ static void s_tls_init_parser([[maybe_unused]] const duct_wire_t *self,
  *  record header this framing declared, and on a stream @c max_frame is exactly
  *  one PDU's worst case — the RX prefix it also counts is refused on that
  *  framing.
+ *
+ *  Under @c seal_framing_record a datagram-framed wire rides a byte stream and
+ *  reads its record length off the wire itself, where a datagram transport's
+ *  record header would stand, bounded as a stream's PDU is; the prefix and the
+ *  PDU behind it go on as under the datagram framing.
  */
 static duct_result_t
 s_tls_on_parse(const duct_wire_t *self, duct_view_u8 input, duct_frame_t *out,
@@ -92,7 +99,15 @@ s_tls_on_parse(const duct_wire_t *self, duct_view_u8 input, duct_frame_t *out,
     auto vt = tw->engine_vtbl;
     size_t hdr = self->header_size;
     size_t total = 0u;
-    if (hdr) {
+    if (tw->rec_len) {
+        if (input.size < tw->rec_len) {
+            *needed = tw->rec_len;
+            return rc_again;
+        }
+        total = tw->rec_len + duct_load_be16(input.data);
+        if (total > self->max_frame)
+            return rc_invalid_arg;
+    } else if (hdr) {
         if (input.size < hdr) {
             *needed = hdr;
             return rc_again;
@@ -152,10 +167,10 @@ static size_t s_tls_ct_cap(const duct_wire_t *inner, const duct_seal_engine_vtbl
  *  @c pdu_hdr_size and @c pdu_overhead. Feeds admission, TX min-room, and the
  *  stage precheck, the reservation s_tls_on_pack's span-open relies on.
  *
- *  @c seal_framing_datagram caps the cleartext at one PDU, answering
- *  @c SIZE_MAX past it: several PDUs in one datagram reach @c unseal as one
- *  PDU's body and fail its tag, so the caller learns its payload is too large
- *  before any byte is staged.
+ *  @c seal_framing_datagram and @c seal_framing_record cap the cleartext at
+ *  one PDU, answering @c SIZE_MAX past it: several PDUs in one datagram reach
+ *  @c unseal as one PDU's body and fail its tag, so the caller learns its
+ *  payload is too large before any byte is staged.
  *
  *  The @c tx_prefix_len rides on top, this being the one place the staging
  *  path, the gather path and the datagram fast buffer all take their sizing
@@ -172,7 +187,7 @@ static size_t s_tls_tx_bound(const duct_wire_t *self, size_t ct_len)
         return SIZE_MAX;
     if (tw->dgram_env && duct_ckd_add(&ct_total, ct_total, sizeof(duct_dgram_env_t)))
         return SIZE_MAX;
-    if (tw->framing == seal_framing_datagram && ct_total > vt->pdu_ct_max)
+    if (tw->framing != seal_framing_stream && ct_total > vt->pdu_ct_max)
         return SIZE_MAX;
     size_t n = ct_total / vt->pdu_ct_max;
     if (ct_total % vt->pdu_ct_max != 0u || n == 0u)
@@ -186,7 +201,7 @@ static size_t s_tls_tx_bound(const duct_wire_t *self, size_t ct_len)
     size_t total = 0u;
     if (duct_ckd_add(&total, ct_total, overhead))
         return SIZE_MAX;
-    if (duct_ckd_add(&total, total, tw->tx_prefix_len))
+    if (duct_ckd_add(&total, total, tw->tx_prefix_len + tw->rec_len))
         return SIZE_MAX;
     return total;
 }
@@ -227,26 +242,30 @@ s_tls_on_pack(const duct_wire_t *self, [[maybe_unused]] duct_session_t *s,
         return rc_invalid_arg;
     if (use_env && duct_ckd_add(&ct_total, ct_total, sizeof(duct_dgram_env_t)))
         return rc_invalid_arg;
-    if (tw->framing == seal_framing_datagram && ct_total > vt->pdu_ct_max)
+    if (tw->framing != seal_framing_stream && ct_total > vt->pdu_ct_max)
         return rc_invalid_arg;
     if (ct_total == 0u && !duct_has(vt->flags, fl_seal_empty))
         return rc_ok;
     size_t sealed_len = vt->seal_size(codec->engine, ct_total);
     if (sealed_len == 0u)
         return rc_again;
-    size_t pre = codec->tx_prefix_len;
+    size_t pre = codec->tx_prefix_len,
+           rec = tw->rec_len;
     /* The ciphertext materializes whole in one contiguous arena run (§2.1):
      * a record past the arena's scale can never stage, and rejects here, at
      * the response's own size — never a retry that cannot resolve. */
-    if (sealed_len + pre > duct_conn_tx_mat_cap)
+    if (sealed_len + pre + rec > duct_conn_tx_mat_cap)
         return rc_invalid_arg;
-    auto span = duct_wire_tx_span_open(stage, sealed_len + pre);
+    auto span = duct_wire_tx_span_open(stage, sealed_len + pre + rec);
     /* Whichever commit path led here checked the ring's room first, and
      * sealed_len <= tx_bound by construction — a miss now names the
      * materialize arena's wrap, not a sizing drift: backpressure, the
      * caller's retry, never a fatal. */
     if (!span)
         return rc_again;
+    if (rec)
+        duct_store_be16(span, (uint16_t)(pre + sealed_len));
+    span += rec;
     uint8_t env_buf[sizeof(duct_dgram_env_t)];
     size_t n_spans = 2u;
     duct_view_u8 spans[3] = {
@@ -307,6 +326,7 @@ duct_zero_regs static duct_wire_codec_t *s_tls_init_codec(const duct_wire_t *sel
         .ct_buf = duct_move(ct_buf),
         .engine = engine,
         .tx_prefix_len = tw->tx_prefix_len,
+        .rec_len = tw->rec_len,
         .rx_prefix_len = self->rx_prefix_len,
         .lead_state = tw->lead_state,
         .env_capable = tw->dgram_env,
@@ -510,8 +530,14 @@ duct_zero_regs duct_wire_t *duct_wire_create_sealed(const duct_sealed_wire_cfg_t
     duct_do_if(!cfg, return nullptr);
     bool role_ok = duct_seal_role_valid(cfg->role);
     duct_do_if(!role_ok, return nullptr);
-    bool dgram = cfg->framing == seal_framing_datagram;
-    duct_do_if(cfg->framing != seal_framing_stream && !dgram, return nullptr);
+    duct_do_if(cfg->framing == seal_framing_unset, return nullptr);
+    bool dgram = cfg->framing != seal_framing_stream;
+    /* The record length this wire writes itself, in place of the record header
+     * a datagram transport's io thread writes for it. */
+    size_t wire_rec = cfg->framing == seal_framing_record ? duct_seal_record_len_size : 0u;
+    /* The record prefix every egress message carries: the transport's own
+     * record header, or the wire's record length in its place. */
+    size_t rec = cfg->framing == seal_framing_datagram ? duct_dgram_record_hdr_size : wire_rec;
     duct_do_if(cfg->tx_prefix_len > duct_seal_prefix_max
               || cfg->rx_prefix_len > duct_seal_prefix_max, return nullptr);
     /* A record cut by explicit record length survives leading bytes; a byte stream
@@ -528,6 +554,10 @@ duct_zero_regs duct_wire_t *duct_wire_create_sealed(const duct_sealed_wire_cfg_t
     duct_do_if(!engine || !engine->create || !engine->destroy || !engine->unseal
               || !engine->seal_size || !engine->seal,
               return nullptr);
+    /* No datagram listener stands behind a record wire to ask the engine its
+     * datagram fitness: the wire asks itself. */
+    duct_do_if(cfg->framing == seal_framing_record && !duct_has(engine->flags, fl_seal_dgram_ok),
+               return nullptr);
     /* Both this and duct_wire_t::header_size below read the same dgram, so the
      * framing half is demanded exactly where s_tls_on_parse calls it and a
      * datagram-only engine carries none. pdu_hdr_size stays meaningful there:
@@ -559,11 +589,9 @@ duct_zero_regs duct_wire_t *duct_wire_create_sealed(const duct_sealed_wire_cfg_t
                   > duct_dgram_record_hdr_size + duct_seal_prefix_max,
         "a TX ring smaller than two records of one header and one prefix each "
         "underflows the budget cap below");
-    size_t budget_cap = duct_conn_tx_olb_cap / 2u
-                      - (dgram ? duct_dgram_record_hdr_size : 0u) - cfg->tx_prefix_len;
+    size_t budget_cap = duct_conn_tx_olb_cap / 2u - rec - cfg->tx_prefix_len;
     duct_do_if(engine->engine_hs_budget > budget_cap, return nullptr);
-    duct_do_if(2u * (engine->engine_hs_budget + cfg->tx_prefix_len
-                     + (dgram ? duct_dgram_record_hdr_size : 0u)) > duct_conn_park_cap,
+    duct_do_if(2u * (engine->engine_hs_budget + cfg->tx_prefix_len + rec) > duct_conn_park_cap,
                return nullptr);
     /* An inner wire has to frame the cleartext by itself: s_tls_on_pack seals
      * pack_header's bytes and the payload, and nothing else reaches the peer.
@@ -607,13 +635,13 @@ duct_zero_regs duct_wire_t *duct_wire_create_sealed(const duct_sealed_wire_cfg_t
             .name = engine->name ? engine->name : "sealed",
             .flags = wflags,
             .rx_prefix_len = cfg->rx_prefix_len,
-            .header_size = dgram ? duct_dgram_record_hdr_size : 0u,
+            .header_size = rec,
             /* An ingress bound, so it counts the RX prefix: a datagram past
              * max_frame is dropped as oversize before any wire sees it, and the
              * datagrams it lands on are exactly the largest payloads this
              * framing admits. */
             .max_frame = engine->pdu_hdr_size + engine->pdu_ct_max
-                       + engine->pdu_overhead + cfg->rx_prefix_len,
+                       + engine->pdu_overhead + cfg->rx_prefix_len + wire_rec,
             .inner = inner,
             .tx_bound = s_tls_tx_bound,
             .destroy = s_tls_wire_destroy,
@@ -630,6 +658,7 @@ duct_zero_regs duct_wire_t *duct_wire_create_sealed(const duct_sealed_wire_cfg_t
         .role = cfg->role,
         .framing = cfg->framing,
         .tx_prefix_len = cfg->tx_prefix_len,
+        .rec_len = (uint8_t)wire_rec,
         .lead_state = cfg->join_lead && initiator ? lead_state_unkeyed : lead_state_none,
         .dgram_env = cfg->dgram_env,
         .rx_ctl = cfg->rx_ctl,

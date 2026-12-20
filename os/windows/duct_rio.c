@@ -545,7 +545,7 @@ static bool s_rio_span_buf(const duct_span_t *span, RIO_BUF *out)
         duct_do_if(!duct_rio_buf_ok(id), return false);
         *out = (RIO_BUF){
             .BufferId = id,
-            .Offset = (ULONG)((uintptr_t)base - (uintptr_t)conn + duct_span_off(span)),
+            .Offset = (ULONG)((size_t)(base - (const uint8_t *)conn) + duct_span_off(span)),
             .Length = blen,
         };
         return true;

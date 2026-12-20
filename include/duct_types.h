@@ -551,7 +551,8 @@ typedef struct duct_listener_cfg {
                                               than @c sockaddr_un's @c sun_path; @c nullptr = an
                                               address listener. Needs @c addr unset and
                                               @c listener_stream. */
-    const char                *local_group; /**< Group of the socket file: a name or a decimal gid;
+    const char                *local_group; /**< Group of the socket file: a name or a decimal gid,
+                                              a name refused by a static binary of glibc;
                                               @c nullptr = left as created. Path listener only,
                                               refused on Windows. */
     uint16_t                   local_mode; /**< Permission bits of the socket file, the low nine of

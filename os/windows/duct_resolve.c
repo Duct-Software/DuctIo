@@ -251,3 +251,15 @@ void duct_resolve_cancel_all(void)
 
     duct_drain_wait(&s_jobs_inflight, resolve_shutdown_bound_ms);
 }
+
+bool duct_resolve_names(void)
+{
+    /* Windows resolves a name inside its own ws2_32: a static binary takes names too. */
+    return true;
+}
+
+int duct_resolve_addrinfo(const char *host, const char *port, const struct addrinfo *hints,
+                          struct addrinfo **res)
+{
+    return getaddrinfo(host, port, hints, res);
+}

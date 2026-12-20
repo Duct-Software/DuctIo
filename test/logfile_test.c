@@ -470,6 +470,13 @@ static const char *sc_open_dir(void)
 
 static const char *sc_open_perm(void)
 {
+#ifndef _WIN32
+    /* Root opens a read-only file for writing. */
+    if (geteuid() == 0) {
+        g_skipped_root = true;
+        return nullptr;
+    }
+#endif
     FILE *f = fopen(log_path, "wb");
     expect(f, "the permission file does not create");
     fclose(f);
@@ -851,6 +858,6 @@ int main(void)
         failed += err != nullptr;
     }
     if (g_skipped_root)
-        printf("logfile: the /var/log refusal was skipped, the caller is root\n");
+        printf("logfile: the /var/log and read-only refusals were skipped, the caller is root\n");
     return failed ? 1 : 0;
 }

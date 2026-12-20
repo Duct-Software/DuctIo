@@ -508,8 +508,8 @@ static size_t read_probe(duct_sock_t fd, uint8_t *head, size_t head_n, uint8_t *
 
 /** @brief Read the probe through a first span of 4 bytes, of the default header and of @p hs in turn, and a
  *  second span after each, and check the stream the kernel lays over them: the header and the whole packet
- *  returned, the packet where a header of @p hs bytes puts it, and the pad of a longer header skipped, not
- *  written.
+ *  returned, the packet where a header of @p hs bytes puts it, and nothing past the packet written. The pad
+ *  of a longer header is the kernel's to skip or to zero.
  *  @return the text of the first failed check, nullptr when all hold. */
 static const char *read_spans(duct_sock_t fd, duct_sock_t udp, size_t hs)
 {
@@ -522,9 +522,9 @@ static const char *read_spans(duct_sock_t fd, duct_sock_t udp, size_t hs)
             return "send into the tun failed";
         if (read_probe(fd, head, first, body, sizeof body, hs) != hs + probe_len)
             return "a read over two spans does not return the header and the whole packet";
-        for (size_t pos = vnet_hdr_min; pos < hs; ++pos)
-            if ((pos < first ? head[pos] : body[pos - first]) != span_fill)
-                return "the pad of a longer header was written";
+        for (size_t pos = hs - first + probe_len; pos < sizeof body; ++pos)
+            if (body[pos] != span_fill)
+                return "the read wrote past the packet";
     }
     return nullptr;
 }

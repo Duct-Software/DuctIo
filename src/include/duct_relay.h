@@ -900,6 +900,19 @@ duct_resolve_start(unsigned io_id, const char *host, uint16_t port,
  */
 void duct_resolve_cancel_all(void);
 
+/** @brief Test whether this binary may resolve a name: false in a statically linked binary of a
+ *  C library that resolves names through modules it loads at run time. */
+bool duct_resolve_names(void);
+
+struct addrinfo;
+
+/** @brief @c getaddrinfo under @ref duct_resolve_names, where false leaves @p host and @p port
+ *  to be read as numbers. @p hints as @c getaddrinfo's, never null.
+ *  @return @c getaddrinfo's answer; @p res goes to @c freeaddrinfo. */
+duct_nonnull(3, 4) int
+duct_resolve_addrinfo(const char *host, const char *port, const struct addrinfo *hints,
+                      struct addrinfo **res);
+
 /** @brief Attach a push-mode inter conn on @p io_id's thread.
  *  The io half of @ref duct_conn_attach_inter.
  *

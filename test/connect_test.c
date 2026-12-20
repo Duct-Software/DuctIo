@@ -13,6 +13,7 @@
  */
 
 #include "duct.h"
+#include "duct_relay.h"
 #include "test_helpers.h"
 
 #include <stdatomic.h>
@@ -450,7 +451,8 @@ static bool sc_nxdomain(void)
  *  the host's own resolver order; this listener only answers on
  *  127.0.0.1, so either terminal outcome — a session established, or a
  *  refusal when the first result is ::1 and nothing answers there — is a
- *  pass. The only failure is neither ever firing (hang) or a crash. */
+ *  pass. The only failure is neither ever firing (hang) or a crash. Where
+ *  @c duct_resolve_names is false, the name is unresolvable and nothing opens. */
 static bool sc_localhost_smoke(void)
 {
     s_reset();
@@ -492,6 +494,9 @@ static bool sc_localhost_smoke(void)
         }
         ok = ok && (duct_atomic_load(&g_cli_open, acquire) >= 1
                    || duct_atomic_load(&g_cli_err_count, acquire) >= 1);
+        if (ok && !duct_resolve_names())
+            ok = duct_atomic_load(&g_cli_open, acquire) == 0
+              && duct_atomic_load(&g_cli_err_code, relaxed) == (int)rc_dns_fail;
         duct_engine_stop(io);
         pthread_join(th, nullptr);
     } else ok = false;

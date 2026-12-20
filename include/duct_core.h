@@ -845,7 +845,7 @@ duct_nonnull(1) static inline void duct_store_le64(void *p, uint64_t v)
 #define duct_block_hdr(p)                                                                   \
     ({                                                                                      \
         auto _ah = (p);                                                                     \
-        (duct_alloc_hdr_t *)((uintptr_t)_ah - sizeof(duct_alloc_hdr_t));                    \
+        (duct_alloc_hdr_t *)((const uint8_t *)_ah - sizeof(duct_alloc_hdr_t));              \
     })
 
 enum : unsigned { alloc_back_bits = 10 /**< Width of @c duct_alloc_hdr_t::back, bits. */ };

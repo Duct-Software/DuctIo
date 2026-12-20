@@ -85,7 +85,7 @@ static void t_carve_shapes(void)
              "an OLB header resolves its data off its own address");
     s_expect(rx->h.buf_size == duct_conn_rx_olb_cap && tx->h.buf_size == duct_conn_tx_olb_cap,
              "carved caps not stamped");
-    s_expect(duct_conn_lane(conn) == nullptr, "an OLB conn resolved a lane");
+    s_expect(duct_conn_has_olb(conn), "an OLB conn is not told apart from a lane conn");
     s_stage_rx(rx, duct_conn_rx_olb_cap);
     s_expect(duct_atomic_load(&rx->h.stage, relaxed) == duct_conn_rx_olb_cap,
              "the full rx ceiling is writable");
@@ -104,6 +104,7 @@ static void t_carve_shapes(void)
     auto q = duct_conn_lane(lane_conn);
     s_expect((uint8_t *)q == lbase + conn_off_lane,
              "lane header off its page-0 offset");
+    s_expect(!duct_conn_has_olb(lane_conn), "a lane conn reads as an OLB conn");
     s_expect(duct_mpsc_cap(q, 0u) == duct_inter_lane_cap, "lane carve lost its capacity");
     s_expect((uint8_t *)duct_mpsc_ctrl(q, 0u) == (uint8_t *)q + conn_off_lane_ctrl - conn_off_lane,
              "lane ctrl off its page-0 offset");

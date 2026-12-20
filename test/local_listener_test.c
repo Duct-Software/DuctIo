@@ -27,6 +27,7 @@
     #include <grp.h>
     #include <sys/stat.h>
     #include <sys/un.h>
+    #include "duct_relay.h"
 #endif
 
 #if defined(_WIN32) && NTDDI_VERSION < NTDDI_WIN10_RS4
@@ -563,8 +564,8 @@ static const char *sc_access(rig_t *r)
 }
 #else
 /** @brief The group and the mode land on the file; an unknown group refuses the bind, leaves no
- *  file and takes no stale socket away; a group given as a number is read as one, and as text it
- *  is looked up. */
+ *  file and takes no stale socket away; a group given as a number is read as one, as text it
+ *  is looked up, and where @c duct_resolve_names is false a name is taken as none. */
 static const char *sc_access(rig_t *r)
 {
     char path[th_local_path_max], group[24];
@@ -587,8 +588,10 @@ static const char *sc_access(rig_t *r)
     duct_discard duct_listener_close(r->e, lfd);
     if (error)
         return error;
-    /* The same group by its name, which the group database has to answer. */
-    struct group *own = getgrgid(getgid());
+    /* The same group by its name. Where @c duct_resolve_names is false, a name the host
+     *  holds is refused like one it lacks. */
+    bool names = duct_resolve_names();
+    struct group *own = names ? getgrgid(getgid()) : nullptr;
     if (own) {
         cfg.local_group = own->gr_name;
         if (bind_cfg(r, &cfg, &lfd) != rc_ok)
@@ -598,6 +601,15 @@ static const char *sc_access(rig_t *r)
         duct_discard duct_listener_close(r->e, lfd);
         if (error)
             return error;
+    }
+    if (!names) {
+        cfg.local_group = "root";
+        if (bind_cfg(r, &cfg, &lfd) == rc_ok) {
+            duct_discard duct_listener_close(r->e, lfd);
+            return "a group by name was taken where names are not asked";
+        }
+        if (s_exists(path))
+            return "a refused bind left a file behind";
     }
     static const char *const refused[] = { "duct-no-such-group-0", "0123", "+5", "12x" };
     for (size_t i = 0u; i < sizeof refused / sizeof refused[0]; ++i) {
