@@ -10,6 +10,7 @@
  */
 
 #include "duct_core.h"
+#include "duct_logger.h"
 #include "duct_relay.h"
 #include "duct_timer.h"
 #include "duct_treiber.h"

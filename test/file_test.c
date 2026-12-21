@@ -3,6 +3,11 @@
 
 #include "duct_file.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -139,19 +144,56 @@ static const char *sc_utf8_path(void)
     return nullptr;
 }
 
+/** @brief Bytes of the buffer the program path scenario resolves into. */
+static constexpr size_t program_path_max = 1024u;
+
+static bool s_dir_exists(const char *dir)
+{
+#ifdef _WIN32
+    return GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat st;
+    return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+static const char *sc_program_path(void)
+{
+#ifdef _WIN32
+    static constexpr char absolute[] = "C:\\ductio_file_test_abs.log";
+#else
+    static constexpr char absolute[] = "/ductio_file_test_abs.log";
+#endif
+    static constexpr char relative[] = "ductio_file_test_rel.log";
+    char long_name[program_path_max + 1u],
+         buf[program_path_max];
+    memset(long_name, 'a', sizeof long_name - 1u);
+    long_name[sizeof long_name - 1u] = '\0';
+    expect(duct_file_program_path(buf, sizeof buf, absolute) && strcmp(buf, absolute) == 0,
+           "an absolute path does not stand as is");
+    expect(duct_file_program_path(buf, sizeof buf, relative), "a relative path does not resolve");
+    auto slash = strrchr(buf, '/');
+    expect(slash && strcmp(slash + 1, relative) == 0, "a relative path does not keep its name");
+    *slash = '\0';
+    expect(s_dir_exists(buf), "a relative path does not land under a standing directory");
+    expect(!duct_file_program_path(buf, sizeof buf, long_name), "a path past the buffer is taken");
+    return nullptr;
+}
+
 int main(void)
 {
     static const struct { const char *name; const char *(*fn)(void); } cases[] = {
-        { "buffered",  sc_buffered },
-        { "append",    sc_append },
-        { "mapped",    sc_mapped },
-        { "reserved",  sc_reserved },
-        { "utf8_path", sc_utf8_path },
+        { "buffered",     sc_buffered },
+        { "append",       sc_append },
+        { "mapped",       sc_mapped },
+        { "reserved",     sc_reserved },
+        { "utf8_path",    sc_utf8_path },
+        { "program_path", sc_program_path },
     };
     int failed = 0;
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; ++i) {
         const char *err = cases[i].fn();
-        printf("file: %-8s %s%s\n", cases[i].name, err ? "FAILED: " : "ok", err ? err : "");
+        printf("file: %-13s %s%s\n", cases[i].name, err ? "FAILED: " : "ok", err ? err : "");
         failed += err != nullptr;
     }
     remove(path);

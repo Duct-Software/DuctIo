@@ -22,6 +22,7 @@
 #include "duct_hash.h"
 #include "duct_join.h"
 #include "duct_listener.h"
+#include "duct_logger.h"
 #include "duct_log.h"
 #include "duct_olb_rx.h"
 #include "duct_olb_tx.h"

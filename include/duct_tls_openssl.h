@@ -25,6 +25,7 @@
 #ifndef DUCT_TLS_OPENSSL_H
 #define DUCT_TLS_OPENSSL_H
 
+#include "duct_logger.h"
 #include "duct_seal_engine.h"
 #include "duct_tls.h"
 

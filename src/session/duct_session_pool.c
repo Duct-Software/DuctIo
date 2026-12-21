@@ -13,6 +13,7 @@
 
 #include "duct_core.h"
 #include "duct_join.h"
+#include "duct_logger.h"
 #include "duct_proto.h"
 #include "duct_relay.h"
 #include "duct_session.h"

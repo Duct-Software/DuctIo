@@ -32,6 +32,7 @@
 #include "duct_conn_block.h"
 #include "duct_core.h"
 #include "duct_dgram_rec.h"
+#include "duct_logger.h"
 #include "duct_olb_rx.h"
 #include "duct_olb_tx.h"
 #include "duct_proto.h"

@@ -14,6 +14,7 @@
 
 #include "duct_tls_openssl.h"
 #include "duct_core.h"
+#include "duct_logger.h"
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>

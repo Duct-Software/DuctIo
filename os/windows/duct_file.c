@@ -4,6 +4,7 @@
 #include "duct_file.h"
 
 #include <io.h>
+#include <stdio.h>
 #include <windows.h>
 
 duct_file_t *duct_file_open(const char *path, unsigned flags)
@@ -189,4 +190,26 @@ void *duct_file_handle(const duct_file_t *f)
 {
     return f->mode == mapped ? f->map.handle
                              : (HANDLE)_get_osfhandle(_fileno(f->file));
+}
+
+bool duct_file_program_path(char *buf, size_t cap, const char *name)
+{
+    int put;
+    if (name[0] == '\\' || name[0] == '/' || (name[0] && name[1] == ':')) {
+        put = snprintf(buf, cap, "%s", name);
+    } else {
+        wchar_t exe[MAX_PATH];
+        DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        duct_do_if(n == 0u || n >= MAX_PATH, return false);
+        auto slash = wcsrchr(exe, L'\\');
+        duct_do_if(!slash, return false);
+        *slash = L'\0';
+        int utf8_n = WideCharToMultiByte(CP_UTF8, 0, exe, -1, nullptr, 0, nullptr, nullptr);
+        duct_do_if(utf8_n <= 0, return false);
+        duct_auto_del auto dir = duct_new(char, (size_t)utf8_n);
+        duct_do_if(!dir, return false);
+        WideCharToMultiByte(CP_UTF8, 0, exe, -1, duct_at(dir), utf8_n, nullptr, nullptr);
+        put = snprintf(buf, cap, "%s/%s", duct_at(dir), name);
+    }
+    return put > 0 && (size_t)put < cap;
 }

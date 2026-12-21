@@ -19,7 +19,7 @@
  *  @c flush per batch. With no logger, the level picks the console stream, and
  *  the batch frames each run of one level in its level's color at the write.
  *  @c duct_log_sync skips every batch and hands the line to the logger or the
- *  console at once.
+ *  console at once. @c duct_log_console_line skips the logger and the batch both.
  *
  *  Color rides the write, never the line: a colored span is framed by its
  *  level's escape and one reset at the write, so every sink receives the very
@@ -29,6 +29,7 @@
  */
 
 #include "duct_core.h"
+#include "duct_logger.h"
 #include "duct_file.h"
 #include "duct_log.h"
 #include "duct_ticks.h"
@@ -97,9 +98,14 @@ static const duct_logger_t * _Atomic s_logger;
  */
 static const duct_log_engine_t * _Atomic s_engine;
 
-/** @brief Color verdicts of the two standard streams, fixed at engine launch;
- *  every other sink is a file and colors never. */
-static bool s_color_err, s_color_out;
+/* The color verdict of the two standard streams, taken at the first console write:
+ * bit 0 says it is taken, bits 1 and 2 that stderr and stdout draw color. */
+enum : uint8_t {
+    log_color_taken = 1u << 0,
+    log_color_err   = 1u << 1,
+    log_color_out   = 1u << 2,
+};
+static uint8_t _Atomic s_color;
 
 static thread_local duct_log_way_t s_way;
 
@@ -175,10 +181,18 @@ FILE *duct_log_console(duct_log_lvl_t lvl)
     return stderr;
 }
 
-/** @brief Whether the stream @p out draws color; the verdict is runtime-fixed. */
+/* Whether the stream @p out draws color. Honors @c NO_COLOR. */
 static bool s_color_stream(FILE *out)
 {
-    return out == stderr ? s_color_err : out == stdout && s_color_out;
+    uint8_t color = duct_atomic_load(&s_color, acquire);
+    if (!(color & log_color_taken)) {
+        auto no_color = getenv("NO_COLOR");
+        color = log_color_taken
+              | (no_color && no_color[0] ? 0u : (duct_file_color_vt(stderr) ? log_color_err : 0u)
+                                          | (duct_file_color_vt(stdout) ? log_color_out : 0u));
+        duct_atomic_store(&s_color, color, release);
+    }
+    return out == stderr ? color & log_color_err : out == stdout && (color & log_color_out);
 }
 
 /** @brief Write one run of whole lines of one level to its console stream.
@@ -304,23 +318,8 @@ void duct_log_engine_set(const duct_log_engine_t *engine)
     duct_atomic_store(&s_engine, engine, release);
 }
 
-void duct_log_color_init(void)
-{
-    auto no_color = getenv("NO_COLOR");
-    duct_do_if(no_color && no_color[0], return);
-    s_color_err = duct_file_color_vt(stderr);
-    s_color_out = duct_file_color_vt(stdout);
-}
-
-/* One line builder for duct_log and duct_log_sync: the head is rebuilt when the
- * clock leaves its minute; the unsigned difference sends a clock stepped back
- * to the rebuild as well. The tag, when the call carries one, renders into the
- * bracketed field after the stamp; the level word of a plain sink rides after
- * the field, and a colored console carries the level in the color of the whole
- * line instead. The sink is the logger while one stands, else the level's
- * console stream — both read here, at build time, where the word is decided. */
-static size_t s_line(const char *tag, duct_log_lvl_t lvl, const char *fmt, va_list args,
-                     char line[static log_line_max])
+/* The stamp and the tag field of a line. */
+static size_t s_head(const char *tag, char line[static log_line_max])
 {
     uint64_t wall = duct_tickwall_read_ns(&s_stamp.wall, log_resync_ns);
     int64_t sec = (int64_t)(wall / log_second_ns);
@@ -343,13 +342,20 @@ static size_t s_line(const char *tag, duct_log_lvl_t lvl, const char *fmt, va_li
         memset(line + at, ' ', pad);
         at += pad;
     }
-    auto logger = duct_atomic_load(&s_logger, acquire);
-    if (logger || !s_color_stream(duct_log_console(lvl))) {
-        auto word = log_lvl_name[lvl];
-        memcpy(line + at, word.name, word.len);
-        memset(line + at + word.len, ' ', log_lvl_w - word.len + 1u);
-        at += log_lvl_w + 1u;
-    }
+    return at;
+}
+
+/* The level word and a blank after it. */
+static size_t s_word(duct_log_lvl_t lvl, size_t at, char line[static log_line_max])
+{
+    auto word = log_lvl_name[lvl];
+    memcpy(line + at, word.name, word.len);
+    memset(line + at + word.len, ' ', log_lvl_w - word.len + 1u);
+    return at + log_lvl_w + 1u;
+}
+
+static size_t s_text(const char *fmt, va_list args, size_t at, char line[static log_line_max])
+{
     size_t room = log_line_max - at - 1u;
     int wanted = vsnprintf(line + at, room, fmt, args);
     size_t len = wanted < 0 ? 0u : (size_t)wanted < room ? (size_t)wanted : room - 1u;
@@ -357,6 +363,26 @@ static size_t s_line(const char *tag, duct_log_lvl_t lvl, const char *fmt, va_li
         memcpy(line + at + len - 3u, "...", 3u);
     line[at + len] = '\n';
     return at + len + 1u;
+}
+
+/* The level word while a logger stands or the console stream is plain. */
+static size_t s_line(const char *tag, duct_log_lvl_t lvl, const char *fmt, va_list args,
+                     char line[static log_line_max])
+{
+    size_t at = s_head(tag, line);
+    if (duct_atomic_load(&s_logger, acquire) || !s_color_stream(duct_log_console(lvl)))
+        at = s_word(lvl, at, line);
+    return s_text(fmt, args, at, line);
+}
+
+/* The console's own line: the level word only on a plain stream. */
+static size_t s_console_line(const char *tag, duct_log_lvl_t lvl, const char *fmt, va_list args,
+                             char line[static log_line_max])
+{
+    size_t at = s_head(tag, line);
+    if (!s_color_stream(duct_log_console(lvl)))
+        at = s_word(lvl, at, line);
+    return s_text(fmt, args, at, line);
 }
 
 /** @brief Write one line out at once: the logger takes it and its flush
@@ -419,6 +445,28 @@ void duct_log_sync(const char *tag, duct_log_lvl_t lvl, const char *fmt, ...)
     size_t total = s_line(tag, lvl, fmt, args, line);
     va_end(args);
     s_emit(lvl, line, total, true);
+}
+
+void duct_log_console_line(const char *tag, duct_log_lvl_t lvl, const char *fmt, ...)
+{
+    char line[log_line_max];
+    va_list args;
+    va_start(args, fmt);
+    size_t total = s_console_line(tag, lvl, fmt, args, line);
+    va_end(args);
+    s_console_write(lvl, line, total);
+}
+
+void duct_guard_note([[maybe_unused]] const char *fmt, ...)
+{
+#if DUCT_DBG
+    char line[log_line_max];
+    va_list args;
+    va_start(args, fmt);
+    size_t total = s_line(nullptr, duct_log_lvl_dbg, fmt, args, line);
+    va_end(args);
+    s_emit(duct_log_lvl_dbg, line, total, false);
+#endif
 }
 
 void duct_logger_init(const duct_logger_t *logger)

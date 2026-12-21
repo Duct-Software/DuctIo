@@ -4,6 +4,7 @@
 #include "duct_crypto_ossl.h"
 #include "duct_crypto_ossl_internal.h"
 #include "duct_core.h"
+#include "duct_logger.h"
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>

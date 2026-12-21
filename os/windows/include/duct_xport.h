@@ -12,6 +12,7 @@
 #include "duct_core.h"
 #include "duct_dgram_out.h"
 #include "duct_events.h"
+#include "duct_logger.h"
 #include "duct_types.h"
 #include "duct_xsock.h"
 

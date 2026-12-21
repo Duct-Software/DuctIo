@@ -21,6 +21,7 @@
 #define DUCT_WIRE_H
 
 #include "duct_core.h"
+#include "duct_logger.h"
 #include "duct_types.h"
 
 #ifdef __cplusplus

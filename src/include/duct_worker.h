@@ -16,6 +16,7 @@
 #include "duct_types.h"
 #include "duct_core.h"
 #include "duct_log.h"
+#include "duct_logger.h"
 #include "duct_protocol.h"
 #include "duct_relay.h"
 

@@ -3,7 +3,7 @@
 /* AI-generated test code. */
 
 /** @file logfile_test.c
- *  @brief The file sink and the platform resolver of the state directory, engine side.
+ *  @brief The file sink of the engine log, engine side.
  *
  *  @c sc_append_reopen expects a reopen to append, the two lines reading back whole and
  *  stamped. @c sc_threads expects the lines of several writers whole, each once.
@@ -16,13 +16,13 @@
  *  in flight and the lines after it raw on the console stream. @c sc_fini_order expects the
  *  lines after the fini to pass the finished sink by and a second fini to pass. The open
  *  refusals expect the false return to leave @c file null. @c sc_append_two_procs expects
- *  the lines of two processes whole. The resolver scenarios hold each platform's env ladder,
- *  the mkdir refusal, the host's cap and the end-to-end run out of a resolved directory.
+ *  the lines of two processes whole.
  */
 
 #include "duct_file.h"
 #include "duct_log.h"
 #include "duct_logfile.h"
+#include "duct_logger.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -30,12 +30,8 @@
 #include <string.h>
 
 #ifdef _WIN32
-#include <direct.h>
 #include <io.h>
 #include <sys/stat.h>
-#include <windows.h>
-#define s_getcwd(buf, cap)   _getcwd(buf, (int)(cap))
-#define s_mkdir(path)        _mkdir(path)
 #define s_chmod_ro(path)     _chmod(path, _S_IREAD)
 #define s_chmod_rw(path)     _chmod(path, _S_IWRITE)
 #else
@@ -43,8 +39,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#define s_getcwd(buf, cap)   getcwd(buf, cap)
-#define s_mkdir(path)        mkdir(path, 0755)
 #define s_chmod_ro(path)     chmod(path, 0444)
 #define s_chmod_rw(path)     chmod(path, 0644)
 #endif
@@ -52,7 +46,6 @@
 #define expect(cond, msg) do { if (!(cond)) return msg; } while (0)
 
 static constexpr char     log_path[]  = "ductio_logfile_test.log";
-static constexpr char     product[]   = "ductio_logfile_test";
 static constexpr unsigned thr_count  = 4u;
 static constexpr unsigned thr_lines  = 200u;
 static constexpr unsigned proc_lines = 100u;
@@ -79,34 +72,6 @@ static bool s_stamp_ok(const char *line)
     while (which < 12u && memcmp(stamp_months[which], month, 3u) != 0)
         ++which;
     return which < 12u;
-}
-
-static void s_env(const char *name, const char *value)
-{
-#ifdef _WIN32
-    char slot[512];
-    snprintf(slot, sizeof slot, "%s=%s", name, value ? value : "");
-    duct_discard _putenv(slot);
-#else
-    if (value)
-        setenv(name, value, 1);
-    else
-        unsetenv(name);
-#endif
-}
-
-/* Both _putenv and setenv free the block a getenv pointer reads: a restore
- * value survives only as a copy taken before the first s_env call. */
-static void s_env_keep(char *out, size_t cap, const char *name)
-{
-    const char *v = getenv(name);
-    snprintf(out, cap, "%s", v ? v : "");
-}
-
-static bool s_dir_exists(const char *path)
-{
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static unsigned s_count_lines(const char *path)
@@ -548,275 +513,7 @@ static const char *sc_append_two_procs(void)
     unlink(log_path);
     return err ? err : total != 2u * proc_lines ? "a line of two processes is lost" : nullptr;
 }
-
-static const char *sc_resolver_xdg(void)
-{
-    char base[512],
-         want[512],
-         dir[512];
-    expect(s_getcwd(base, sizeof base), "the working directory does not read");
-    expect(snprintf(want, sizeof want, "%s/ductio_logfile_test_xdg", base) > 0, "the base path does not build");
-    expect(s_mkdir(want) == 0, "the resolver base does not create");
-    char saved[512];
-    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
-    s_env("XDG_STATE_HOME", want);
-    bool got = duct_set_state_dir(dir, sizeof dir, product);
-    s_env("XDG_STATE_HOME", saved);
-    char made_path[512];
-    expect(snprintf(made_path, sizeof made_path, "%s/%s", want, product) > 0, "the product path does not build");
-    bool made = s_dir_exists(made_path);
-    rmdir(made_path);
-    rmdir(want);
-    expect(got, "an absolute XDG_STATE_HOME does not resolve");
-    expect(strcmp(dir, made_path) == 0, "the resolved directory is not the product directory under XDG_STATE_HOME");
-    expect(made, "the resolver does not make the product directory");
-    return nullptr;
-}
-
-static const char *sc_resolver_home(void)
-{
-    char base[512],
-         local[512],
-         state[512],
-         made_path[512],
-         dir[512];
-    expect(s_getcwd(base, sizeof base), "the working directory does not read");
-    expect(snprintf(local, sizeof local, "%s/.local", base) > 0, "the local path does not build");
-    expect(snprintf(state, sizeof state, "%s/.local/state", base) > 0, "the state path does not build");
-    expect(snprintf(made_path, sizeof made_path, "%s/.local/state/%s", base, product) > 0,
-           "the product path does not build");
-    expect(s_mkdir(local) == 0 && s_mkdir(state) == 0, "the HOME state parent does not create");
-    char saved[512],
-         saved_home[512];
-    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
-    s_env_keep(saved_home, sizeof saved_home, "HOME");
-    s_env("XDG_STATE_HOME", nullptr);
-    s_env("HOME", base);
-    bool got = duct_set_state_dir(dir, sizeof dir, product);
-    s_env("XDG_STATE_HOME", saved);
-    s_env("HOME", saved_home);
-    bool made = s_dir_exists(made_path);
-    rmdir(made_path);
-    rmdir(state);
-    rmdir(local);
-    expect(got, "an unset XDG_STATE_HOME with a HOME does not fall back to the state home");
-    expect(strcmp(dir, made_path) == 0, "the resolved directory is not the product directory under the HOME state");
-    expect(made, "the resolver does not make the product directory");
-    return nullptr;
-}
-
-static const char *sc_resolver_syslog(void)
-{
-    if (geteuid() == 0) {
-        g_skipped_root = true;
-        return nullptr;
-    }
-    char saved[512],
-         saved_home[512];
-    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
-    s_env_keep(saved_home, sizeof saved_home, "HOME");
-    s_env("XDG_STATE_HOME", nullptr);
-    s_env("HOME", nullptr);
-    char dir[512];
-    bool got = duct_set_state_dir(dir, sizeof dir, product);
-    s_env("XDG_STATE_HOME", saved);
-    s_env("HOME", saved_home);
-    if (got) {
-        char made_path[512];
-        expect(snprintf(made_path, sizeof made_path, "/var/log/%s", product) > 0, "the product path does not build");
-        rmdir(made_path);
-    }
-    expect(!got, "a mkdir refusal under /var/log is not a no-default answer");
-    return nullptr;
-}
-
-static const char *sc_resolver_rel(void)
-{
-    char base[512],
-         local[512],
-         state[512],
-         made_path[512],
-         dir[512];
-    expect(s_getcwd(base, sizeof base), "the working directory does not read");
-    expect(snprintf(local, sizeof local, "%s/.local", base) > 0, "the local path does not build");
-    expect(snprintf(state, sizeof state, "%s/.local/state", base) > 0, "the state path does not build");
-    expect(snprintf(made_path, sizeof made_path, "%s/.local/state/%s", base, product) > 0,
-           "the product path does not build");
-    expect(s_mkdir(local) == 0 && s_mkdir(state) == 0, "the HOME state parent does not create");
-    char saved[512],
-         saved_home[512];
-    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
-    s_env_keep(saved_home, sizeof saved_home, "HOME");
-    s_env("XDG_STATE_HOME", "relative/state");
-    s_env("HOME", base);
-    bool got = duct_set_state_dir(dir, sizeof dir, product);
-    s_env("XDG_STATE_HOME", saved);
-    s_env("HOME", saved_home);
-    bool made = s_dir_exists(made_path);
-    rmdir(made_path);
-    rmdir(state);
-    rmdir(local);
-    expect(got, "a relative XDG_STATE_HOME does not fall through to the HOME state");
-    expect(strcmp(dir, made_path) == 0, "the resolved directory is not the HOME state after a relative XDG_STATE_HOME");
-    expect(made, "the resolver does not make the product directory");
-    return nullptr;
-}
-
-static const char *sc_resolver_mkdir(void)
-{
-    char ro[512],
-         block[512],
-         dir[512];
-    snprintf(ro, sizeof ro, "/tmp/ductio_logfile_test_ro_XXXXXX");
-    expect(mkdtemp(ro), "the refusal base does not create");
-    expect(snprintf(block, sizeof block, "%s/ductio_logfile_test_blk", ro) > 0, "the block path does not build");
-    /* A regular file stands where the state home belongs, so the mkdir under it
-     * refuses for every caller, the root's DAC bypass included. */
-    FILE *blk = fopen(block, "wb");
-    expect(blk, "the blocking file does not create");
-    fclose(blk);
-    char saved[512];
-    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
-    s_env("XDG_STATE_HOME", block);
-    bool got = duct_set_state_dir(dir, sizeof dir, product);
-    s_env("XDG_STATE_HOME", saved);
-    unlink(block);
-    rmdir(ro);
-    expect(!got, "a mkdir refusal is not a no-default answer");
-    return nullptr;
-}
 #endif
-
-static const char *sc_resolver_cap(void)
-{
-    char tiny[4];
-    expect(!duct_set_state_dir(tiny, sizeof tiny, product), "a cap past the path is not a no-default answer");
-    return nullptr;
-}
-
-#ifdef _WIN32
-static const char *sc_resolver_lad(void)
-{
-    char cwd[512],
-         base[512],
-         made_path[512],
-         dir[512];
-    expect(s_getcwd(cwd, sizeof cwd), "the working directory does not read");
-    expect(snprintf(made_path, sizeof made_path, "%s\\ductio_logfile_test_lad\\%s", cwd, product) > 0,
-           "the product path does not build");
-    expect(snprintf(base, sizeof base, "%s\\ductio_logfile_test_lad", cwd) > 0, "the base path does not build");
-    expect(s_mkdir(base) == 0, "the resolver base does not create");
-    char saved[512];
-    s_env_keep(saved, sizeof saved, "LOCALAPPDATA");
-    s_env("LOCALAPPDATA", base);
-    bool got = duct_set_state_dir(dir, sizeof dir, product);
-    s_env("LOCALAPPDATA", saved);
-    bool made = s_dir_exists(made_path);
-    RemoveDirectoryA(made_path);
-    RemoveDirectoryA(base);
-    expect(got, "a set LOCALAPPDATA does not resolve");
-    expect(strcmp(dir, made_path) == 0, "the resolved directory is not the product directory under LOCALAPPDATA");
-    expect(made, "the resolver does not make the product directory");
-    return nullptr;
-}
-
-static const char *sc_resolver_pd(void)
-{
-    char cwd[512],
-         base[512],
-         made_path[512],
-         dir[512];
-    expect(s_getcwd(cwd, sizeof cwd), "the working directory does not read");
-    expect(snprintf(made_path, sizeof made_path, "%s\\ductio_logfile_test_pd\\%s", cwd, product) > 0,
-           "the product path does not build");
-    expect(snprintf(base, sizeof base, "%s\\ductio_logfile_test_pd", cwd) > 0, "the base path does not build");
-    expect(s_mkdir(base) == 0, "the resolver base does not create");
-    char saved[512];
-    s_env_keep(saved, sizeof saved, "ProgramData");
-    s_env("LOCALAPPDATA", "");
-    s_env("ProgramData", base);
-    bool got = duct_set_state_dir(dir, sizeof dir, product);
-    s_env("ProgramData", saved);
-    bool made = s_dir_exists(made_path);
-    RemoveDirectoryA(made_path);
-    RemoveDirectoryA(base);
-    expect(got, "an empty LOCALAPPDATA with ProgramData does not resolve");
-    expect(strcmp(dir, made_path) == 0, "the resolved directory is not the product directory under ProgramData");
-    expect(made, "the resolver does not make the product directory");
-    return nullptr;
-}
-
-static const char *sc_resolver_none(void)
-{
-    char saved[512],
-         saved_pd[512];
-    s_env_keep(saved, sizeof saved, "LOCALAPPDATA");
-    s_env_keep(saved_pd, sizeof saved_pd, "ProgramData");
-    s_env("LOCALAPPDATA", "");
-    s_env("ProgramData", "");
-    char dir[512];
-    bool got = duct_set_state_dir(dir, sizeof dir, product);
-    s_env("LOCALAPPDATA", saved);
-    s_env("ProgramData", saved_pd);
-    expect(!got, "no environment variable is not a no-default answer");
-    return nullptr;
-}
-#endif
-
-static const char *sc_resolver_e2e(void)
-{
-    char base[512],
-         made_path[512],
-         dir[512];
-    expect(s_getcwd(base, sizeof base), "the working directory does not read");
-    expect(snprintf(made_path, sizeof made_path, "%s/ductio_logfile_test_e2e/%s", base, product) > 0,
-           "the product path does not build");
-    char env_base[512];
-    expect(snprintf(env_base, sizeof env_base, "%s/ductio_logfile_test_e2e", base) > 0, "the base path does not build");
-    expect(s_mkdir(env_base) == 0, "the resolver base does not create");
-#ifdef _WIN32
-    char saved[512];
-    s_env_keep(saved, sizeof saved, "LOCALAPPDATA");
-    s_env("LOCALAPPDATA", env_base);
-#else
-    char saved[512];
-    s_env_keep(saved, sizeof saved, "XDG_STATE_HOME");
-    s_env("XDG_STATE_HOME", env_base);
-#endif
-    bool got = duct_set_state_dir(dir, sizeof dir, product);
-    size_t used = got ? strlen(dir) : 0u;
-    bool path_ok = got && snprintf(dir + used, sizeof dir - used, ".log") > 0;
-    duct_logfile_t sink = {};
-    bool opened = path_ok && duct_logfile_init(&sink, dir);
-    if (opened) {
-        duct_logger_init(&sink.logger);
-        duct_log(nullptr, duct_log_lvl_info, "e2e %u", 25u);
-        duct_logfile_fini(&sink);
-    }
-    unsigned lines = opened ? s_count_lines(dir) : 0u;
-    char text[1100] = "";
-    if (lines == 1u) {
-        FILE *f = fopen(dir, "rb");
-        if (f) {
-            char *line = fgets(text, sizeof text, f);
-            duct_discard line;
-            fclose(f);
-        }
-    }
-    unlink(dir);
-    rmdir(made_path);
-    rmdir(env_base);
-#ifdef _WIN32
-    s_env("LOCALAPPDATA", saved);
-#else
-    s_env("XDG_STATE_HOME", saved);
-#endif
-    expect(got && path_ok, "the resolver does not hand a product directory to append .log to");
-    expect(opened, "the end-to-end open of the resolved path was refused");
-    expect(lines == 1u && s_stamp_ok(text) && strstr(text, "e2e 25\n"),
-           "the first line does not land in the resolved file");
-    return nullptr;
-}
 
 int main(void)
 {
@@ -837,19 +534,7 @@ int main(void)
         { "open_long",          sc_open_long },
 #ifndef _WIN32
         { "append_two_procs",   sc_append_two_procs },
-        { "resolver_xdg",       sc_resolver_xdg },
-        { "resolver_home",      sc_resolver_home },
-        { "resolver_syslog",    sc_resolver_syslog },
-        { "resolver_rel",       sc_resolver_rel },
-        { "resolver_mkdir",     sc_resolver_mkdir },
 #endif
-        { "resolver_cap",       sc_resolver_cap },
-#ifdef _WIN32
-        { "resolver_lad",       sc_resolver_lad },
-        { "resolver_pd",        sc_resolver_pd },
-        { "resolver_none",      sc_resolver_none },
-#endif
-        { "resolver_e2e",       sc_resolver_e2e },
     };
     int failed = 0;
     for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; ++i) {
@@ -858,6 +543,6 @@ int main(void)
         failed += err != nullptr;
     }
     if (g_skipped_root)
-        printf("logfile: the /var/log and read-only refusals were skipped, the caller is root\n");
+        printf("logfile: the read-only refusal was skipped, the caller is root\n");
     return failed ? 1 : 0;
 }

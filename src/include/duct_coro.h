@@ -19,6 +19,7 @@
 
 #include "duct_build_config.h"
 #include "duct_core.h"
+#include "duct_logger.h"
 #include "duct_types.h"
 
 #include <stdbool.h>

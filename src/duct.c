@@ -15,6 +15,7 @@
 #include "duct_xport.h"
 #include "duct_worker.h"
 #include "duct_log.h"
+#include "duct_logger.h"
 #include "duct_proto.h"
 #include "duct_relay.h"
 #include "duct_host.h"
@@ -308,7 +309,6 @@ duct_engine_t *duct_engine_launch(const duct_engine_cfg_t *cfg)
                                  cfg->seal_key_lifetime_ms))
         goto fail;
 
-    duct_log_color_init();
     duct_log_engine_set(duct_worker_log_engine());
 
     duct_atomic_store(&e->state, engine_state_running, release);

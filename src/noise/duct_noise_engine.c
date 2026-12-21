@@ -6,6 +6,7 @@
 #include "duct_crypto.h"
 #include "duct_dgram_frag.h"
 #include "duct_hash.h"
+#include "duct_logger.h"
 #include "duct_xopening.h"
 
 #include <assert.h>

@@ -4,7 +4,10 @@
 #include "duct_file.h"
 
 #include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -168,4 +171,22 @@ duct_result_t duct_file_grow([[maybe_unused]] duct_file_t *f, [[maybe_unused]] s
 int duct_file_fd(const duct_file_t *f)
 {
     return f->mode == mapped ? f->map.fd : fileno(f->file);
+}
+
+bool duct_file_program_path(char *buf, size_t cap, const char *name)
+{
+    int put;
+    if (name[0] == '/') {
+        put = snprintf(buf, cap, "%s", name);
+    } else {
+        uint32_t size = 0u;
+        duct_do_if(_NSGetExecutablePath(nullptr, &size) >= 0, return false);
+        duct_auto_del auto link = duct_new(char, size);
+        duct_do_if(!link || _NSGetExecutablePath(duct_at(link), &size) != 0, return false);
+        size_t len = strlen(duct_at(link));
+        auto slash = (const char *)memrchr(duct_at(link), '/', len);
+        duct_do_if(!slash, return false);
+        put = snprintf(buf, cap, "%.*s/%s", (int)(slash - duct_at(link)) + 1, duct_at(link), name);
+    }
+    return put > 0 && (size_t)put < cap;
 }

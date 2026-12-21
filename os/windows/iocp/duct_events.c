@@ -14,6 +14,7 @@
 
 #include "duct_conn_block.h"
 #include "duct_listener.h"
+#include "duct_logger.h"
 #include "duct_olb.h"
 #include "duct_pre_conn.h"
 #include "duct_relay.h"

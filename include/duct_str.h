@@ -16,14 +16,15 @@
  *  of a bare sscanf make with a hand-run @c %n. A view of the scratch's size or more
  *  refuses outright.
  *
- *  Includes @c duct_core.h for @c duct_view_cc and the log-side macros; the error text and
- *  the hex text are the string functions of those headers and live here since this file.
+ *  Includes @c duct_core.h for @c duct_view_cc and @c duct_logger.h for the log; the error
+ *  text and the hex text are the string functions of those headers and live here since this file.
  */
 
 #ifndef DUCT_STR_H
 #define DUCT_STR_H
 
 #include "duct_core.h"
+#include "duct_logger.h"
 
 #include <stdarg.h>
 

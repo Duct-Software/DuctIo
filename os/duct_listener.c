@@ -15,6 +15,7 @@
 #include "duct_core.h"
 #include "duct_events.h"
 #include "duct_listener.h"
+#include "duct_logger.h"
 #include "duct_relay.h"
 #include "duct_xport.h"
 

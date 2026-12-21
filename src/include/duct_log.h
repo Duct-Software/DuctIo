@@ -4,7 +4,7 @@
 #ifndef DUCT_LOG_H
 #define DUCT_LOG_H
 
-#include "duct_core.h"
+#include "duct_logger.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,12 +45,6 @@ typedef struct duct_log_flush_wait {
  *  @c stdout, @c err and @c fatal on @c stderr.
  */
 FILE *duct_log_console(duct_log_lvl_t lvl);
-
-/** @brief Take the color verdict of the standard streams once for the runtime.
- *  Honors @c NO_COLOR; without it the verdict is whether stderr and stdout
- *  draw ANSI color. The call runs at engine launch, before any thread.
- */
-void duct_log_color_init(void);
 
 void duct_log_engine_set(const duct_log_engine_t *engine);
 void duct_log_way(duct_log_way_t way);

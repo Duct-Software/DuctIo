@@ -27,6 +27,7 @@
 #include "duct_session_block.h"
 #include "duct_block_pool.h"
 #include "duct_log.h"
+#include "duct_logger.h"
 #include "duct_relay.h"
 #include "duct_dgram_out.h"
 #include "duct_protocol.h"

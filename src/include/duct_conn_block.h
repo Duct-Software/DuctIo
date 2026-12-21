@@ -30,6 +30,7 @@
 #include "duct_dgram_out.h"
 #include "duct_dgram_rec.h"
 #include "duct_events.h"
+#include "duct_logger.h"
 #include "duct_olb_rx.h"
 #include "duct_olb_tx.h"
 #include "duct_proto.h"

@@ -101,6 +101,10 @@ duct_nonnull(1) duct_result_t duct_file_setbuf(duct_file_t *f, size_t bytes);
  */
 duct_nonnull(1) bool duct_file_color_vt(FILE *out);
 
+/** @brief The path @p name stands for: absolute as is, relative beside the running program.
+ *  @return True with the whole path in @p buf. */
+duct_nonnull(1, 3) bool duct_file_program_path(char *buf, size_t cap, const char *name);
+
 /** @brief Set the position of @p f to @p off bytes from the start, the one seek the module takes.
  *  @return @c rc_ok, or @c rc_fatal when the OS refuses.
  */

@@ -19,6 +19,7 @@
 
 #include "duct_events.h"
 #include "duct_io.h"
+#include "duct_logger.h"
 
 #include "duct_listener.h"
 #include "duct_pre_conn.h"

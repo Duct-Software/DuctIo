@@ -17,7 +17,8 @@
  *  duct_log_err to append the text duct_strerr gives for the code. @c sc_logger
  *  expects a logger with no write function to be ignored, a later logger to
  *  take over, a finished earlier one to leave the standing one alone, and the
- *  console to take the lines once the last logger left.
+ *  console to take the lines once the last logger left. @c sc_console_line and
+ *  @c sc_guard_note expect the console's own line and the guard note.
  *
  *  The batch: @c sc_cell_batch expects a thread's way @c cell to hold its lines
  *  until the flush, then to hand them to the logger whole, in order, in one
@@ -38,9 +39,15 @@
 #include "duct_core.h"
 #include "duct.h"
 #include "duct_log.h"
+#include "duct_logger.h"
 #include "duct_ticks.h"
 #include "test_helpers.h"
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -446,6 +453,66 @@ static const char *sc_logger(void)
     pthread_mutex_unlock(&s_taken.lock);
     expect(got_err, "a line in the logger is not the line the console would have had");
     duct_logger_init(&s_taken_logger);
+    return nullptr;
+}
+
+/* stdout goes to a temporary file for a scenario's span: the info level's console stream. */
+static FILE *s_stdout_capture(int *saved)
+{
+    fflush(nullptr);
+    *saved = dup(fileno(stdout));
+    FILE *cap = tmpfile();
+    if (*saved < 0 || !cap) {
+        if (*saved >= 0)
+            close(*saved);
+        return nullptr;
+    }
+    dup2(fileno(cap), fileno(stdout));
+    return cap;
+}
+
+static void s_stdout_release(FILE *cap, int saved)
+{
+    fflush(nullptr);
+    dup2(saved, fileno(stdout));
+    close(saved);
+    rewind(cap);
+}
+
+static const char *sc_console_line(void)
+{
+    taken_reset(&s_taken);
+    int saved = -1;
+    FILE *cap = s_stdout_capture(&saved);
+    expect(cap, "the console capture does not start");
+    duct_log_console_line("ductun-client", duct_log_lvl_info, "to the terminal %d", 1);
+    duct_log(nullptr, duct_log_lvl_info, "to the logger %d", 2);
+    s_stdout_release(cap, saved);
+    char text[log_cap] = {};
+    size_t n = fread(text, 1u, sizeof text - 1u, cap);
+    text[n] = '\0';
+    fclose(cap);
+    expect(strstr(text, "[ductun-client]") && strstr(text, "INFO ") && strstr(text, "to the terminal 1\n"),
+           "the console's own line is not a stamped line on the console stream");
+    expect(!strstr(text, "to the logger"), "a line of the logger reached the console stream");
+    expect(duct_atomic_load(&s_taken.lines, acquire) == 1u, "the logger did not take its own line alone");
+    return nullptr;
+}
+
+static const char *sc_guard_note(void)
+{
+    taken_reset(&s_taken);
+    duct_guard_note("the guard note %d", 7);
+#if DUCT_DBG
+    bool got = false;
+    pthread_mutex_lock(&s_taken.lock);
+    got = strstr(s_taken.span, "the guard note 7\n") != nullptr;
+    pthread_mutex_unlock(&s_taken.lock);
+    expect(duct_atomic_load(&s_taken.lines, acquire) == 1u && got,
+           "the guard note does not reach the logger as one line");
+#else
+    expect(duct_atomic_load(&s_taken.lines, acquire) == 0u, "a build without DUCT_DBG took the guard note");
+#endif
     return nullptr;
 }
 
@@ -874,6 +941,10 @@ int main(void)
     if (!err)
         err = sc_logger();
     if (!err)
+        err = sc_console_line();
+    if (!err)
+        err = sc_guard_note();
+    if (!err)
         err = sc_cell_batch();
     if (!err)
         err = sc_cell_valve();
@@ -896,6 +967,6 @@ int main(void)
         fprintf(stderr, "log: %s\n", err);
         return 1;
     }
-    printf("log: OK (stamp, cut, threads, local time, tag, error text, logger, cell batch, valve, writing, sync, handoff, flush-all, stop, concurrent)\n");
+    printf("log: OK (stamp, cut, threads, local time, tag, error text, logger, console line, guard note, cell batch, valve, writing, sync, handoff, flush-all, stop, concurrent)\n");
     return 0;
 }

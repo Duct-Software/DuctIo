@@ -14,6 +14,7 @@
  */
 
 #include "duct.h"
+#include "duct_logger.h"
 #include "duct_ticks.h"
 
 #include <pthread.h>

@@ -7,6 +7,7 @@
 #include "duct_core.h"
 #include "duct_dgram_rec.h"
 #include "duct_io.h"
+#include "duct_logger.h"
 #include "duct_olb_rx.h"
 #include "duct_wfq_msg.h"
 #include "duct_olb_tx.h"

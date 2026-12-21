@@ -18,6 +18,7 @@
 #include "duct_proto.h"
 
 #include "duct_core.h"
+#include "duct_logger.h"
 #include "duct_wire.h"
 
 #include <assert.h>
